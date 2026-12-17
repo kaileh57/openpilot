@@ -61,7 +61,7 @@ Measure a document as the UTF-8 length of `json.dumps(doc, separators=(',', ':')
 The car rejects a document with cause `format` when:
 
 - a string is not valid Unicode (a JSON escape that decodes to a lone surrogate);
-- an `id`, or a route's `parent`, is longer than 128 characters (a bare destination's `parent` is not length-checked; onroad, while the car follows a route, one that does not name the current route is refused with `notParent`);
+- an `id` or a `parent` (a route's or a bare destination's) is longer than 128 characters or not a string (onroad, while the car follows a route, a bare destination whose `parent` does not name the current route is refused with `notParent`);
 - a destination name, road name or banner text is longer than 256 characters, or any other string the car keeps (`spoken`, `exit`, `maneuver`, `provider`, lane words) is longer than 1,024;
 - a step lists more than 32 `lanes`, a banner part more than 32 components, or `lane_count` is over 32;
 - a lane lists more than 16 indications, or a lane component more than 16 directions;
@@ -274,7 +274,7 @@ navd writes `TurnPilotNavStatus` on every state, phase, lane-stage, request, pho
             "pose":{"lat":0,"lon":0,"bearing":92,"speed":11.2,"acc":3.1},
             "avoid":{"step":5,"lat":0,"lon":0,"kind":"turn","side":"left"}},
  "phone":{"state":"ok","link":"ble"},
- "alert":{"event":"tpNavInfo","text":"Rerouting"},
+ "alert":{"event":"tpNavSkip","text":"Turn skipped: too fast"},
  "abandoned":["0b9e..."],"request_seq":12}
 ```
 
@@ -286,10 +286,10 @@ navd writes `TurnPilotNavStatus` on every state, phase, lane-stage, request, pho
 - `next.phase` is `pending`, `prepare`, `armed`, `committed`, `executing`, `done`, `skipped`, `missed` or `manual`.
 - `boot` changes when navd restarts. `seq` counts writes within one `boot`.
 - `route.id` is a string of 1-128 characters, or null. For a refused document, see [Rejections](#rejections).
-- `alert` is the latest route alert the car raised, such as "Route accepted", "Rerouting" or a rejection. Turn prompts and skips are not written there; a skip that asks for a reroute shows as a `request` with `reason` `skippedTurn`.
+- `alert` is the latest route alert, such as "Route accepted", "Rerouting" or a rejection, or the car's latest turn skip or handback (`tpNavSkip`, such as "Turn skipped: too fast" or "Turn missed"; `tpNavHandback`, such as "Turn ahead: you take it"), written on the tick it is first raised. It carries the event and the first line of text only. On a tick with both, the turn skip or handback stands over the car's "Rerouting", so `route.state`, `route.reason` and `request` carry the reroute and `alert` carries its cause, as in the example above. A skip or handback the car raises about the route itself on that tick (such as "Navigation ended: repeated reroutes") stands instead. A skip or handback of a route the car replaced on that same tick is not written. Turn prompts, TAKE CONTROL alerts, notices and the "Turn speed control lost" handback are not written.
 - `abandoned` lists up to 8 route ids the car gave up on, oldest first, each 1-128 characters. A restarted navd reads it back and keeps refusing them.
 - `request_seq` is the last `request.seq` the car issued, open or not: an integer of 0 or more, 0 before the first request. A restarted navd continues the numbering, so a seq never repeats within a boot. `status.v1.json` states both fields.
-- With no turn timing profile on the car, a route is accepted and shown but not executed, and the driver takes the turns. `route.state` stays `active`. Once per route and drive, when the car starts following it onroad, `alert` reads `{"event":"tpNavHandback","text":"Turn timing profile unreadable: you take the turns"}`. `alert` keeps only the latest route alert, so a later one ("Rerouting", "Phone disconnected") replaces it.
+- With no turn timing profile on the car, a route is accepted and shown but not executed, and the driver takes the turns. `route.state` stays `active`. Once per route and drive, when the car starts following it onroad, `alert` reads `{"event":"tpNavHandback","text":"Turn timing profile unreadable: you take the turns"}`. `alert` keeps only the latest alert written there, so a later one ("Rerouting", "Phone disconnected") replaces it.
 - The write on the tick a waiting replacement (`replace_pending`) takes over carries `progress` and `next` as null: navd has not yet tracked the new route. The next write carries them.
 
 Mapping to the app (`Car.kt`, `RoutePlan.kt`):

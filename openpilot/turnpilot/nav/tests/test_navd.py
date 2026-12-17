@@ -25,12 +25,12 @@ from openpilot.turnpilot.events import ALERT_DURATION
 from openpilot.turnpilot.intent import NO_CAP, TP_INTENT
 from openpilot.turnpilot.nav import navd as navd_module, tuning
 from openpilot.turnpilot.nav.adapters import POINTS_MAX, encode_polyline
-from openpilot.turnpilot.nav.link import REJECT_SHOW_S, ROUTE_KEY, STATUS_KEY, describe
+from openpilot.turnpilot.nav.link import REJECT_SHOW_S, REPEATED_REROUTES, REROUTE_CAP, ROUTE_KEY, STATUS_KEY, describe
 from openpilot.turnpilot.nav.navd import (FAULT_TICKS, MIGRATED_KEY, MODEL_STATUS_KEY, NO_PROFILE, NOTICE_WAIT_MAX_S, PUBLISHES,
                                           SUBSCRIBES, NavD)
 from openpilot.turnpilot.nav.executor import ARRIVING
 from openpilot.turnpilot.nav.outputs import (ALERT_PENDING_MAX_S, CHIME_MARGIN_S, EVENT_IDS, MAX_MSG_BYTES, NAV_ROUTE_MAX_POINTS,
-                                             RAW_SERVICE, Alert, AlertList, Counters, Guidance, join_parts)
+                                             RAW_SERVICE, Alert, AlertList, Counters, Guidance, Reroute, join_parts)
 from openpilot.turnpilot.nav.position import Position
 from openpilot.turnpilot.nav.resume import RES_TEXT
 from openpilot.turnpilot.nav.route_doc import PROVIDER, Reject, parse
@@ -546,6 +546,100 @@ class TestProfile(NavdCase):
     logged = [call.args[0] for call in error.call_args_list if 'no turn timing profile' in call.args[0]]
     self.assertEqual(len(logged), 3)
     self.assertTrue(all('schema must be 1, got 2' in line for line in logged))
+
+
+SKIPPED = Alert('tpNavSkip', 'Turn skipped: too fast')
+TAKE_IT = Alert('tpNavHandback', 'Turn ahead: you take it')
+
+
+class Scripted:
+  """An executor factory. The first route's executor returns, at each scripted step (counted from 1), those Guidance fields;
+  every other step, and every later route's executor, returns plain guidance."""
+
+  def __init__(self, script: dict[int, dict]) -> None:
+    self.script, self.made = script, 0
+
+  def __call__(self, route, profile, counters):
+    self.made += 1
+    script, state = (self.script if self.made == 1 else {}), {'steps': 0}
+
+    def step(progress, sm, now: float) -> Guidance:
+      state['steps'] += 1
+      return Guidance(counters=counters, **script.get(state['steps'], {}))
+    return type('ScriptedExecutor', (), {'step': staticmethod(step)})()
+
+
+class TestStatusAlert(NavdCase):
+  """status.alert carries the executor's skips and handbacks as well as the link's own alerts, so the phone can say why the
+  car rerouted or handed a turn back. Prompts and notices stay off it, and the driver hears each alert once."""
+
+  def drive(self, script: dict[int, dict], ticks: int, at: dict | None = None) -> tuple[Harness, list[dict]]:
+    """Follow route 'A' from its start for `ticks` ticks; `at` maps a tick to a document sent after it. Returns every status
+    written meanwhile."""
+    h = self.harness(executor_factory=Scripted(script))
+    h.send(route_doc('A'))
+    lon, lat = h.navd.link.route.doc.path[0].tolist()
+    h.fix = (lat, lon)
+    h.started = True
+    statuses: list[dict] = []
+
+    def record() -> None:
+      if h.status is not None and (not statuses or statuses[-1] is not h.status):
+        statuses.append(h.status)
+    for k in range(1, ticks + 1):
+      h.tick()
+      record()
+      if at and k in at:
+        h.send(at[k])  # waits for the parse, so the link has the document on the next tick
+        record()
+    return h, statuses
+
+  def test_skip_text_reaches_status(self):
+    """A turn skipped as too fast, with its reroute: the status that opens the request names the skip, not "Rerouting"."""
+    h, statuses = self.drive({30: {'alerts': (SKIPPED,), 'reroute': Reroute('skippedTurn', 1)}}, 80)
+    rerouting = [s for s in statuses if s['route']['state'] == 'rerouting']
+    self.assertTrue(rerouting)
+    self.assertEqual(rerouting[0]['alert'], {'event': 'tpNavSkip', 'text': SKIPPED.text1})
+    self.assertEqual((rerouting[0]['request']['reason'], rerouting[0]['route']['reason']), ('skippedTurn', 'skippedTurn'))
+    listed = [{(EVENT_NAMES[a.event], a.text1) for a in i.alerts} for i in h.intents()]
+    skip = ('tpNavSkip', SKIPPED.text1)
+    self.assertEqual(sum(skip in now and skip not in before for before, now in itertools.pairwise([set(), *listed])), 1)  # once
+    self.assertIn(('tpNavInfo', 'Rerouting'), h.alerts())  # the link's own alert still reaches the driver
+
+  def test_only_skips_and_handbacks_once_each(self):
+    """A handback the executor raises on several ticks in a row is one status change; a prompt and a notice never are."""
+    prompt, notice = Alert('tpNavPrompt', 'Right turn ahead'), Alert('tpNavInfo', 'Navigation resumed')
+    script = {40: {'alerts': (prompt,)}, 60: {'alerts': (notice,)}, **{k: {'alerts': (TAKE_IT,)} for k in range(80, 86)}}
+    h, statuses = self.drive(script, 120)
+    alerts = [s['alert'] for s in statuses]
+    self.assertIn({'event': 'tpNavHandback', 'text': TAKE_IT.text1}, alerts)
+    self.assertFalse({prompt.text1, notice.text1} & {a['text'] for a in alerts if a is not None})
+    self.assertEqual(sum(a is not None and a['text'] == TAKE_IT.text1 and (b is None or b['text'] != TAKE_IT.text1)
+                         for b, a in itertools.pairwise([None, *alerts])), 1)
+    self.assertEqual(h.navd.link.alert_seq, 2)  # "Route accepted", then the handback once
+
+  def test_old_route_skip_stays_off_a_released_replacement(self):
+    """The old route's executor skips on the tick the link releases a replacement it held for a committed turn: the status
+    describes the replacement, so the old route's skip is not written into it. The driver still hears the skip."""
+    script = {k: {'committed': True} for k in range(1, 50)}
+    script[50] = {'alerts': (SKIPPED,), 'reroute': Reroute('skippedTurn', 1)}
+    h, statuses = self.drive(script, 90, at={20: route_doc('B', parent='A')})
+    self.assertIn('replace_pending', [s['route']['state'] for s in statuses])
+    self.assertEqual(h.status['route']['id'], 'B')
+    self.assertNotIn({'event': 'tpNavSkip', 'text': SKIPPED.text1}, [s['alert'] for s in statuses])
+    self.assertIn(('tpNavSkip', SKIPPED.text1), h.alerts())
+
+  def test_link_handback_of_the_tick_stands(self):
+    """A skip that is the third reroute within 2 km: the link ends navigation on that tick, and its own handback, not the
+    skip, is what status.alert says. The driver hears both."""
+    h, _ = self.drive({}, 1)
+    h.navd.link.marks = [h.navd.odometer] * (REROUTE_CAP - 1)  # two reroutes just before
+    h.navd.executor.step = lambda progress, sm, now: Guidance(counters=h.navd.counters, alerts=(SKIPPED,),
+                                                              reroute=Reroute('skippedTurn', 1))
+    h.tick(40)
+    self.assertEqual((h.status['route']['state'], h.status['route']['reason']), ('ended', 'repeatedReroutes'))
+    self.assertEqual(h.status['alert'], {'event': 'tpNavHandback', 'text': REPEATED_REROUTES.text1})
+    self.assertTrue({('tpNavSkip', SKIPPED.text1), ('tpNavHandback', REPEATED_REROUTES.text1)} <= set(h.alerts()))
 
 
 class TestNavDestination(NavdCase):

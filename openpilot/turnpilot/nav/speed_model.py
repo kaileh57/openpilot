@@ -151,13 +151,15 @@ def turn_in_speed(v_ego: float, a_ego: float, a_target_prev: float, d: float, v_
 
 
 def approach_hold(v_ego: float, a_ego: float, a_target_prev: float, caps: list[Cap], k: int, aim: float, v_set: float,
-                  approach: Approach, d_ti: float, h_prev: float = math.inf, budget: int = HOLD_BUDGET) -> float:
+                  approach: Approach, d_ti: float, h_prev: float = math.inf, budget: int = HOLD_BUDGET,
+                  committed: bool = False) -> float:
   """EX-3: the highest constant hold H on NavSpeed's command, min(H, the caps' v_cmd), under which predict() reaches caps[k]'s
   turn-in at no more than aim. A car below caps[k]'s curve, after a stop or a slow start near the turn or behind the last
   turn's cap, would otherwise be pulled up toward v_cmd(d) at up to ACCEL_MAX and reach the turn too fast to shed it; held
   at H it is pulled no faster than it can still slow. math.inf (no hold) for a car on or above that curve, which gets plan
-  5.8's approach unchanged; when the caps' own law already meets aim; and when no hold down to the turn's command floor
-  does (the skip test then decides).
+  5.8's approach unchanged; and when the caps' own law already meets aim. When no hold down to the turn's command floor
+  meets aim: math.inf before commit (the skip test then decides), and the floor itself for a committed turn (`committed`:
+  its first pulse is out, no skip test runs, and released the plain curve would pull the car over the limit; R1).
 
   The search starts from where the hold was (receding horizon). With a hold last tick (h_prev, from the floor up to
   caps[k]'s own command) it gallops up from there while that still meets aim, releasing the hold once caps[k]'s own
@@ -176,6 +178,7 @@ def approach_hold(v_ego: float, a_ego: float, a_target_prev: float, caps: list[C
     return predict(v_ego, a_ego, a_target_prev, caps, k, v_set, h, approach, d_ti) <= aim
 
   floor = caps[k].v_turn - approach.command_floor_mps
+  gave_up = floor if committed else math.inf  # no hold down to the floor meets aim: the skip test decides, or, committed, the floor
   budget -= 1
   step = 2. * HOLD_TOL
   if not h_prev < hi:  # no hold last tick: the whole range, from the command down to the floor
@@ -183,7 +186,7 @@ def approach_hold(v_ego: float, a_ego: float, a_target_prev: float, caps: list[C
       return math.inf  # the caps' own law already meets aim
     budget -= 1
     if not ok(floor):
-      return math.inf  # no hold down to the turn's command floor meets aim: the skip test decides
+      return gave_up
     lo = floor
   elif ok(max(h_prev, floor)):
     lo = max(h_prev, floor)
@@ -197,7 +200,7 @@ def approach_hold(v_ego: float, a_ego: float, a_target_prev: float, caps: list[C
         return math.inf  # the caps' own law meets aim again: the hold ends
       lo, step = h, 2. * step
   elif h_prev <= floor:
-    return math.inf  # no hold down to the turn's command floor meets aim: the skip test decides
+    return gave_up
   else:
     hi = h_prev
     while True:  # gallop down from the last hold
@@ -209,7 +212,7 @@ def approach_hold(v_ego: float, a_ego: float, a_target_prev: float, caps: list[C
         lo = h
         break
       if h <= floor:
-        return math.inf  # no hold down to the turn's command floor meets aim: the skip test decides
+        return gave_up
       hi, step = h, 2. * step
   while budget > 0 and hi - lo > HOLD_TOL:
     budget -= 1

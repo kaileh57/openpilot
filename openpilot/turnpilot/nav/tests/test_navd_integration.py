@@ -35,7 +35,8 @@ from openpilot.tools.turnpilot.track_to_doc import build as track_doc
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.turnpilot import desire, modeld_hooks
 from openpilot.turnpilot import events as tp_events
-from openpilot.turnpilot.events import ALERT_DURATION
+from openpilot.sunnypilot.selfdrive.selfdrived.events_base import ET
+from openpilot.turnpilot.events import ALERT_DURATION, NAV_STOPPED, PROFILE_UNREADABLE
 from openpilot.turnpilot.intent import INTENT_VERSION, NO_CAP, TP_INTENT, IntentReader
 from openpilot.turnpilot.nav import navd as navd_module, tuning
 from openpilot.turnpilot.nav.executor import CHIME_GAP_S, DEFAULT_Q, PRIUS, Executor
@@ -56,7 +57,8 @@ from openpilot.turnpilot.nav.tests.test_position import (EXTERNAL, FUSER_PHASE, 
                                                          gps_message, route_s)
 from openpilot.turnpilot.nav.tests.test_route_doc import DEMO_OSM, ORIGIN, PLANO, app_doc, gz, load
 from openpilot.turnpilot.tests.test_desire import FakeReader
-from openpilot.turnpilot.tests.test_nav_speed import feed, plan_model, planner_sm, toyota_params
+from openpilot.turnpilot.nav_speed import HANDBACK_FRAMES
+from openpilot.turnpilot.tests.test_nav_speed import LPS, broken_provisional, feed, plan_model, planner_sm, toyota_params
 
 DT = 0.05
 CLOCK = 1000.
@@ -271,6 +273,7 @@ def demo_drive() -> dict:
     queued: list = []
     gps = gps_t = None
     maneuvers: dict[str, list] = {}
+    statuses: list[dict] = []  # every status document navd wrote: route, request and alert
     k = 0
     for t in np.arange(DT, DEMO_END, DT).tolist():
       now = CLOCK + t
@@ -294,10 +297,14 @@ def demo_drive() -> dict:
       rig.t = now - DT
       rig.tick(msgs)
       phone.update(fixes, t, k, v)
+      written = rig.navd.link.status.last
+      if written is not None and (not statuses or statuses[-1]['seq'] != written['seq']):
+        statuses.append({key: written[key] for key in ('seq', 'route', 'request', 'alert')})
       if rig.navd.tracking is not None:
         maneuvers[rig.navd.tracking.doc.id] = rig.navd.tracking.maneuvers
     rig.close()
-    return {'intents': [bytes(m.as_builder().to_bytes()) for m in rig.intents()], 'logged': rig.logged, 'maneuvers': maneuvers}
+    return {'intents': [bytes(m.as_builder().to_bytes()) for m in rig.intents()], 'logged': rig.logged, 'maneuvers': maneuvers,
+            'statuses': statuses}
 
 
 def demo_intents() -> list:
@@ -406,6 +413,17 @@ class TestDemoDrive(unittest.TestCase):
     onroad = [intent for intent in self.intents if intent.state != 'idle' or intent.alerts][2:]
     self.assertGreater(sum(len(runs) for runs in listings(onroad).values()), 10)
     assert_each_chimes(self, self.intents[2:])  # the first two intents are the parked ticks, 0.5 s apart, with nothing listed
+
+  def test_skip_text_reaches_the_phone(self):
+    """Each too-fast skip of the drive opens a reroute request, and the status that carries the request names the skip in
+    status.alert, so the phone can say why the car rerouted (the request alone says only skippedTurn)."""
+    opened = [s for before, s in itertools.pairwise(self.run_['statuses'])
+              if s['request'] is not None and (before['request'] is None or before['request']['seq'] != s['request']['seq'])]
+    skips = [s for s in opened if s['request']['reason'] == 'skippedTurn']
+    self.assertEqual(len(skips), 2)
+    for status in skips:
+      self.assertEqual(status['alert'], {'event': 'tpNavSkip', 'text': 'Turn skipped: too fast'})
+      self.assertEqual(status['route']['state'], 'rerouting')
 
   def test_maneuver_events_logged(self):
     events = [kw for name, kw in self.run_['logged'] if name == 'turnpilot.maneuver']
@@ -764,8 +782,7 @@ class TestNoProfile(Case):
     """navd started without a turn timing profile: the running model's measured profile is broken. plannerd's NavSpeed and
     selfdrived's alert texts read only provisional.json, which loads. A route sent mid-drive is shown but not executed:
     navd's handback goes through the real NavSpeed into longitudinalPlanSP.events, selfdrived's alert shows its text, which
-    names the cause, and NavSpeed never caps. (With provisional.json broken too, NavSpeed relays nothing navd lists; its own
-    drive-start handback names the cause then.)"""
+    names the cause, and NavSpeed never caps. (With provisional.json broken too, see the next test.)"""
     broken = tuning.ProfileError('the running model profile: schema must be 1, got 2')
     with patch.object(navd_module.tuning, 'ProfileTracker', side_effect=broken), patch.object(navd_module.cloudlog, 'exception'):
       rig = self.rig()
@@ -796,6 +813,46 @@ class TestNoProfile(Case):
     self.assertGreater(len(shown), 3)
     self.assertFalse(planner.nav_speed.faulted)
     self.assertTrue(all(cap == NO_CAP for cap in caps))
+
+  def test_broken_provisional_handback_reaches_the_driver(self):
+    """provisional.json itself broken: navd, plannerd's NavSpeed and selfdrived's view all lack a profile. NavSpeed faults as
+    plannerd starts and hands back once, and its outputs stay stock for the drive, but it still relays what navd lists. A route
+    sent mid-drive is shown, not executed: navd's no-profile handback goes into longitudinalPlanSP.events after NavSpeed's own,
+    and selfdrived shows it with the cause on its second line."""
+    handback = custom.OnroadEventSP.EventName.tpNavHandback
+    with broken_provisional(), patch.object(navd_module.cloudlog, 'exception'), patch.object(tp_events, 'cloudlog'), \
+         patch.object(tp_events, '_view', None), patch.object(tp_events, '_view_failed', False), \
+         patch.object(tp_events, '_profile_broken', False):
+      rig = self.rig()
+      self.assertIsNone(rig.navd.profiles)
+      planner = LongitudinalPlanner(*toyota_params(), init_v=12.)
+      self.assertTrue(planner.nav_speed.faulted)
+      route_at = round(2. / DT)
+      seen, listed, caps, sources = len(rig.pm.sent), [], [], []
+      for k in range(round(10. / DT)):
+        if k == route_at:
+          rig.params.put(ROUTE_KEY, route_doc('brokenProvisional'), block=True)  # mid-drive
+          rig.navd.next_poll = -math.inf
+        rig.tick(inputs(rig.t + DT))
+        for service, data in rig.pm.sent[seen:]:
+          if service == TP_INTENT and planner.nav_speed.reader is not None:
+            feed(planner, messaging.log_from_bytes(data))
+        seen = len(rig.pm.sent)
+        planner.update(planner_sm(10., 12., model=plan_model(10., 0.), enabled=True))
+        caps.append(planner.nav_speed.v_target)
+        sources.append(planner.source)
+        if handback in [e.name for e in planner.events_sp.to_msg()]:  # longitudinalPlanSP.events
+          listed.append(k)
+      shown = tp_events.TP_EVENTS_SP[handback][ET.PERMANENT](toyota_params()[0], car.CarState.new_message(), {}, False, 0, 0)
+    self.assertIsNotNone(rig.navd.link.route)
+    self.assertEqual(rising(rig.intents(), NO_PROFILE.text1), 1)
+    self.assertEqual(listed[:HANDBACK_FRAMES], list(range(HANDBACK_FRAMES)))  # NavSpeed's own, as plannerd starts
+    relayed = [k for k in listed if k > route_at]
+    self.assertGreaterEqual(len(relayed), HANDBACK_FRAMES, "navd's no-profile handback never reached longitudinalPlanSP.events")
+    self.assertEqual((shown.alert_text_1, shown.alert_text_2), (NAV_STOPPED[0], PROFILE_UNREADABLE))
+    self.assertTrue(all(cap == NO_CAP for cap in caps))
+    self.assertNotIn(LPS.turnPilot, sources)
+    self.assertEqual((planner.nav_speed.faults, planner.nav_speed.faulted), (1, True))
 
   def test_hold_is_stock(self):
     """A route shown but never executed is no route for the car: held at standstill while the model wants to go, navd

@@ -25,7 +25,9 @@ AutoLaneChangeTimer, and one ResumePrompt shared by every executor and navd. Wit
   - checks that plannerd applies its cap (longitudinalPlanSP): while it does not, no edge goes out (_check_cap).
 Without one (the WP5 seam tests), executor_factory=None publishes idle guidance.
 
-With no route navd behaves as stock (DRV-1): it lists no alert and never sets holdPrompt. While it follows a route it also
+With no route navd lists no alert and never sets holdPrompt (DRV-1), so plannerd's outputs and the alerts and sounds the
+driver gets equal stock 88990b7f7's (D16, test_no_route_parity.py). The process set does not: navd itself runs onroad and
+offroad, and mapsd runs only while a route or bare destination is loaded (DRV-4). While it follows a route navd also
 watches TurnPilotModelStatus (an unknown runner layout, a failed clear, or a published clearSeq the desire helper never
 applied: "Turn memory clear unsupported on this model", once per drive), and managerState while it follows a route or
 NavDestination is set ("Map display stopped" when mapsd should run and does not, once per stop). mapsd starting gets the
@@ -33,6 +35,8 @@ route at once and every second for a while (Outputs.mapsd_started). Without a tu
 executed, with a handback that names the cause (_no_profile). Every alert, the executor's, the link's and navd's own, goes
 through one AlertList, which takes each event's alerts one at a time and never replaces one waiting (K9). navd's notices are
 on tpNavInfo and wait for a screen free of other TurnPilot alerts (_post_notice), so they never hold a turn prompt back.
+status.alert carries the link's alerts, and the executor's skips and handbacks too, so the phone can say why the car
+rerouted or handed a turn back (_tell_phone).
 
 A tick that raises, an output that cannot be built, or a message `safe_send` refuses, is logged; three in a row set the
 intent's `fault` with the cause, which every consumer treats as navd stopped. An intent that cannot be built is replaced by
@@ -101,7 +105,9 @@ CAP_LOST_TICKS = 3  # ticks in a row of the planner's target above every recent 
 CAP_BACK_TICKS = 10  # ticks in a row of turnPilot binding at a recent cap: plannerd applies it again
 NOTICE_WAIT_MAX_S = 10.  # a notice waits at most this long for a screen free of TurnPilot alerts (a sustained RES prompt)
 QUICK_CANCEL_BYTES = 512  # a plain cancel document no larger than this is read on the loop while the parse worker is busy
-INFO, PROMPT, HANDBACK, TAKE_CONTROL = 'tpNavInfo', 'tpNavPrompt', 'tpNavHandback', 'tpNavTakeControl'
+INFO, PROMPT, SKIP, HANDBACK, TAKE_CONTROL = 'tpNavInfo', 'tpNavPrompt', 'tpNavSkip', 'tpNavHandback', 'tpNavTakeControl'
+# The executor's alerts that status.alert also carries, so the phone can say why the car rerouted or handed a turn back
+PHONE_EVENTS = (SKIP, HANDBACK)
 # navd's notices go on tpNavInfo, so they never hold a turn prompt back (each alert of an event waits its turn, K9). What the
 # driver must act on for the upcoming turn stays on tpNavPrompt, and what ends navigation on tpNavHandback.
 MODEL_CHANGED = Alert(INFO, 'Model changed: turn timing not calibrated')
@@ -273,6 +279,7 @@ class NavD:
     self.clear_check: tuple[int, float] | None = None  # (clearSeq, deadline) the desire helper must report applied
     self.told: set[Alert] = set()  # once-per-drive prompts already raised this drive
     self.notices: list[tuple[Alert, float]] = []  # (notice, when queued) waiting for a free screen (_post_notice)
+    self.phone_raised: tuple[Alert, ...] = ()  # the executor's PHONE_EVENTS alerts raised last tick (_tell_phone)
     self.unprofiled: Route | None = None  # the route told this drive that it runs without a turn timing profile (_no_profile)
     self.destination_set = False  # NavDestination is set (2 Hz poll): mapsd's gate is open (DRV-4)
     self.mapsd_running = False  # managerState last showed mapsd running
@@ -386,9 +393,11 @@ class NavD:
     # a committed turn, and an ended one while it winds down, hold replacements and cancels (link._wait_free)
     self.winding = self._winding(now)
     self.link.update(ctx, replace(self.guidance, committed=self.guidance.committed or self.winding))
+    link_alerts = self.link.take_alerts()
+    self._tell_phone(link_alerts)
     for alert in self.guidance.alerts:  # the executor's, and the RES prompt: time-critical
       self.alerts.raise_alert(alert, now, urgent=True)
-    for alert in self.link.take_alerts():
+    for alert in link_alerts:
       if alert.text1 in LINK_NOTICES:
         self._notice(replace(alert, event=INFO), now)
       elif alert == NO_PROFILE:  # navd's own, raised through the link for status: it waits for a free screen
@@ -464,6 +473,23 @@ class NavD:
       return
     if not busy or now - self.notices[0][1] >= NOTICE_WAIT_MAX_S:
       alerts.raise_alert(self.notices.pop(0)[0], now)
+
+  def _tell_phone(self, link_alerts: list[Alert]) -> None:
+    """Raise the executor's skips and handbacks through the link too, so status.alert (text1 only) says why the car rerouted
+    or handed a turn back. Each once, on the tick it is first raised, since every raise writes status. Raised after the
+    link's own alerts of the tick (link_alerts, already taken), so a skip's text stands over its "Rerouting" (status.route
+    and status.request carry the reroute itself), but never over the link's own skip or handback of the tick, such as
+    "Navigation ended: repeated reroutes". Nor when the link has just released a replacement (link.fresh false): that status
+    describes the new route, and the skip was the old one's. navd lists them from the guidance, so the link's copies are
+    taken back at once."""
+    raised = tuple(alert for alert in self.guidance.alerts if alert.event in PHONE_EVENTS)
+    new = [alert for alert in raised if alert not in self.phone_raised]
+    self.phone_raised = raised
+    if not new or not self.link.fresh or any(alert.event in PHONE_EVENTS for alert in link_alerts):
+      return
+    for alert in new:
+      self.link.raise_alert(alert)
+    self.link.take_alerts()
 
   # Documents and params
 
@@ -637,9 +663,9 @@ class NavD:
     and the driver takes the turns. Once per route and drive, the driver hears NO_PROFILE (tpNavHandback), and status.alert
     names the cause for the phone: it is raised through the link, and navd holds it, like a notice, for a screen free of
     other TurnPilot alerts, or the link's "Route accepted", listed on the same tick, could hide it and its chime. The intent
-    does not fault: a faulted intent shows every alert as "navd not responding", never the cause. The car shows it only
-    while plannerd's NavSpeed relays navd's alerts, which it does not when it failed on the same profile at drive start
-    (provisional.json broken); its own drive-start handback names the cause then, and status still does."""
+    does not fault: a faulted intent shows every alert as "navd not responding", never the cause. plannerd's NavSpeed relays
+    it even when it failed on the same profile at drive start (provisional.json broken): selfdrived, without a profile too,
+    then shows it as "Navigation stopped" with the cause on its second line."""
     if self.unprofiled is route:
       return
     self.unprofiled = route

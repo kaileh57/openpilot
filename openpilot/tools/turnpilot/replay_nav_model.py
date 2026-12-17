@@ -123,7 +123,9 @@ def load_clip(names: Sequence[str]) -> Clip:
 # The skip-test bypass (harness only)
 
 class BypassExecutor(Executor):
-  """The live executor, except that the skip test records its verdict (the first time per maneuver) and never skips."""
+  """The live executor, except that the skip test records its verdict (the first time per maneuver) and never skips, and
+  the commit guard (Executor._commit_blocked, stage 3c) never withholds a first pulse: arm B pulses a turn the human drove
+  too fast on its schedule, as the stage 2-3b harness did, so its pulse and response can be compared with arm A's."""
 
   def __init__(self, *args, **kwargs) -> None:
     super().__init__(*args, **kwargs)
@@ -132,6 +134,9 @@ class BypassExecutor(Executor):
   def _too_fast(self, t, sm, v: float, d: float) -> bool:
     if super()._too_fast(t, sm, v, d) and t.i not in self.would_skip:
       self.would_skip[t.i] = {'d': round(d, 2), 'v': round(v, 2), 'v_turn': round(t.speed.v_turn, 2)}
+    return False
+
+  def _commit_blocked(self, t, sm, v: float, d: float) -> bool:
     return False
 
 

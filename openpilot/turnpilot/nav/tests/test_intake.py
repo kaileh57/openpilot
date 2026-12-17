@@ -16,6 +16,7 @@ import numpy as np
 
 from openpilot.turnpilot.nav import adapters, outputs, route_doc
 from openpilot.turnpilot.nav.adapters import PolylineError, checked_points, encode_polyline
+from openpilot.turnpilot.nav.link import prepare
 from openpilot.turnpilot.nav.maneuvers import derive
 from openpilot.turnpilot.nav.outputs import MAX_MSG_BYTES, Alert, Guidance, banner_fields, intent_msg, nav_instruction_msg, simplify
 from openpilot.turnpilot.nav.providers import WITHHOLD_NOTHING
@@ -177,6 +178,7 @@ class TestLengthCaps(Checks):
         'osrm id': dict(osm(), id=value),
         'cancel id': {'v': 1, 'cancel': True, 'id': value},
         'bare destination id': {'v': 1, 'id': value, 'destination': {'lat': 1, 'lon': 2}},
+        'bare destination parent': {'v': 1, 'id': 'd', 'parent': value, 'destination': {'lat': 1, 'lon': 2}},
       }
       for name, doc in docs.items():
         for label, raw in ((name, doc), (f'{name} in gz', gz(doc))):
@@ -186,6 +188,32 @@ class TestLengthCaps(Checks):
             else:
               self.assertCause(raw, route_doc.FORMAT, label)
             self.assertEqual(not mini_schema.errors(doc, ROUTE_SCHEMA), ok, f'the schema agrees on {label}')
+
+  def test_bare_destination_parent_reaches_the_link_capped(self):
+    """A bare destination's parent is read as a route's is: a string of at most ID_MAX characters, valid Unicode, else the
+    document is refused with format, so the link never logs or compares a 50,000-character parent (handshake rule 5)."""
+    def bare(parent) -> dict:
+      return {'v': 1, 'id': 'd', 'parent': parent, 'destination': {'lat': 32.87, 'lon': -117.21, 'name': 'Office'}}
+    for raw in (bare('p' * ID_MAX), gz(bare('p' * ID_MAX)), json.dumps(bare('p' * ID_MAX)).encode()):
+      prepared = prepare(raw)
+      self.assertIsInstance(prepared.result, Control)
+      self.assertEqual((prepared.result.kind, prepared.parent), (DESTINATION, 'p' * ID_MAX))
+    refused = {
+      'over the cap': bare('p' * 50_000),
+      'over the cap in gz': gz(bare('p' * 50_000)),
+      'over the cap as bytes': json.dumps(bare('p' * 50_000)).encode(),
+      'not a string': bare(5),
+      'a list': bare(['p']),
+      'a lone surrogate': surrogate(bare('x'), lambda d, s: d.update(parent=s)),  # already refused on 52ce61b6d (the size measure)
+    }
+    for name, raw in refused.items():
+      with self.subTest(name):
+        prepared = prepare(raw)
+        self.assertIsInstance(prepared.result, Reject, name)
+        self.assertEqual(prepared.result.cause, route_doc.FORMAT, name)
+        self.assertLessEqual(len(prepared.result.detail), route_doc.DETAIL_MAX)
+        self.assertIsNone(prepared.parent)
+    self.assertIsNotNone(parse(bare(None)).destination)  # no parent: a bare destination as before
 
   def test_names_roads_and_banner_texts(self):
     for at, ok in ((NAME_MAX, True), (NAME_MAX + 1, False)):

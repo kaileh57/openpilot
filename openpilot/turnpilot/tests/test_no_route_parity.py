@@ -1,4 +1,6 @@
-"""No-route parity (owner rule): with no route loaded, the alerts and sounds the driver gets equal stock sunnypilot 88990b7f7's.
+"""No-route parity (owner rule, scoped by NAV_PLAN D16): with no route loaded, plannerd's outputs and the alerts and sounds the
+driver gets equal stock sunnypilot 88990b7f7's. The process set is not stock and is not compared here: navd runs onroad and
+offroad, and mapsd runs only while a route or bare destination is loaded (DRV-4).
 
 The real chain runs side by side with the stock one, frame by frame:
   - navd: the manager's NavD (car=Car(), Prius CarParams with openpilot longitudinal), idle with no route, on test_navd_integration's

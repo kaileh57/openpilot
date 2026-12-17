@@ -276,6 +276,8 @@ class _Track:
   fast_frames: int = 0
   judged: float | None = None  # the tick (Executor.t) of the last skip-test verdict, `fast`
   fast: bool = False
+  was_fast: bool = False  # some verdict has judged the turn too fast: its first pulse waits for calm_frames (R2)
+  calm_frames: int = 0  # consecutive verdicts not too fast since the last one that was
   anchor_frames: int = 0
   yaw_ref: float | None = None  # deg: the incoming leg's yaw, held from YAW_REF_M before the vertex or the first edge
   last_edge: float = -math.inf
@@ -675,9 +677,7 @@ class Executor:
         return self._skip(t, POSITION_UNTRUSTED, now)
       if trigger is not None and not t.lane_wrong:  # never from a lane proven wrong: the skip, or the right lane, comes first
         if self.heading_ok:
-          # never into a turn the car cannot slow for, however it got here (a fix that became usable inside the window,
-          # EX1-UNPLACED-COMMIT): the pulse waits while turn-in is predicted too fast, and the skip test's count skips it
-          if not self._arrives_fast(t, sm, v, d):
+          if not self._commit_blocked(t, sm, v, d):
             self._commit(t, trigger, now)
         elif d <= self._turn_in(t):
           # the first pulse is due and only the unverified start heading withholds it (a start too slow to measure it,
@@ -774,18 +774,39 @@ class Executor:
     """This tick's skip-test verdict for t (plan 5.8): the predicted speed at turn-in is over v_turn plus the tolerance. One
     prediction per tick, shared by the skip count and the commit guard, so a tick that counts toward a skip never also
     commits the first pulse (EX1-UNPLACED-COMMIT). With openpilot longitudinal it integrates the law NavSpeed is sent
-    (EX-4): every cap, under the approach hold, as _v_target publishes it; without, the driver brakes at decel_mps2."""
+    (EX-4): every cap, under the approach hold, as _v_target publishes it; without, the driver brakes at decel_mps2. Each
+    fresh verdict also keeps the run of calm ones the commit guard needs (_commit_blocked)."""
     if t.speed is None:
       return False
     if t.judged != self.t:
       approach, d_ti = self.profile.approach, self.profile.turn.d_ti_m
       if self.long_control:
-        caps, k = self._caps(self.progress, t)
+        caps, k, _ = self._caps(self.progress, t)
         predicted = self._predict(sm, v, caps, k, self.hold)
       else:
         predicted = braked_speed(v, d, approach, d_ti)
       t.judged, t.fast = self.t, predicted > t.speed.v_turn + skip_tolerance(t.speed, approach)
+      if t.fast:
+        t.was_fast, t.calm_frames = True, 0
+      else:
+        t.calm_frames += 1
     return t.fast
+
+  def _commit_blocked(self, t: _Track, sm, v: float, d: float) -> bool:
+    """The commit guard, the whole of it (EX1-UNPLACED-COMMIT, R2-GUARD-FLICKER): True withholds the first pulse due this
+    tick. Never into a turn the car cannot slow for, however it got here (a fix that became usable inside the window):
+    not on a tick whose verdict is too fast, and, once any verdict has judged the turn too fast, not before skip_frames
+    consecutive verdicts say it is not, the same debounce the skip has. So one low aEgo or aTarget reading during the
+    skip count cannot commit a turn the count would skip, and the count skips it. Verdicts that settle into neither count
+    can carry a turn past its vertex unpulsed: _unpulsed then judges it as any other (taken, or the loud missed path). A
+    turn never judged fast commits on its first verdict: a turn a few metres after the last (EX-12) pulses at once. Keeps
+    have no corner speed and are never withheld. One method, so a harness can lift the whole guard
+    (replay_nav_model.BypassExecutor)."""
+    if t.speed is None:
+      return False
+    if self._arrives_fast(t, sm, v, d):
+      return True
+    return t.was_fast and t.calm_frames < self.profile.approach.skip_frames
 
   def _slow_prompt(self, t: _Track, v: float, d: float) -> None:
     """Without openpilot longitudinal nothing slows the car: "Slow for turn" once per turn, 2 s before the driver must
@@ -1378,23 +1399,23 @@ class Executor:
     executing = self.active if self.active is not None and self.active.phase == EXECUTING else None
     return [(t, d) for t, d in out if d > release or t is executing]
 
-  def _caps(self, progress: Progress, target: _Track | None = None) -> tuple[list[Cap], int | None]:
-    """The turns _capped lists as speed_model Caps, and the index of `target` among them, or else of the turn the
-    approach hold guards: the nearest whose turn-in is ahead, within HOLD_RANGE_M."""
+  def _caps(self, progress: Progress, target: _Track | None = None) -> tuple[list[Cap], int | None, _Track | None]:
+    """The turns _capped lists as speed_model Caps, the index of `target` among them, or else of the turn the approach
+    hold guards (the nearest whose turn-in is ahead, within HOLD_RANGE_M), and that turn's track."""
     d_ti = self.profile.turn.d_ti_m
-    caps, k = [], None
+    caps, k, guarded = [], None, None
     for t, d in self._capped(progress):
       after = t.wide if t.wide is not None else t.speed
       caps.append(Cap(d, t.speed.v_turn, after.v_turn))
       if target is not None:
         if t is target:
-          k = len(caps) - 1
+          k, guarded = len(caps) - 1, t
       elif d_ti < d <= d_ti + HOLD_RANGE_M and (k is None or d < caps[k].d):
-        k = len(caps) - 1
+        k, guarded = len(caps) - 1, t
     if target is not None and k is None:  # a turn not capped: its own command only, as before
       caps.append(Cap(target.d, target.speed.v_turn, target.speed.v_turn))
-      k = len(caps) - 1
-    return caps, k
+      k, guarded = len(caps) - 1, target
+    return caps, k, guarded
 
   def _predict(self, sm, v: float, caps: list[Cap], k: int, hold: float) -> float:
     cs = sm['carState']
@@ -1412,9 +1433,11 @@ class Executor:
     reach turn-in faster than it can shed; the hold keeps the command at the highest speed from which the stock cruise law
     still reaches the guarded turn's turn-in at v_turn + skip_tol_rate_mps - HOLD_MARGIN_MPS at most. It is never above
     the plain command, so a car on or above the curve gets plan 5.8's law unchanged, and the skip test (_too_fast)
-    integrates the same command. Without openpilot longitudinal nothing follows the command and there is no hold."""
+    integrates the same command. Before commit a hold that no command down to the floor makes meet aim is released, and
+    the skip test decides; for the committed turn no skip test runs, so the hold stays at its floor (R1). Without
+    openpilot longitudinal nothing follows the command and there is no hold."""
     approach, d_ti = self.profile.approach, self.profile.turn.d_ti_m
-    caps, k = self._caps(progress)
+    caps, k, guarded = self._caps(progress)
     if not caps:
       self.hold = math.inf
       return NO_CAP
@@ -1425,7 +1448,7 @@ class Executor:
       v = cs.vEgo
       aim = caps[k].v_turn + approach.skip_tol_rate_mps - HOLD_MARGIN_MPS
       hold = approach_hold(v, cs.aEgo, sm['longitudinalPlan'].aTarget, caps, k, aim, self._v_set(cs, v), approach, d_ti,
-                           self.hold)
+                           self.hold, committed=guarded is not None and guarded is self.active)
     if math.isinf(hold) != math.isinf(self.hold):  # a hold starts or ends: logged once each, not as it rises
       self._log(self.t, 'hold', None, hold=None if math.isinf(hold) else round(hold, 2), plain=round(plain, 2))
     self.hold = hold

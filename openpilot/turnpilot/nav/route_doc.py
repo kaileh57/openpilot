@@ -315,6 +315,7 @@ def _body(doc: dict, pose: Pose | None, size: int, gz: bool) -> RouteDoc | Contr
       raise _Refused(FORMAT, 'osrm is not an object')
     return _route(doc, 'osrm', osrm.get('steps'), {}, pose, size, gz)
   if 'destination' in doc:
+    _optional_text(doc, 'parent', ID_MAX)  # read by the link (handshake rule 5), capped as a route's is
     return Control(DESTINATION, _id(doc), _destination(doc['destination']), size, gz)
   raise _Refused(EMPTY, 'no route, osrm, cancel or destination')
 

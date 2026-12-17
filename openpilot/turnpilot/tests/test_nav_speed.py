@@ -7,9 +7,12 @@ LongitudinalPlanner with the hunks applied, fed plain dicts as the longitudinal 
 NavSpeed catches every exception (a plannerd crash disengages openpilot), so the tripwires below (NoSm, CarStateOnly)
 cannot fail a test by raising: every test that uses one also asserts that NavSpeed recorded no fault.
 """
+import contextlib
 import math
+import tempfile
 import time
 from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -82,6 +85,17 @@ def committed(d: float, v_turn: float = 1.84, phase: str = 'committed', **fields
 
 def inject(nav: NavSpeed, msg, t: float) -> None:
   nav.reader.sm.update_msgs(t, [msg])
+
+
+@contextlib.contextmanager
+def broken_provisional():
+  """provisional.json truncated: every tuning.load meanwhile (NavSpeed's, selfdrived's view's, navd's ProfileTracker's) reads
+  it from a scratch profiles directory and raises ProfileError from the real parser."""
+  load = tuning.load
+  with tempfile.TemporaryDirectory() as d:
+    (Path(d) / 'provisional.json').write_text('{"schema": 1, "source": "truncated"')
+    with mock.patch.object(tuning, 'load', lambda model, profiles_dir=None: load(model, Path(d))):
+      yield
 
 
 def selfdrive_state(alert_type: str = ''):
@@ -742,6 +756,51 @@ class TestFaults(OpenpilotTestCase):
     self.assertNotEqual(planner.source, LPS.turnPilot)
     events = mock.Mock(names=[], add=mock.Mock(side_effect=Boom('add')))
     planner.nav_speed.update({'carState': car.CarState(vEgo=5.)}, events)  # events_sp.add raising is contained too
+
+  def test_broken_profile_still_relays_navd(self):
+    """DRV-2 with provisional.json broken: NavSpeed faults as plannerd starts, hands back once, and its outputs stay stock for
+    the whole run (no recovery without a profile), but it still reads navd's intent through its own reader, fresh within
+    FALLBACK_STALE_S, and relays the TurnPilot events navd lists, such as navd's own no-profile handback mid-drive."""
+    with broken_provisional():
+      bench = Bench(faults=1)
+    self.assertIsNotNone(bench.nav.reader, "NavSpeed has no intent reader: nothing navd lists reaches the driver")
+    self.assertEqual(nav_speed.FALLBACK_STALE_S, PROFILE.intent.stale_s)
+    no_profile = (HANDBACK, 'Turn timing profile unreadable: you take the turns', '')
+    skip = (EventNameSP.tpNavSkip, 'Turn skipped: too fast', '')
+    prompt = (EventNameSP.tpNavPrompt, 'Route needed from phone', '')
+    rows = []
+    for k in range(260):
+      if k < 170:  # then navd stops publishing: the last intent, listing the prompt, goes stale
+        alerts = (no_profile,) if 100 <= k < 103 else (skip,) if 150 <= k < 153 else (prompt,) if k == 169 else ()
+        bench.send(committed(30., alerts=alerts) if k < 50 else intent(alerts, state='active', routeId='r1'))
+      rows.append((bench.step(8.), bench.nav.v_target, bench.nav.a_cruise_min(LPS.turnPilot)))
+    listed = {event: [k for k, (names, _, _) in enumerate(rows) if event in names] for event in (HANDBACK, skip[0], prompt[0])}
+    self.assertEqual(listed[HANDBACK], [0, 1, 2, 100, 101, 102])  # its own, then navd's
+    self.assertEqual(listed[skip[0]], [150, 151, 152])
+    self.assertEqual(listed[prompt[0]], list(range(169, 179)))  # fresh for FALLBACK_STALE_S
+    self.assertFalse(any(TAKE_CONTROL in names for names, _, _ in rows))
+    self.assertTrue(all(cap == NO_CAP and clip == 0. for _, cap, clip in rows))
+    self.assertTrue(bench.nav.faulted)
+    self.assertEqual(self.log.exception.call_count, 1)
+    self.assertFalse(any(c.args[0] == 'turnpilot.nav_speed_recovered' for c in self.log.event.call_args_list))
+
+  def test_broken_profile_relay_reaches_the_plan(self):
+    """The same through the real planner: navd's listed handback goes into longitudinalPlanSP.events (the planner's events_sp,
+    as publish_longitudinal_plan_sp writes them) after NavSpeed's own, and the planner never takes NavSpeed's target."""
+    with broken_provisional():
+      planner = self.planner(12.)
+    handbacks, sources = [], []
+    for k in range(100):
+      if planner.nav_speed.reader is not None:
+        feed(planner, intent(((HANDBACK, 'Turn timing profile unreadable: you take the turns', ''),) if 60 <= k < 63 else (),
+                             state='active', routeId='r1', phase='armed', maneuverDistance=40., vTurn=1.84, vTarget=6.5))
+      planner.update(planner_sm(12., 15.))
+      sources.append(planner.source)
+      if HANDBACK in [e.name for e in planner.events_sp.to_msg()]:
+        handbacks.append(k)
+    self.assertEqual(handbacks, [0, 1, 2, 60, 61, 62])
+    self.assertNotIn(LPS.turnPilot, sources)
+    self.assertEqual((planner.nav_speed.faults, planner.nav_speed.faulted), (1, True))
 
 
 class TestNavdWatch(OpenpilotTestCase):

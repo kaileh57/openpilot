@@ -23,7 +23,7 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.turnpilot.intent import INTENT_VERSION, TP_INTENT
 from openpilot.turnpilot.nav import tuning
-from openpilot.turnpilot.nav.executor import GPS, Executor
+from openpilot.turnpilot.nav.executor import ALREADY_PASSED, GPS, LEAD, TOO_FAST, Executor
 from openpilot.turnpilot.nav.maneuvers import derive
 from openpilot.turnpilot.nav.outputs import Counters
 from openpilot.turnpilot.nav.route_doc import parse
@@ -212,6 +212,29 @@ class TestNavModelAnalysis(unittest.TestCase):
       self.assertFalse(ex._too_fast(track, None, 9., 30.))
     self.assertEqual(ex.would_skip, {4: {'d': 41.05, 'v': 10.43, 'v_turn': 1.64}})
 
+  def test_bypass_arm_pulses_a_turn_the_skip_test_would_skip(self):
+    # 3c ladder regression: the stage 3c commit guard withheld arm B's first pulse on every turn the human drove faster than
+    # v_turn (BypassExecutor lifted only the skip), so pulses_on_trigger and clear_decays_faster failed on all four --ab
+    # runs. A far-side left placed at once 40 m ahead at 11.2 m/s that the car does not slow for: the live executor skips
+    # it too fast with no pulse; arm B records that verdict and pulses on the far lead, as through stage 3b
+    from openpilot.turnpilot.nav.tests.test_executor import Sim, far_left
+    for bypass in (False, True):
+      with self.subTest(bypass=bypass):
+        sim = Sim(far_left(s=40., R=12.), v=11.2, v_set=11.2, follow_cap=False)
+        if bypass:
+          sim.ex = r4.BypassExecutor(sim.maneuvers, PROFILE, Counters())
+        t = sim.ex.tracks[1]
+        sim.until(lambda g, t=t: t.phase in ('done', 'skipped', 'missed') or t.latch is not None, limit_s=10.)
+        pulses = [e for e in sim.events if e['event'] == 'pulse' and e['idx'] == 1]
+        if not bypass:
+          self.assertEqual((t.phase, t.cause, pulses), ('skipped', TOO_FAST, []))
+          continue
+        self.assertEqual([e['trigger'] for e in pulses], [LEAD])
+        self.assertLessEqual(pulses[0]['d'], PROFILE.pulse.far_lead_no_openings_m)
+        self.assertEqual(t.phase, 'committed')
+        self.assertIn(1, sim.ex.would_skip)  # the verdict it bypassed is on record
+        self.assertGreater(sim.ex.would_skip[1]['d'], pulses[0]['d'])
+
   def test_bypass_car_builds_bypass_executors_that_share_its_verdicts(self):
     from opendbc.car.structs import car
     route = SimpleNamespace(maneuvers=derive(parse(json.loads(Path(r5.DEMO_DOC).read_text()))))
@@ -317,7 +340,9 @@ class TestNavModelAnalysis(unittest.TestCase):
     v = r4.verdicts(dict(base, maneuvers=[keep, jump_skip]))['pulses_on_trigger']
     self.assertTrue(v['pass'])
     self.assertEqual(v['measured']['skipped_in_window'], [(4, 'turn', 'positionJump', -3.1)])
-    behind = maneuver(5, [{'what': 'skipped', 'cause': 'startsBehind', 'behind': True, 'd': -2.}])
+    # a turn first seen behind the car mid-route: since stage 3c the executor logs it alreadyPassed (startsBehind is the
+    # route start's, never behind)
+    behind = maneuver(5, [{'what': 'skipped', 'cause': ALREADY_PASSED, 'behind': True, 'd': -2.}])
     self.assertEqual(r4.outcome_of(behind)['behind'], True)
     folded = maneuver(6, [{'what': 'manualPassed'}])
     self.assertEqual(r4.outcome_of(folded)['label'], 'manual')

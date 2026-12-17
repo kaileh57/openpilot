@@ -29,6 +29,13 @@ recurs keeps the outputs stock and raises nothing more. navd is not told: it kee
 the cap, so it skips an approach the car is now too fast for, but that test pauses while stopping, so a turn taken from a
 stop runs without TurnPilot's cap.
 
+A turn timing profile that does not load (provisional.json broken, DRV-2) is a fault that lasts the plannerd run: every
+update raises without a profile, so the episode never ends. The intent reader is built apart from the profile, and
+NavSpeed still relays the TurnPilot events that intent fresh within FALLBACK_STALE_S lists, so navd's handbacks (its
+no-profile one, the link's) reach the driver. selfdrived's view fails on the same file and shows each with its event's
+generic text and the cause on the second line (turnpilot/events.py). Without a profile NavSpeed tracks no maneuver and
+announces no navd stop: its own handback has already said that navigation stopped.
+
 Announcements. selfdrived drops plannerd's events until it has initialized (up to 6 s into a drive), and its 5 s startup
 alert outranks every TurnPilot alert, so an alert listed for only a few frames at drive start is never shown. Each alert
 NavSpeed raises on its own (a stop's or a fault's handback, a fault's take-control alert) is listed for HANDBACK_FRAMES
@@ -76,6 +83,7 @@ EVENT_NAME_SP = {v: k for k, v in EventNameSP.schema.enumerants.items()}
 OWN_ALERTS = (EventNameSP.tpNavHandback, EventNameSP.tpNavTakeControl)
 MAX_DT = 1.  # s: the longest gap between two updates counted as travel
 RECOVER_FRAMES = 20  # planner frames in a row without a fault (1 s) that end a fault episode
+FALLBACK_STALE_S = 0.5  # s: provisional.json's intent.stale_s, which intent is read with while no profile loaded
 
 NAVD = 'navd'
 MANAGER_STATE = 'managerState'
@@ -237,6 +245,9 @@ class NavSpeed:
       # The provisional profile, as in turnpilot/events.py: the planner's sm says nothing about which model runs, and the
       # stale threshold must match the one selfdrived uses for the alert texts.
       self.profile = tuning.load(tuning.PROVISIONAL) if profile is None else profile
+    except Exception:
+      self._fault('init')
+    try:  # apart from the profile: without one, NavSpeed still relays what navd lists
       self.reader = IntentReader() if reader is None else reader
       self.watch = NavdWatch() if watch is None else watch
     except Exception:
@@ -337,8 +348,12 @@ class NavSpeed:
       self.odometer += max(sm['carState'].vEgo, 0.) * dt
     self.reader.update()
     down = self.watch.update(now)
-    intent = self.reader.get(self.profile.intent.stale_s, now)
+    intent = self.reader.get(FALLBACK_STALE_S if self.profile is None else self.profile.intent.stale_s, now)
     cause = stop_cause(intent)
+    if self.profile is None:  # the fault lasts: outputs stay stock, but what navd lists still reaches the driver
+      if cause is None:
+        self._relay(intent, events_sp)
+      raise tuning.ProfileError("no turn timing profile loaded")
     if cause is None:
       self._follow(intent, events_sp)
     elif self.reader.seen:
@@ -353,6 +368,9 @@ class NavSpeed:
       self.intent = intent
       self.committed = self._commitment(intent)
     self.cap = intent.vTarget
+    self._relay(intent, events_sp)
+
+  def _relay(self, intent, events_sp: EventsBase) -> None:
     listed = {entry.event for entry in intent.alerts if entry.text1}
     # only TurnPilot events: any other id could change engagement, and one unknown to EVENTS_SP crashes selfdrived
     for event in sorted(listed & TP_ALERTS.keys()):

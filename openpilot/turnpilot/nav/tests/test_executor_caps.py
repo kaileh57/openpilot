@@ -3,16 +3,20 @@ manual one are handed to the driver with it (EX-6), the plan never raises the co
 the published command never accelerates the car past what it can still shed (EX-3, EX-4). Stage 3c: a fix that becomes
 usable inside the pulse window never commits a pulse at speed (EX1-UNPLACED-COMMIT), and a coarse estimate is capped on
 its near edge, so such turns are turned rather than skipped (EX1-SKIPS-WHERE-BASE-TURNED); the approach hold moves with
-the law and never restarts from the floor.
+the law and never restarts from the floor. Stage 3d: once a turn is judged too fast, one low reading cannot commit it
+(R2-GUARD-FLICKER), and a committed turn's hold stays at its floor rather than release (R1-HOLD-GIVEUP-AFTER-COMMIT).
 
 Driven through test_executor's simulated model and car.
 """
+import contextlib
 import math
 import unittest
+from unittest import mock
 
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
+import openpilot.turnpilot.nav.tests.test_executor as sim_module
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.turnpilot.intent import NO_CAP
 from openpilot.turnpilot.nav import speed_model
@@ -33,6 +37,37 @@ def texts(sim: Sim) -> list[str]:
 
 def ended(g) -> bool:
   return g.phase in ('done', 'missed', 'skipped')
+
+
+@contextlib.contextmanager
+def one_reading_off(sim: Sim, when, d_ego: float = 0., d_target: float = 0.):
+  """On the first tick when(sim) holds, the aEgo and aTarget READINGS the executor gets are off by d_ego and d_target (one
+  50 ms reading); the Sim car's own dynamics stay exact. Yields a dict whose 'tick' is that tick's index in sim.log."""
+  real, state = sim_module.services, {'tick': None}
+
+  def services(model, v, a, *args, a_target=0., **kw):
+    if state['tick'] is None and when(sim):
+      state['tick'] = len(sim.log)
+      a, a_target = a + d_ego, a_target + d_target
+    return real(model, v, a, *args, a_target=a_target, **kw)
+  with mock.patch.object(sim_module, 'services', services):
+    yield state
+
+
+def drive_turn(sim: Sim, idx: int = 1, limit_s: float = 60.) -> dict:
+  """Drive until maneuver idx ends: its phase and cause, the tick index of its first pulse (or None), and the true speed
+  where the executor's d reaches turn-in after commit (None without a pulse)."""
+  t = sim.ex.tracks[idx]
+  first, v_ti = None, None
+  for _ in range(int(limit_s / DT)):
+    sim.tick()
+    if first is None and any(e['event'] == 'pulse' and e.get('idx') == idx for e in sim.events):
+      first = len(sim.log) - 1
+    if v_ti is None and t.latch is not None and t.d <= D_TI:
+      v_ti = sim.v
+    if t.phase in ('done', 'skipped', 'missed'):
+      break
+  return {'phase': t.phase, 'cause': t.cause, 'first': first, 'v_ti': v_ti}
 
 
 class TestNoPositionNoCap(unittest.TestCase):
@@ -382,6 +417,23 @@ class TestApproachHold(unittest.TestCase):
           self.assertLessEqual(arrival, v_turn + APPROACH.skip_tol_rate_mps)
           self.assertEqual(over, [])
 
+  def test_committed_turn_keeps_its_hold(self):
+    # R1-HOLD-GIVEUP-AFTER-COMMIT (stage3c review r1): a left (R 25, lateral-bound) from a stop 25 m out commits at 19.9 m
+    # with the hold on a knife edge, pred(floor) = aim. One aEgo reading 0.05-0.2 m/s^2 high after commit found no hold
+    # down to the floor, approach_hold returned inf ('the skip test decides') though no skip test runs after commit, and
+    # the plain curve pulled the car into turn-in at 6.05 m/s (limit 5.98). Committed, the hold stays at its floor
+    speed = turn_speed(25., LIMITS)
+    limit = speed.v_turn + skip_tolerance(speed, APPROACH)
+    for d_ego in (0., 0.05, 0.1, 0.2):
+      with self.subTest(d_ego=d_ego):
+        sim = Sim(far_left(s=25., R=25.), v=0., v_set=11.2)
+        t = sim.ex.tracks[1]
+        with one_reading_off(sim, lambda sim, t=t: t.latch is not None and t.d <= 19.5, d_ego=d_ego):
+          run = drive_turn(sim)
+        self.assertEqual(run['phase'], 'done')
+        self.assertLessEqual(run['v_ti'], limit, run)
+        self.assertGreaterEqual(run['v_ti'], speed.v_turn - APPROACH.command_floor_mps, run)  # held, not crawled
+
   def test_prediction_moves_off_from_a_stop(self):
     # the skip test's integration ended at once at v = 0, so a car stopped 30 m before a turn was predicted to reach it at
     # 0 m/s and skipped on its first moving tick (f14)
@@ -411,9 +463,9 @@ class TestApproachHold(unittest.TestCase):
       with self.subTest(R=R, accel=accel, noise=noise):
         ticks = []
 
-        def spy(*args, ticks=ticks):
-          out = real(*args)
-          ticks.append((out, real(*args[:-1], math.inf, 10_000)))  # the law's own hold: from scratch, no budget
+        def spy(*args, ticks=ticks, **kw):
+          out = real(*args, **kw)
+          ticks.append((out, real(*args[:-1], math.inf, 10_000, **kw)))  # the law's own hold: from scratch, no budget
           return out
         sim = Sim(far_left(s=110., R=R), v=v0, v_set=15., follow_cap=False)
         rng = np.random.default_rng(0)
@@ -613,6 +665,53 @@ class TestLateFix(unittest.TestCase):
         v_turn = turn_speed(8., LIMITS).v_turn
         for d, cap in before:
           self.assertAlmostEqual(cap, command(d - (coarse - GATE), v_turn, APPROACH, D_TI), delta=0.25)
+
+
+class TestCommitGuard(unittest.TestCase):
+  """R2-GUARD-FLICKER (stage3c review r2b): the commit guard has the skip's debounce. Once a turn is judged too fast, its
+  first pulse waits for skip_frames consecutive verdicts that say it is not; a turn never judged fast pulses at once."""
+
+  def test_one_low_reading_during_the_skip_count_does_not_commit(self):
+    # far-side lefts placed at once, the car accelerating toward them: with exact readings each is skipped too fast with
+    # no pulse. One tick's aTarget (or aEgo and aTarget) reading low, after k fast verdicts, read 'not fast' and committed
+    # the pulse: turn-in 3.1 / 3.75 / 6.09 m/s against limits 2.86 / 2.86 / 5.98
+    cases = [(12., 14., 3., 1.5, 0., -0.2, k) for k in (1, 2, 3)]
+    cases += [(12., 12., 3., 1.5, -0.5, -0.5, k) for k in (1, 2, 3)]
+    cases += [(25., 20., 8., 0., 0., -0.2, k) for k in (1, 2, 3, 4)]
+    cases += [(25., 20., 8., 0., -0.1, -0.1, 1)]
+    for R, d0, v0, a0, d_ego, d_target, k in cases:
+      with self.subTest(R=R, d0=d0, v0=v0, d_ego=d_ego, d_target=d_target, k=k):
+        sim = Sim(far_left(s=d0, R=R), v=v0, v_set=11.2)
+        sim.a = sim.a_target = sim.a_cruise = a0
+        t = sim.ex.tracks[1]
+        with one_reading_off(sim, lambda sim, t=t, k=k: t.latch is None and t.fast_frames == k, d_ego, d_target) as blip:
+          run = drive_turn(sim)
+        self.assertIsNotNone(blip['tick'])  # the count did reach k
+        self.assertIsNone(run['first'], run)
+        self.assertEqual((run['phase'], run['cause']), ('skipped', TOO_FAST))
+        self.assertIn("Turn skipped: too fast", texts(sim))
+
+  def test_released_after_skip_frames_calm_verdicts(self):
+    # a left approached on the curve from cruise, its far lead (20 m) due on the tick one high aEgo/aTarget reading judges
+    # it too fast: it pulses on the skip_frames-th calm verdict after that one, not before, and is turned. Exact readings
+    # pulse on that very tick
+    frames = APPROACH.skip_frames
+    for R, v0 in ((12., 11.2), (25., 8.94)):
+      for d_a in (0., 3.):
+        with self.subTest(R=R, v0=v0, d_a=d_a):
+          sim = Sim(far_left(s=200., R=R), v=v0, v_set=v0)
+          t = sim.ex.tracks[1]
+          with one_reading_off(sim, lambda sim, t=t: t.latch is None and sim.d <= 20., d_a, d_a) as blip:
+            run = drive_turn(sim, limit_s=80.)
+          self.assertEqual(run['phase'], 'done')
+          self.assertEqual(run['first'] - blip['tick'], frames if d_a else 0, run)
+
+  def test_never_fast_commits_on_its_first_verdict(self):
+    # EX-12 needs it: the turn a few metres after the last pulses on the tick the last is done (TestCloseTurns). Here a
+    # route placed 19 m before a left with the car on its curve: its far lead is due on the first verdict, and pulses then
+    sim = Sim(far_left(s=19., R=12.), v=command(19., turn_speed(12., LIMITS).v_turn, APPROACH, D_TI), v_set=11.2)
+    run = drive_turn(sim)
+    self.assertEqual((run['phase'], run['first']), ('done', 0))
 
 
 if __name__ == '__main__':
