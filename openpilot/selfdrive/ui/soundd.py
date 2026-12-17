@@ -40,6 +40,10 @@ sound_list_sp: dict[int, tuple[str, int | None, float]] = {
   # AudibleAlertSP, file name, play count (none for infinite)
   AudibleAlertSP.promptSingleLow: ("prompt_single_low.wav", 1, MAX_VOLUME),
   AudibleAlertSP.promptSingleHigh: ("prompt_single_high.wav", 1, MAX_VOLUME),
+  # turnpilot: chimes outside the LFS store, relative to the sounds directory
+  AudibleAlertSP.tpPrompt: ("../../../turnpilot/assets/sounds/tp_prompt.wav", 1, MAX_VOLUME),
+  AudibleAlertSP.tpSkip: ("../../../turnpilot/assets/sounds/tp_skip.wav", 1, MAX_VOLUME),
+  AudibleAlertSP.tpHandback: ("../../../turnpilot/assets/sounds/tp_handback.wav", 1, MAX_VOLUME),
 }
 
 sound_list: dict[int, tuple[str, int | None, float]] = {

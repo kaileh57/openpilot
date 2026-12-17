@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TurnPilotRoute",
+  "description": "The route document the phone writes to the TurnPilotRoute param, major version 1. See CONTRACT.md. Unknown fields are allowed and ignored. Every document is at most 60,000 bytes, measured as the UTF-8 length of the compact JSON.",
+  "type": "object",
+  "oneOf": [
+    {"$ref": "#/$defs/v0"},
+    {"$ref": "#/$defs/route"},
+    {"$ref": "#/$defs/osrm"},
+    {"$ref": "#/$defs/gz"},
+    {"$ref": "#/$defs/cancel"},
+    {"$ref": "#/$defs/bareDestination"}
+  ],
+  "$defs": {
+    "v0": {
+      "description": "Shape 1: the companion's RouteCodec output, byte for byte. No v key (or v 0). Executes onroad never: its provider is unknown.",
+      "type": "object",
+      "required": ["steps", "seconds"],
+      "properties": {
+        "v": {"const": 0},
+        "steps": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/appStep"}},
+        "seconds": {"type": "integer", "minimum": 0}
+      },
+      "not": {"anyOf": [{"required": ["route"]}, {"required": ["osrm"]}, {"required": ["gz"]}, {"required": ["cancel"]}]}
+    },
+    "route": {
+      "description": "Shape 2: the v1 envelope around app-style steps.",
+      "allOf": [{"$ref": "#/$defs/envelope"}],
+      "type": "object",
+      "required": ["v", "route"],
+      "properties": {
+        "route": {
+          "type": "object",
+          "required": ["steps"],
+          "properties": {
+            "seconds": {"type": "number", "minimum": 0},
+            "meters": {"type": "number", "minimum": 0},
+            "steps": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/v1Step"}}
+          }
+        }
+      },
+      "not": {"anyOf": [{"required": ["osrm"]}, {"required": ["gz"]}, {"$ref": "#/$defs/cancelFlag"}]}
+    },
+    "osrm": {
+      "description": "Shape 3: Valhalla format=osrm routes[0].legs[0].steps, unchanged. Normally sent inside a gz wrapper, because it exceeds 60,000 bytes.",
+      "allOf": [{"$ref": "#/$defs/envelope"}],
+      "type": "object",
+      "required": ["v", "osrm"],
+      "properties": {
+        "osrm": {
+          "type": "object",
+          "required": ["steps"],
+          "properties": {"steps": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/osrmStep"}}}
+        }
+      },
+      "not": {"anyOf": [{"required": ["route"]}, {"required": ["gz"]}, {"$ref": "#/$defs/cancelFlag"}]}
+    },
+    "gz": {
+      "description": "Shape 4: base64 of the gzip of a shape 1, 2, 3 or 5 document, never another gz. At most 1,000,000 bytes decompressed.",
+      "type": "object",
+      "required": ["v", "gz"],
+      "properties": {
+        "v": {"const": 1},
+        "gz": {"type": "string", "minLength": 1, "pattern": "^[A-Za-z0-9+/]*={0,2}$"}
+      },
+      "not": {"anyOf": [{"required": ["route"]}, {"required": ["osrm"]}, {"$ref": "#/$defs/cancelFlag"}]}
+    },
+    "cancel": {
+      "description": "Shape 5a: cancel the route with this id. A sentinel, because BLE has no params.remove.",
+      "type": "object",
+      "required": ["v", "cancel", "id"],
+      "properties": {
+        "v": {"const": 1},
+        "cancel": {"const": true},
+        "id": {"$ref": "#/$defs/id"}
+      }
+    },
+    "bareDestination": {
+      "description": "Shape 5b: a destination with no route. The car asks the phone for a route.",
+      "allOf": [{"$ref": "#/$defs/envelope"}],
+      "type": "object",
+      "required": ["v", "destination"],
+      "not": {"anyOf": [{"required": ["route"]}, {"required": ["osrm"]}, {"required": ["gz"]}, {"$ref": "#/$defs/cancelFlag"}]}
+    },
+    "cancelFlag": {"type": "object", "required": ["cancel"], "properties": {"cancel": {"const": true}}},
+    "envelope": {
+      "type": "object",
+      "properties": {
+        "v": {"const": 1},
+        "id": {"$ref": "#/$defs/id"},
+        "seq": {"type": "integer", "minimum": 0},
+        "answers": {"type": "integer", "minimum": 0, "description": "The status request.seq this route answers."},
+        "parent": {"$ref": "#/$defs/id", "description": "The id of the route this one replaces."},
+        "created_ms": {"type": "integer", "minimum": 0, "description": "Phone wall clock. Orders documents; never feeds expiry."},
+        "provider": {"enum": ["valhalla_osrm", "google_routes_v2", "sim", "fixture_osm", "fixture_google", "unknown"]},
+        "precision": {"enum": [5, 6], "description": "Polyline precision of encoded lines. Default 5 for route, 6 for osrm."},
+        "origin": {
+          "type": "object",
+          "required": ["lat", "lon"],
+          "properties": {"lat": {"$ref": "#/$defs/lat"}, "lon": {"$ref": "#/$defs/lon"}, "heading": {"type": "number"}}
+        },
+        "destination": {
+          "type": "object",
+          "required": ["lat", "lon"],
+          "properties": {"lat": {"$ref": "#/$defs/lat"}, "lon": {"$ref": "#/$defs/lon"}, "name": {"type": ["string", "null"]}}
+        }
+      }
+    },
+    "id": {"type": "string", "minLength": 1},
+    "lat": {"type": "number", "minimum": -90, "maximum": 90},
+    "lon": {"type": "number", "minimum": -180, "maximum": 180},
+    "side": {"enum": ["left", "right"]},
+    "appStep": {
+      "description": "One RouteStep as RouteCodec writes it: spoken is omitted when null and seconds when 0. The maneuver is at the first vertex of line.",
+      "type": "object",
+      "required": ["line", "turn", "road"],
+      "properties": {
+        "line": {"type": "string", "minLength": 2, "pattern": "^[?-~]+$"},
+        "turn": {"enum": ["Left", "Right", "Ahead", "Arrive"]},
+        "road": {"type": "string"},
+        "spoken": {"type": ["string", "null"]},
+        "seconds": {"type": "number", "minimum": 0}
+      }
+    },
+    "v1Step": {
+      "description": "An app step plus the optional fields only OSM/Valhalla can fill. Lanes are listed left to right.",
+      "allOf": [{"$ref": "#/$defs/appStep"}],
+      "type": "object",
+      "properties": {
+        "meters": {"type": "number", "minimum": 0},
+        "maneuver": {"type": "string", "description": "The provider's raw value: OSRM 'type|modifier' or a Google Maneuver name."},
+        "lanes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["ind", "valid"],
+            "properties": {"ind": {"type": "array", "items": {"type": "string"}}, "valid": {"type": "boolean"}}
+          }
+        },
+        "lane_count": {"type": "integer", "minimum": 0},
+        "junction": {
+          "type": "object",
+          "properties": {
+            "branches": {"type": "integer", "minimum": 0},
+            "openings": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["m_before", "side"],
+                "properties": {"m_before": {"type": "number", "minimum": 0}, "side": {"$ref": "#/$defs/side"}}
+              }
+            }
+          }
+        },
+        "oneway": {"type": "boolean"},
+        "divided": {"type": "boolean"},
+        "exit": {"type": "string"},
+        "manual": {"type": "boolean"},
+        "driving_side": {"$ref": "#/$defs/side"}
+      }
+    },
+    "osrmStep": {
+      "type": "object",
+      "required": ["geometry", "maneuver"],
+      "properties": {
+        "geometry": {
+          "anyOf": [
+            {"type": "string", "minLength": 2},
+            {
+              "type": "object",
+              "required": ["type", "coordinates"],
+              "properties": {
+                "type": {"const": "LineString"},
+                "coordinates": {"type": "array", "minItems": 2, "items": {"type": "array", "minItems": 2, "items": {"type": "number"}}}
+              }
+            }
+          ]
+        },
+        "maneuver": {
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": {"type": "string"},
+            "modifier": {"type": "string"},
+            "location": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}}
+          }
+        },
+        "name": {"type": "string"},
+        "distance": {"type": "number", "minimum": 0},
+        "duration": {"type": "number", "minimum": 0},
+        "intersections": {"type": "array", "items": {"type": "object"}},
+        "bannerInstructions": {"type": "array", "items": {"type": "object", "required": ["primary"]}},
+        "driving_side": {"$ref": "#/$defs/side"}
+      }
+    }
+  }
+}

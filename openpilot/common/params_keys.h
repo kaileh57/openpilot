@@ -140,7 +140,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ChestnutRetry", {CLEAR_ON_MANAGER_START | CLEAR_ON_IGNITION_ON, BOOL}},
     {"InitialCruiseSpeedKph", {PERSISTENT, INT, "40"}},
     {"NavDestination", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, JSON}},
-    {"NavigationEnabled", {PERSISTENT, BOOL, "0"}},
+    {"NavigationEnabled", {PERSISTENT, BOOL, "1"}},
     {"Offroad_ChestnutModelError", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_Pairing", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_UploadsIgnored", {CLEAR_ON_MANAGER_START, JSON}},
@@ -311,4 +311,11 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"TorqueParamsOverrideEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"TorqueParamsOverrideFriction", {PERSISTENT | BACKUP, FLOAT, "0.1"}},
     {"TorqueParamsOverrideLatAccelFactor", {PERSISTENT | BACKUP, FLOAT, "2.5"}},
+
+    // turnpilot
+    {"TurnPilotModelStatus", {CLEAR_ON_MANAGER_START, JSON}},
+    {"TurnPilotNavMigrated", {PERSISTENT, BOOL}},
+    {"TurnPilotNavStatus", {CLEAR_ON_MANAGER_START | DONT_LOG, JSON}},
+    {"TurnPilotPhone", {CLEAR_ON_MANAGER_START | DONT_LOG, JSON}},
+    {"TurnPilotRoute", {CLEAR_ON_MANAGER_START | DONT_LOG, JSON}},
 };

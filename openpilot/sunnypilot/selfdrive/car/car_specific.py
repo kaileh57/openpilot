@@ -11,6 +11,7 @@ from opendbc.car import structs
 from opendbc.car.chrysler.values import RAM_DT
 from openpilot.selfdrive.selfdrived.events import Events
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+from openpilot.turnpilot.events import tp_hold_prompt
 
 EventName = log.OnroadEvent.EventName
 EventNameSP = custom.OnroadEventSP.EventName
@@ -47,5 +48,9 @@ class CarSpecificEventsSP:
         if CS.cruiseState.standstill and not CS.brakePressed and self.CP_SP.enableGasInterceptor:
           if events.has(EventName.resumeRequired):
             events.remove(EventName.resumeRequired)
+
+    # turnpilot: the RES prompt replaces stock's silent banner; polled every frame to keep the intent reader fresh
+    if tp_hold_prompt() and events.has(EventName.resumeRequired):
+      events.remove(EventName.resumeRequired)
 
     return events_sp

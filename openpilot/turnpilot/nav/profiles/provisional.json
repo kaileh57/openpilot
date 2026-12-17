@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "source": "NAV_PLAN.md provisional constants (v1 schedule, sections 5.1, 5.3, 5.5, 5.8, 5.9); re-measure with WP0, WP14 and R6",
+  "pulse": {
+    "refresh_margin_frames": 6,
+    "curb_window_m": 20.0,
+    "curb_anchor_max_m": 8.0,
+    "curb_deadline_m": 5.0,
+    "curb_deadline_max_std_m": 2.0,
+    "anchor_agree_m": 4.0,
+    "anchor_agree_std_scale": 2.0,
+    "far_lead_s": 6.0,
+    "far_lead_min_m": 15.0,
+    "far_lead_max_m": 40.0,
+    "far_lead_no_openings_m": 20.0,
+    "entry_pulse_m": 10.0,
+    "entry_quiet_s": 1.5,
+    "keep_lead_min_m": 60.0,
+    "keep_lead_s": 5.0,
+    "keep_stop_past_gore_m": 20.0,
+    "no_edge_turned_deg": 15.0,
+    "no_edge_curvature_per_m": 0.005,
+    "resume_margin_deg": 30.0,
+    "stop_clear_max_deg": 5.0,
+    "done_min_deg": 25.0,
+    "done_margin_deg": 10.0
+  },
+  "response": {
+    "desire_prob": 0.3,
+    "window_s": 1.5
+  },
+  "anchor": {
+    "open_dy_m": 1.5,
+    "max_x_m": 30.0,
+    "edge_std_max": 0.65,
+    "line_prob_min": 0.5
+  },
+  "turn": {
+    "lat_accel_scale": 0.8,
+    "omega_max_dps": 90.0,
+    "l_ramp_m": 6.0,
+    "d_ti_m": 5.0
+  },
+  "approach": {
+    "decel_mps2": 1.0,
+    "a_cruise_min_mps2": -1.5,
+    "command_offset_mps": 1.0,
+    "command_floor_mps": 0.4,
+    "skip_tol_lateral_mps": 0.5,
+    "skip_tol_rate_mps": 0.15,
+    "skip_frames": 5,
+    "release_past_vertex_m": 10.0,
+    "lag_s": 0.3
+  },
+  "position": {
+    "gate_std_m": 4.0
+  },
+  "intent": {
+    "fresh_s": 0.25,
+    "stale_s": 0.5
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TurnPilotPhone",
+  "description": "The phone's hello, written to the TurnPilotPhone param on connect and with each route send. No heartbeat. See CONTRACT.md. Unknown fields are allowed and ignored.",
+  "type": "object",
+  "required": ["v", "app", "ver", "link"],
+  "properties": {
+    "v": {"const": 1},
+    "app": {"type": "string", "minLength": 1},
+    "ver": {"type": "string", "minLength": 1},
+    "link": {"enum": ["ble", "sunnylink", "ssh", "local"]},
+    "seq": {"type": "integer", "minimum": 0},
+    "ts_ms": {"type": "integer", "minimum": 0}
+  }
+}

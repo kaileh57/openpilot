@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TurnPilotNavStatus",
+  "description": "What navd writes to the TurnPilotNavStatus param on every transition and every 60 s while following. See CONTRACT.md. Unknown fields are allowed and ignored. Names follow the companion's CarLive and Guidance.",
+  "type": "object",
+  "required": ["v", "proto", "caps", "exec_providers", "boot", "seq", "ts_ms", "onroad", "route"],
+  "properties": {
+    "v": {"const": 1},
+    "proto": {
+      "type": "object",
+      "required": ["min", "max"],
+      "properties": {"min": {"type": "integer", "minimum": 0}, "max": {"type": "integer", "minimum": 0}}
+    },
+    "caps": {"type": "array", "items": {"enum": ["v0", "gz", "osrm", "cancel", "bare_destination", "lanes", "keep"]}},
+    "exec_providers": {"type": "array", "items": {"$ref": "#/$defs/provider"}},
+    "boot": {"type": "string", "minLength": 1},
+    "seq": {"type": "integer", "minimum": 0},
+    "ts_ms": {"type": "integer", "minimum": 0},
+    "last_active_mono": {"type": "number", "minimum": 0},
+    "onroad": {"type": "boolean"},
+    "route": {
+      "type": "object",
+      "required": ["id", "state"],
+      "properties": {
+        "id": {"type": ["string", "null"]},
+        "state": {"enum": ["idle", "pending", "held", "active", "rerouting", "replace_pending", "suspended", "arrived", "ended", "rejected"]},
+        "reason": {"type": ["string", "null"]},
+        "provider": {"anyOf": [{"$ref": "#/$defs/provider"}, {"type": "null"}]},
+        "answers": {"type": ["integer", "null"], "minimum": 0},
+        "received_mono": {"type": ["number", "null"], "minimum": 0},
+        "executable": {"type": "boolean"}
+      }
+    },
+    "progress": {
+      "type": ["object", "null"],
+      "properties": {
+        "step": {"type": "integer", "minimum": 0},
+        "s": {"type": "number"},
+        "m_to_next": {"type": "number"},
+        "m_left": {"type": "number", "minimum": 0},
+        "s_left": {"type": "number", "minimum": 0},
+        "gps": {"enum": ["ok", "deadReckoning", "lost"]}
+      }
+    },
+    "next": {
+      "type": ["object", "null"],
+      "properties": {
+        "step": {"type": "integer", "minimum": 0},
+        "turn": {"enum": ["Left", "Right", "Ahead", "Arrive"]},
+        "kind": {"enum": ["none", "turn", "keep", "manual", "arrive"]},
+        "side": {"enum": ["none", "left", "right"]},
+        "angle": {"type": "number", "minimum": -180, "maximum": 180},
+        "road": {"type": "string"},
+        "phase": {"enum": ["pending", "prepare", "armed", "committed", "executing", "done", "skipped", "missed", "manual"]},
+        "v_turn": {"type": ["number", "null"], "minimum": 0},
+        "manual": {"type": "boolean"}
+      }
+    },
+    "lane": {
+      "type": ["object", "null"],
+      "properties": {
+        "need": {"enum": ["none", "left", "right", null]},
+        "why": {"type": ["string", "null"]},
+        "stage": {"enum": ["Off", "Waiting", "Changing"]},
+        "by": {"type": ["string", "null"]}
+      }
+    },
+    "car": {
+      "type": ["object", "null"],
+      "properties": {
+        "pilot": {"enum": ["Off", "Ready", "Engaged", "Overriding"]},
+        "blinker": {"enum": ["Left", "Right", null]},
+        "blindSpot": {"enum": ["Left", "Right", null]},
+        "laneTimer": {"type": "integer"}
+      }
+    },
+    "request": {
+      "type": ["object", "null"],
+      "properties": {
+        "seq": {"type": "integer", "minimum": 0},
+        "kind": {"enum": ["reroute", "route"]},
+        "reason": {"type": ["string", "null"]},
+        "since_ms": {"type": "integer", "minimum": 0},
+        "pose": {
+          "type": "object",
+          "required": ["lat", "lon"],
+          "properties": {
+            "lat": {"type": "number", "minimum": -90, "maximum": 90},
+            "lon": {"type": "number", "minimum": -180, "maximum": 180},
+            "bearing": {"type": ["number", "null"]},
+            "speed": {"type": ["number", "null"], "minimum": 0},
+            "acc": {"type": ["number", "null"], "minimum": 0}
+          }
+        },
+        "avoid": {
+          "type": ["object", "null"],
+          "properties": {
+            "step": {"type": "integer", "minimum": 0},
+            "lat": {"type": "number", "minimum": -90, "maximum": 90},
+            "lon": {"type": "number", "minimum": -180, "maximum": 180},
+            "kind": {"enum": ["none", "turn", "keep", "manual", "arrive"]},
+            "side": {"enum": ["none", "left", "right"]}
+          }
+        }
+      }
+    },
+    "phone": {
+      "type": ["object", "null"],
+      "properties": {
+        "state": {"enum": ["ok", "lost", "unknown"]},
+        "link": {"enum": ["ble", "sunnylink", "ssh", "local", null]}
+      }
+    },
+    "alert": {
+      "type": ["object", "null"],
+      "properties": {"event": {"type": "string"}, "text": {"type": "string"}}
+    }
+  },
+  "$defs": {
+    "provider": {"enum": ["valhalla_osrm", "google_routes_v2", "sim", "fixture_osm", "fixture_google", "unknown"]}
+  }
+}

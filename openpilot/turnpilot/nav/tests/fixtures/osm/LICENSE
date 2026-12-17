@@ -1,0 +1,20 @@
+The route fixtures in this directory are derived from OpenStreetMap data.
+
+(c) OpenStreetMap contributors. The data is available under the Open Database License 1.0 (ODbL):
+https://opendatacommons.org/licenses/odbl/1-0/
+Copyright and attribution details: https://www.openstreetmap.org/copyright
+
+These files are a Derivative Database under the ODbL. They are excluded from the MIT license that covers the rest of
+this repository, and any use or redistribution of them must follow the ODbL, including attribution to OpenStreetMap
+contributors and share-alike for derivatives.
+
+Files:
+
+- demo_osm.doc.json: a TurnPilot osrm route document (shape 3, provider fixture_osm). Its steps are the response of the
+  public OSRM demo server for comma's public demo route in San Diego (route 5beb9b58bd12b691/0000010a--a51155e496),
+  unchanged.
+- valhalla_plano.osrm.json: a TurnPilot osrm route document (shape 3, provider fixture_osm) of Valhalla format=osrm steps
+  for a route in Plano, Texas. Changes from the Valhalla response: voiceInstructions removed; the route starts 223 m
+  before its first turn (the first step's geometry, intersections, distance, duration and weight cut to match, and
+  geometry_index values rebased); it ends at the end of the Independence Parkway step, whose banner now announces the
+  arrival, followed by a synthesized arrive step.

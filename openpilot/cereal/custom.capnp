@@ -112,6 +112,9 @@ struct SelfdriveStateSP @0x81c2f05a394cf4af {
 
     promptSingleLow @31;
     promptSingleHigh @32;
+    tpPrompt @33;
+    tpSkip @34;
+    tpHandback @35;
   }
 }
 
@@ -306,6 +309,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     sccVision @1;
     sccMap @2;
     speedLimitAssist @3;
+    turnPilot @4;
   }
 
   struct E2eAlerts {
@@ -360,6 +364,11 @@ struct OnroadEventSP @0xda96579883444c35 {
     e2eChime @23;
     laneChangeRoadEdge @24;
     bigModelReady @25;
+    tpNavInfo @26;
+    tpNavPrompt @27;
+    tpNavSkip @28;
+    tpNavHandback @29;
+    tpNavTakeControl @30;
   }
 }
 
@@ -519,5 +528,89 @@ struct CustomReserved17 @0xa30662f84033036c {
 struct CustomReserved18 @0xc86a3d38d13eb3ef {
 }
 
-struct CustomReserved19 @0xa4f1eb3323f5f582 {
+struct CustomReserved19 @0xa4f1eb3323f5f582 {  # TurnPilot nav intent, service customReserved19 at 20 Hz
+  version @0 :UInt8;
+  routeId @1 :Text;
+  state @2 :NavState;
+  desire @3 :Intent;
+  pulseSeq @4 :UInt32;            # +1 = send one fresh rising edge
+  repulseOk @5 :Bool;             # executor allows Q-6 refresh pulses (approach, < 15 deg turned)
+  clearSeq @6 :UInt32;            # +1 = zero the turn channels of the model's desire memory
+  laneNeed @7 :Side;              # the side a nav lane change is requested on
+  laneNeedId @8 :UInt32;
+  laneOk @9 :Bool;                # lanes.py verdict for laneNeed at this instant
+  turnZone @10 :Bool;             # from the turn prompt through executing: a blinker on maneuverSide is a turn signal
+  vTarget @11 :Float32 = 255;     # m/s command for the turnPilot source; 255 = no cap
+  maneuverIdx @12 :Int16;
+  maneuverKind @13 :Kind;
+  maneuverSide @14 :Side;
+  maneuverAngle @15 :Float32;     # deg, signed
+  maneuverDistance @16 :Float32;  # m to the junction vertex
+  phase @17 :Phase;
+  vTurn @18 :Float32;             # m/s
+  stopping @19 :Bool;             # red-veto verdict
+  positionStd @20 :Float32;       # s_std, m
+  gps @21 :GpsState;
+  fault @22 :Bool;                # navd's own tick failures; consumers treat it like stale intent
+  faultCause @23 :Text;
+  alerts @24 :List(Alert);        # events for NavSpeed to relay, each with its own text
+  requestSeq @25 :UInt32;
+  turnInDistance @26 :Float32;    # m from the vertex where turn-in starts
+  holdPrompt @27 :Bool;           # navd shows "Car holding: press RES when clear"; stock resumeRequired is hidden
+
+  struct Alert {
+    event @0 :UInt16;             # OnroadEventSP.EventName value
+    text1 @1 :Text;
+    text2 @2 :Text;
+  }
+
+  enum NavState {
+    idle @0;
+    pending @1;
+    active @2;
+    rerouting @3;
+    suspended @4;
+    arrived @5;
+    ended @6;
+  }
+
+  enum Intent {
+    none @0;
+    turnLeft @1;
+    turnRight @2;
+    keepLeft @3;
+    keepRight @4;
+  }
+
+  enum Side {
+    none @0;
+    left @1;
+    right @2;
+  }
+
+  enum Kind {
+    none @0;
+    turn @1;
+    keep @2;
+    manual @3;
+    arrive @4;
+  }
+
+  enum Phase {
+    pending @0;
+    prepare @1;
+    armed @2;
+    committed @3;
+    executing @4;
+    done @5;
+    skipped @6;
+    missed @7;
+    manual @8;
+  }
+
+  enum GpsState {
+    ok @0;
+    deadReckoning @1;
+    lost @2;
+  }
 }
