@@ -1,0 +1,6 @@
+# Tests that fail on the dev Mac at the base commit (88990b7f7), on every rerun.
+# green.py treats a failure or error in exactly these IDs as expected.
+# macOS starts multiprocessing workers with spawn, so the SubSocket cannot be pickled:
+openpilot.cereal.messaging.tests.test_messaging.TestMessaging.test_recv_one_retry
+# ProcessLookupError in openpilot/system/manager/process.py on macOS:
+openpilot.selfdrive.controls.tests.test_leads.TestLeads.test_radar_fault
