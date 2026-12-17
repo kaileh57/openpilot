@@ -1,0 +1,1178 @@
+# TurnPilot v2 navigation: build plan
+
+Base design: companion-brain. Both judges ranked it first: judge 1 gave it 31 points (execution-first next at 28), and judge 2 gave it 43 (mvp-ladder next at 42). There was no tie to break. Every item on both graft lists is in this plan or listed in the graft ledger (section 10) with the reason it was changed or dropped. Every `file:line` in this document was opened at 88990b7f7 while writing it. Anything not re-read is marked "research" or "unverified".
+
+This revision resolves 45 review findings: 18 from the codebase review (C1-C18) and 27 from the rules, safety and legal review (S1-S27). The Review log appendix gives each one a one-line resolution. The largest changes are these:
+
+- TurnPilot never disengages openpilot. `tpFault`, the SOFT_DISABLE wrapper and its latch are gone, because after the review no trigger was left for them: the turn-memory clear now runs locally in modeld (S4), and a dead navd or mapsd no longer trips `processNotRunning` (S3).
+- The car executes only OSM-sourced routes by default. Google and v0 documents are parsed but refused onroad until Kellen decides D1 (S19).
+- The turn prompt is distance-based (100 ft plus reaction time before turn-in), and from that moment a turn-side blinker always means "turn", never "lane change" (S1, S17).
+- Every TurnPilot alert sits below every driver-monitoring alert (S2).
+- Corner speed also respects the Prius's steering rate, so a curb-side right is taken at about 1.8 m/s, not 3.1 m/s (S13).
+- Chimes live outside the sunnypilot LFS store (C2). The plan adds a native build step (C3), a data-setup step that runs first (C10), and corrected work-package dependencies (C6).
+
+The judges disagreed on three grafts. One line each:
+
+- **Desire-memory clear.** Judge 1 says build it now. Judge 2 says build it only after logs show over-rotation. It gets built now: judge 1's red veto needs the clear (it clears a pulse when stopping begins with less than 5 deg turned), and v1 already measured the failure it fixes (a leftover pulse turned the car 122-126 deg into a curb). It stays marked unverified until R4 and the car.
+- **Planner decel hunk (`a_cruise_min`).** Judge 1 says ship it. Judge 2 says gate it on evidence. It ships on, for two reasons. Kellen's rule is no features shipped off. The -0.5 m/s^2 cruise clip makes a 35 mph approach to a curb-side right start about 240 m out (section 5.8 simulation), longer than many urban blocks.
+- **Phone heartbeat.** Judge 1 praised it. Judge 2 cut it. It is cut: BLE `params.set` writes with `block=True` (`ble/rpc.py:238`), so each heartbeat is a synchronous flash write inside `bluetooth_manager`.
+
+## Decisions for Kellen (with defaults)
+
+The build proceeds on each default until Kellen says otherwise.
+
+| # | Decision | Default |
+|---|---|---|
+| D1 | Route source for routes the car executes | OSM only: Valhalla `format=osrm` (`valhalla_osrm`), `fixture_osm` and `sim`. navd parses Google (`google_routes_v2`, `fixture_google`) and v0 (`unknown`) documents but refuses them onroad with cause `provider` and "Route source not allowed for driving: send an OSM route". Car-bound destinations come only from an OSM geocoder, and any preview of a car-bound trip draws the exact geometry of the document sent to the car. This changes what the companion session was told: today's app output (v0, built from Google Routes) is refused onroad, and the app must send a v1 envelope with `provider: "valhalla_osrm"` (CONTRACT.md says so). If you accept the Google terms risk, only the provider gate and the withholding rules in section 4 change. |
+| D2 | Signalling without software blinkers | Turns and keeps run on TurnPilot's intent. A chimed "Signal left" prompt fires at least 100 ft plus 2 s of travel before turn-in and repeats every 3 s until you signal. From the prompt on, your turn-side blinker is a turn signal, never a lane change. Nav lane changes wait for your stalk in the requested direction. A hardware blinker interface would remove the stalk step. |
+| D3 | Resume from a stop | A chimed "Car holding: press RES when clear", shown in place of stock's silent "Press Resume to Exit Standstill" banner (U19). `ToyotaStopAndGoHack` goes on after the 120 s empty-lot hold test. A comma pedal is the hardware alternative. |
+| D4 | Enhanced BSM | On only if the trim has BSM radars. It is treated as an extra block, never as permission. |
+| D5 | Where routing runs before the app does | `phone.py` on a laptop with pyvalhalla, over `ssh` on the comma's hotspot or BLE. On-device pyvalhalla stays a later option. |
+| D6 | Valhalla tiles | Built for your home region under `~/turnpilot_data/valhalla/<region>/`. The region name is needed. |
+| D7 | `NavigationEnabled` | On: the default flips to `"1"`, and a one-time migration in navd (`TurnPilotNavMigrated`) turns it on for installs that already stored `"0"`. navd and mapsd are added to selfdrived's ignored processes, so their death never disengages openpilot. mapsd CPU is measured at R6. Map tiles may need comma prime (unverified); a tile failure loses only the panel map. |
+| D8 | Turn speed and approach | v_turn is the lower of a lateral limit (0.8 × `maxLateralAccel` = 1.2 m/s^2) and a steering-rate limit (90 deg/s of wheel over a 6 m turn-in, provisional). That gives about 1.8 m/s for a 90 deg curb-side right and 2.7 m/s for a 90 deg far-side left. The approach curve is 1.0 m/s^2, with the cruise clip at 1.5 while the turn binds, and the command floor 0.4 m/s under v_turn so the car arrives within 0.1 m/s of it. |
+| D9 | Desire-memory clear | On, verified at R4 and on the car |
+| D10 | Arrival | Prompt and navigation end; openpilot stays engaged |
+| D11 | U-turns and roundabouts | Announced at 200 m as manual; not rejected |
+| D12 | iOS | Android first. iOS is display-only for car trips: no `TurnPilotRoute` or destination writes from iOS until a lawyer has read DPLA 3.3.3(F)(i). If iOS shows guidance, its EULA carries the F(iii) notice. |
+| D13 | Driver monitoring during maneuvers | Untouched at stock thresholds. Every TurnPilot alert ranks below every DM alert. Nags at junctions are measured at R7 before any maneuver-aware work. |
+| D14 | Blinker Pause Lateral (sunnypilot toggle, off by default) | While TurnPilot owns a side (a turn in `turnZone`, or a requested nav lane change), a blinker on that side does not pause steering (U18). An opposite-side blinker still pauses. |
+| D15 | Disengagement by TurnPilot | Never. Every TurnPilot failure is a navigation handback (chime, logged cause, openpilot keeps driving) or a take-control warning while the car keeps steering. Stock disengagements (DM, `processNotRunning` for every process except navd and mapsd, car faults) are unchanged. |
+
+## 1. What gets built
+
+The phone (the companion app later, `openpilot/tools/turnpilot/phone.py` until then) does search, routing, rerouting, voice and the map. It writes a route document into a new param, `TurnPilotRoute`. The car has no router and never calls Mapbox.
+
+A new `navd` (`openpilot/turnpilot/nav/navd.py`) replaces stock navd in the manager's `navd` slot. Stock navd is never imported. The new `navd` does five things:
+
+- validates the document, in a worker thread so the 20 Hz loop never blocks on a parse;
+- tracks progress at 20 Hz from fused GPS plus `vEgo` odometry;
+- decides every maneuver (pulse, commit, skip, done);
+- publishes stock `navInstruction` and `navRoute`, so stock mapsd and the mici panel keep working;
+- publishes a typed intent message on the reserved `customReserved19` service.
+
+Intent reaches the driving model only through the 8-wide desire pulse. A `DesireHelper` subclass is swapped in by one import line in each modeld runner, plus one line that lets it clear turn memory before `model.run`. The subclass also finishes a committed maneuver on its own if navd stops (section 5.9). Turn speed reaches the planner as one new `LongitudinalPlanSource`. Alerts go through `longitudinalPlanSP.events`, which selfdrived already merges (`selfdrived.py:279`).
+
+TurnPilot never disengages openpilot. Its failures are navigation handbacks or take-control warnings, and a dead navd or mapsd no longer raises `processNotRunning` (one-line hunk at `selfdrived.py:157`).
+
+The car reports back through a status param, `TurnPilotNavStatus`, whose names follow the companion's `CarLive` and `Guidance`. Every transport carries the contract unchanged:
+
+- BLE `params.set`/`params.get` (no diff under `ble/`);
+- sunnylink `saveParams`/`getParams`;
+- `Params().put` in tests;
+- `ssh` for the bench.
+
+Upstream cost: about 40 changed lines plus a 50-line struct body in `custom.capnp`, in 13 upstream files. There are no hunks in `desire_helper.py`, `log.capnp`, stock `navd.py`, `mapsd.py`, `controlsd.py`, driver monitoring, or anything under `ble/`. The one controls hunk is in sunnypilot's `controlsd_ext.py` (U18), and the one car-events hunk is in sunnypilot's `car_specific.py` (U19).
+
+## 2. Architecture and files
+
+```
+phone / phone.py --params.set--> TurnPilotRoute, TurnPilotPhone (JSON params)
+                 <--params.get-- TurnPilotNavStatus (written on transitions + 60 s refresh)
+                                       |
+gpsLocationSP | gpsLocationExternal | gpsLocation, carState, carControl, controlsState,
+modelV2, longitudinalPlan, radarState, deviceMotion, deviceState, managerState,
+selfdriveState, selfdriveStateSP; params TurnPilotModelStatus (from modeld)
+                                       v
+                 navd (openpilot/turnpilot/nav/navd.py): 20 Hz onroad, 1 Hz offroad, parse worker thread
+   |-- navInstruction 1 Hz, navRoute (<= 5,000 points) on change + every 10 s --> stock mapsd, mici NavigationPanel
+   |-- customReserved19 (TurnPilot intent, 20 Hz)
+   |       |--> modeld / modeld_v2: TurnPilotDesireHelper --> desire pulse, lane change, turn memory clear,
+   |       |                                                  local finish if intent stops; writes TurnPilotModelStatus
+   |       |--> plannerd: NavSpeed in LongitudinalPlannerSP --> turnPilot target, a_cruise_min, events_sp
+   |       |                                                     --> selfdrived: alerts, soundd chimes
+   |       |--> controlsd: controlsd_ext blinker-pause exemption on the side TurnPilot owns
+   |       \--> selfdrived car events: stock resumeRequired hidden while holdPrompt is set (U19)
+   |-- customReservedRawData0: accepted OSM route as the compact step model, in parts of <= 60,000 bytes
+   \-- NavDestination mirror {tpRouteId} only (stock panel gate, ui_state.py:103,275)
+```
+
+Every `pm.send` in navd goes through `outputs.safe_send`, which refuses any serialized message over 80,000 bytes and reports `fault` with cause `msgSize`. msgq aborts the whole process with a C assert when one message exceeds a third of its queue (`msgq_repo/msgq/msgq.cc:246`), and `navRoute`, `customReservedRawData0` and `customReserved19` all use the 250 KB SMALL queue (`services.py:9,56,110`), so the hard limit is about 85 KB.
+
+### 2.1 New files (our namespace)
+
+| Path | Role |
+|---|---|
+| `openpilot/turnpilot/nav/route_doc.py` | `parse(raw) -> RouteDoc \| Control \| Reject(cause)`. Handles v0, v1, osrm and gz documents, precision 5 and 6. Rejects a gz document whose decompressed size exceeds 1 MB (cause `size`). |
+| `openpilot/turnpilot/nav/adapters.py` | Converts app steps and OSRM/Valhalla steps to the internal step model. Synthesizes banners. Maps internal maneuvers to Mapbox type/modifier pairs for `navInstruction`. |
+| `openpilot/turnpilot/nav/maneuvers.py` | `derive(doc) -> [Maneuver(s, kind, side, theta, R, v_turn, manual, lanes, lane_count, openings)]` |
+| `openpilot/turnpilot/nav/position.py` | Position-source abstraction plus a 1-D along-route filter carrying `s_std`, with its own projection around the predicted `s` (section 5.1). |
+| `openpilot/turnpilot/nav/lanes.py` | Lane index counted from the right road edge, the lane-validity rules, and the curb-side vision anchor detector (section 5.5). |
+| `openpilot/turnpilot/nav/executor.py` | Per-maneuver state machine, pulse schedule, red veto, skip test, response check, done and clear, exits from `executing`, lane requests, undershoot and over-rotation detectors. |
+| `openpilot/turnpilot/nav/resume.py` | The `wants_go` predicate for the "Car holding: press RES when clear" prompt (section 5.10). |
+| `openpilot/turnpilot/nav/speed_model.py` | Copy of the stock cruise law (`get_cruise_accel`, jerk table) and the corner-speed formula, used by the skip test and by NavSpeed. It imports `ACCEL_MAX` from `opendbc.car.interfaces` and copies the jerk table, because importing `longitudinal_planner.py` would pull the acados MPC into navd (`longitudinal_planner.py:13`). A parity test compares both against the stock module. |
+| `openpilot/turnpilot/nav/link.py` | Status writer, phone presence, reroute request and answer, `NavDestination` mirror and removal rule, expiry, onroad replacement rule. |
+| `openpilot/turnpilot/nav/providers.py` | The provider gate: `EXECUTABLE_PROVIDERS`, the `ALLOW_GOOGLE_ROUTES = False` constant (D1), and `withhold(doc)`, the section 4 withholding rules used when the gate is open. |
+| `openpilot/turnpilot/nav/outputs.py` | `navInstruction`/`navRoute` in the stock schema, `navRoute` simplification (Douglas-Peucker at 1 m, then a window around progress if still over 5,000 points), the RawData0 step-model log, `safe_send`. |
+| `openpilot/turnpilot/nav/navd.py` | Main loop. Catches every per-tick exception and reports `fault` rather than dying. Parses documents in a worker thread. Runs the one-time `NavigationEnabled` migration. |
+| `openpilot/turnpilot/nav/tuning.py`, `nav/profiles/*.json` | Per-model constants keyed by `ModelManager_ActiveBundleChestnut` and `ChestnutActive`, reloaded when `modelV2.big` flips. WP3 writes the skeleton with a provisional profile. |
+| `openpilot/turnpilot/nav/CONTRACT.md`, `nav/schemas/{route,status,phone}.v1.json` | The phone contract and JSON Schemas shared with the app, including the provider rule, geocoder limits and iOS rules (section 4). |
+| `openpilot/turnpilot/intent.py` | `IntentReader`: its own conflated `SubMaster(['customReserved19'])`, updated with `sm.update(0)` so it never blocks its host loop, freshness from `recv_time` (never `alive`/`freq_ok`, which SIMULATION fakes: v1 lesson). |
+| `openpilot/turnpilot/desire.py` | `TurnPilotDesireHelper(DesireHelper)`, including the local finish when intent stops (section 5.9) |
+| `openpilot/turnpilot/modeld_hooks.py` | `clear_turn_memory(runners)` for each queue layout; de-duplicates runners and skips `None` |
+| `openpilot/turnpilot/blinker.py` | `blinker_view(car_state)`: the CarState proxy that hides the blinker on the side TurnPilot owns, used by the desire helper and by U18 |
+| `openpilot/turnpilot/nav_speed.py` | `NavSpeed`: target, decel clip, event relay, stale-intent handling (section 5.9) |
+| `openpilot/turnpilot/events.py` | `TP_EVENTS_SP`, priorities and the per-event alert-text callbacks |
+| `openpilot/turnpilot/assets/sounds/tp_prompt.wav`, `tp_skip.wav`, `tp_handback.wav`, `.gitattributes` | Three chimes, 48 kHz mono int16, generated by `openpilot/tools/turnpilot/make_sounds.py` (stdlib `wave` plus numpy; v1's generator imported scipy, which is not in the venv). The scoped `.gitattributes` holds `*.wav -filter -diff -merge -text`, which overrides the root LFS rule (checked with `git check-attr` on a scratch repo), so the chimes are plain git blobs and never touch sunnypilot's Hugging Face LFS bucket. |
+| `openpilot/tools/turnpilot/` | `phone.py`, `valhalla_route.py`, `google_fixture.py`, `track_to_doc.py`, `check_fixture.py`, `desire_probe.py`, `replay_follow.py`, `replay_nav_model.py`, `replay_planner.py`, `play_sounds.py`, `offline.py`, `green.py`, `baseline_failures.txt`, `calibrate/`, `ble_link.py` |
+| `openpilot/turnpilot/**/tests/` | Unit and contract tests, plus fixtures `app_v0.json` and `demo_gps.json` (a GPS extract of the public demo route, so WP4 needs no LogReader). Fixtures are JSON only: `*.npz` and `*.png` also fall under the root LFS rule. |
+| `openpilot/turnpilot/nav/tests/fixtures/osm/` | `demo_osm.doc.json` (from `scratchpad/understand/osrm_demo.json`) and `valhalla_plano.osrm.json` (from `scratchpad/understand/extrouting/vh_tl_false.json`), trimmed to one route corridor, with a `LICENSE` stating they are © OpenStreetMap contributors under ODbL 1.0 and excluded from the repo's MIT grant |
+
+### 2.2 Upstream hunks
+
+| # | File and line | Change | Lines |
+|---|---|---|---|
+| U1 | `openpilot/system/manager/process_config.py:135` | `PythonProcess("navd", "openpilot.turnpilot.nav.navd", lambda started, params, CP: params.get_bool("NavigationEnabled") or not params.get_bool("TurnPilotNavMigrated"))`. navd also runs offroad at 1 Hz so it can acknowledge a route sent while parked. The second clause starts navd once on installs that stored `NavigationEnabled = "0"`, so navd can run the migration (section 2.3). mapsd at `:136` keeps its `navigation` gate (`:65`). | 1 |
+| U2 | `openpilot/common/params_keys.h:143` | `NavigationEnabled` default `"0"` becomes `"1"` (no features off). The manager writes defaults only for unset keys (`manager.py:57-61`), so U3's migration key covers existing installs. | 1 char |
+| U3 | `params_keys.h`, before `};` at `:314` | `// turnpilot` block with five keys (section 2.3) | 6 |
+| U4 | `openpilot/cereal/custom.capnp:522-523` | Fill `CustomReserved19` with the intent struct. Name and ID unchanged. | ~50 |
+| U5 | `custom.capnp`, after `bigModelReady @25` (`:362`) | `tpNavInfo @26` through `tpNavTakeControl @30` | 5 |
+| U6 | `custom.capnp`, after `promptSingleHigh @32` (`:114`) | `tpPrompt @33`, `tpSkip @34`, `tpHandback @35`. soundd reads `alertSound.raw` (`soundd.py:163`), and stock `AudibleAlert` stops at 11 (`log.capnp:833-850`), so these values cannot collide with a stock sound. | 3 |
+| U7 | `custom.capnp`, after `speedLimitAssist @3` (`:308`) | `turnPilot @4` | 1 |
+| U8 | `openpilot/cereal/services.py`, after `:98` | `"customReserved19": (True, 20., 10),` | 1 |
+| U9 | `openpilot/selfdrive/modeld/modeld.py:42` | `from openpilot.turnpilot.desire import TurnPilotDesireHelper as DesireHelper` | 1 |
+| U10 | `modeld.py`, before `:439` (`mt1 = time.perf_counter()`, ahead of `model.run` at `:443`) | `DH.before_run(sm, (model,))`. `sm` already carries `carState` and `controlsState` (`modeld.py:326-327`). | 1 |
+| U11 | `openpilot/sunnypilot/modeld_v2/modeld.py:37` | the same import alias | 1 |
+| U12 | `modeld_v2/modeld.py`, before `:480` (ahead of `model.run` at `:484`) | `DH.before_run(sm, (model, small_model))` | 1 |
+| U13 | `openpilot/sunnypilot/selfdrive/controls/lib/longitudinal_planner.py` | import; `self.nav_speed = NavSpeed(CP)` and `self.tp_a_cruise_min = 0.` after `:48`; `self.nav_speed.update(sm, self.events_sp)` after `:99`; a `turnPilot` entry in the targets dict (`:78-83`) plus one line after `:86` setting `tp_a_cruise_min` | ~6 in 4 hunks |
+| U14 | `openpilot/selfdrive/controls/lib/longitudinal_planner.py`, after `:90` | `a_cruise_min = min(a_cruise_min, self.tp_a_cruise_min)` | 1 |
+| U15 | `openpilot/sunnypilot/selfdrive/selfdrived/events.py`, after `:259` | `from openpilot.turnpilot.events import TP_EVENTS_SP` and `EVENTS_SP.update(TP_EVENTS_SP)` | 2 |
+| U16 | `openpilot/selfdrive/ui/soundd.py:39-43` (`sound_list_sp`) | three entries with relative names such as `"../../../turnpilot/assets/sounds/tp_prompt.wav"`. soundd opens `BASEDIR + "/openpilot/selfdrive/assets/sounds/" + filename` and asserts mono, 16-bit, 48 kHz (`soundd.py:100-106`), so the name resolves to `openpilot/turnpilot/assets/sounds/`. | 3 |
+| U17 | `openpilot/selfdrive/selfdrived/selfdrived.py:157` | `self.ignored_processes = {'mapd', 'navd', 'mapsd'}` | 1 (changed) |
+| U18 | `openpilot/sunnypilot/selfdrive/controls/controlsd_ext.py:59` | `if self.blinker_pause_lateral.update(blinker_view(sm['carState'])):`, plus an import | 2 |
+| U19 | `openpilot/sunnypilot/selfdrive/car/car_specific.py`, before `return events_sp` at `:51` | `if events.has(EventName.resumeRequired) and tp_hold_prompt(): events.remove(EventName.resumeRequired)`, plus an import. sunnypilot already removes the same event for interceptor cars at `:48-49`. | 3 |
+
+Notes on these hunks:
+
+- **Planner ordering.** The stock planner calls `LongitudinalPlannerSP.update` at `longitudinal_planner.py:56`, before `update_targets` at `:90`. NavSpeed therefore reads intent and raises its events first, and its command is used in the same frame.
+- **NavSpeed and partial `sm` dicts.** The longitudinal maneuver suite drives the real `LongitudinalPlanner.update` with a plain dict that has no `selfdriveStateSP` and no SubMaster attributes (`openpilot/selfdrive/test/longitudinal_maneuvers/maneuver.py:96-111`). NavSpeed reads intent and everything else it needs from its own `IntentReader`. From the planner's `sm` it reads only `carState.vEgo`, and only while it holds fresh intent or a committed maneuver; otherwise it returns before touching `sm`.
+- **Re-sync conflicts.** The enum appends (U5-U7) conflict on every re-sync where sunnypilot also appends. Those conflicts are loud and fixed by renumbering. U9-U12 sit in comma's most-churned files, at one line each.
+- **Why the service keeps the name `customReserved19`.** `messaging.new_message(name)` initializes the `log.capnp` union field of that name, so the service key must match the field. Keeping the field name saves a `log.capnp` hunk. It also keeps sunnypilot's `validate_sp_cereal_upstream.py` CI check passing: the union variant already exists upstream at `log.capnp:2676`. The code uses one constant, `TP_INTENT = 'customReserved19'`.
+- **Mac versus device builds.** Python loads the `.capnp` files at import (`openpilot/cereal/__init__.py`), but Python `Params` is a ctypes wrapper over `libparams_c` (`params.py:35`) with `params_keys.h` compiled in (`openpilot/common/params.cc:11`). After U2 or U3, `Params().put('TurnPilotRoute', ...)` raises `UnknownKeyName`, and BLE refuses the keys as "unknown param" (`rpc.py:198-211`), until the library is rebuilt. Every rung on the Mac therefore runs `scons -j$(sysctl -n hw.ncpu) openpilot/common openpilot/cereal` after U2, U3 or U8, and a full `scons` before anything uses the C++ replay tool or loggerd, which include the generated `services.h` (`openpilot/tools/replay/replay.cc:7`, `openpilot/system/loggerd/loggerd.h:7`). R1 asserts the build is fresh. The device build regenerates everything as part of the normal scons build.
+
+### 2.3 Params
+
+| Key | Flags | Writer | Why |
+|---|---|---|---|
+| `TurnPilotRoute` | `CLEAR_ON_MANAGER_START \| DONT_LOG`, JSON | phone; navd removes it on arrival, cancel or expiry | Not offroad-cleared: a chestnut load failure forces an onroad cycle (`modeld.py:306-310`, `modeld_v2/modeld.py:325-329`) that clears offroad-flagged keys (`manager.py:149-150`). `DONT_LOG` keeps up to 60 KB of route geometry out of each segment's `initData` (`logger.cc:58-66`). |
+| `TurnPilotNavStatus` | same | navd | Written on transitions and refreshed every 60 s. `Params.put` is non-blocking by default (`params.py:172-176`). |
+| `TurnPilotPhone` | same | phone | A hello written on connect and with each route send. No heartbeat. |
+| `TurnPilotModelStatus` | `CLEAR_ON_MANAGER_START`, JSON | the desire helper in modeld | `{layout, q, big, clear_seq_applied, clear_ok, local_finish}`, written non-blocking (an async write, `params.cc:229-233`) when the runner layout is first seen, when the runner changes, and after each clear. modeld has no message path to selfdrived (`modeld.py:324` publishes only model services), so navd polls this key at 2 Hz and turns problems into alerts. |
+| `TurnPilotNavMigrated` | `PERSISTENT`, BOOL | navd | Set once after navd writes `NavigationEnabled = true` on an install that stored `"0"` before TurnPilot. After that, the user's own setting holds. |
+| `NavDestination` | stock | navd mirrors `{"tpRouteId": "<id>"}` and nothing else | The panel shows only when this key is set (`ui_state.py:103,275`, `augmented_road_view.py:242`), and no running process reads its coordinates. The key is logged into `initData` (no `DONT_LOG`, `params_keys.h:142`), so the mirror carries no latitude or longitude. A value without `tpRouteId` is a bare destination from athena `setNavDestination` (`athenad.py:773-774`). Removal rule: see below. |
+| `NavigationEnabled` | stock, default flipped to `"1"`, migrated once | the phone also sets `true` in the same `params.set` as each route | If navd is off, BLE would accept the route and nothing would read it. The phone treats "no matching `route.id` in status within 5 s" as a loud "Car did not take the route". |
+
+None of the keys use the `SunnylinkLocal` prefix, which BLE refuses (`params_guard.py:26-27`). None of them are in `BLOCKED_PARAMS` (`params_guard.py:8-23`).
+
+**NavDestination removal rule.** The manager clears offroad-flagged keys, `NavDestination` included, as soon as it sees `started` fall (`manager.py:149-150`) and only then writes `IsOffroad` with a blocking flash write (`manager.py:157-158`); `deviceState` arrives at 2 Hz (`services.py:27`). A chestnut retry produces exactly that sequence while the route must survive. navd therefore subscribes to `deviceState` and counts a removal as an athena `clearNavDestination` (route cancelled) only when all of these hold:
+
+- `deviceState.started` was true continuously for the 3 s before the removal;
+- it stays true, with `IsOffroad` false, for the 3 s after;
+- neither `ChestnutRetry` nor `OnroadCycleRequested` was set in the last 10 s.
+
+Otherwise navd re-mirrors `{tpRouteId}`.
+
+**NavigationEnabled migration.** On start, navd checks `TurnPilotNavMigrated`. If it is unset, navd writes `NavigationEnabled = true` and `TurnPilotNavMigrated = true`. U1's gate starts navd while the migration key is unset, so the process that is gated by `NavigationEnabled` can still run once to turn it on. The phone's `NavigationEnabled: true` in each route send stays as a second path.
+
+### 2.4 Intent message (`CustomReserved19`, service `customReserved19`, 20 Hz)
+
+```capnp
+struct CustomReserved19 @0xa4f1eb3323f5f582 {  # TurnPilot nav intent
+  version @0 :UInt8;
+  routeId @1 :Text;
+  state @2 :NavState;            # idle pending active rerouting suspended arrived ended
+  desire @3 :Intent;             # none turnLeft turnRight keepLeft keepRight
+  pulseSeq @4 :UInt32;           # +1 = send one fresh rising edge
+  repulseOk @5 :Bool;            # executor allows Q-6 refresh pulses (approach, < 15 deg turned)
+  clearSeq @6 :UInt32;           # +1 = zero the turn channels of the model's desire memory
+  laneNeed @7 :Side;             # none left right: the side a nav lane change is requested on
+  laneNeedId @8 :UInt32;
+  laneOk @9 :Bool;               # lanes.py verdict for laneNeed at this instant
+  turnZone @10 :Bool;            # from the turn prompt through executing: a blinker on maneuverSide is a turn signal
+  vTarget @11 :Float32;          # m/s command for the turnPilot source; 255 = no cap
+  maneuverIdx @12 :Int16;
+  maneuverKind @13 :Kind;        # none turn keep manual arrive
+  maneuverSide @14 :Side;
+  maneuverAngle @15 :Float32;    # deg, signed
+  maneuverDistance @16 :Float32; # m to the junction vertex
+  phase @17 :Phase;              # pending prepare armed committed executing done skipped missed manual
+  vTurn @18 :Float32;
+  stopping @19 :Bool;            # red-veto verdict (section 5.7)
+  positionStd @20 :Float32;      # s_std, m
+  gps @21 :GpsState;             # ok deadReckoning lost
+  fault @22 :Bool;               # navd's own tick failures; consumers treat it like stale intent (section 5.9)
+  faultCause @23 :Text;
+  alerts @24 :List(Alert);       # events for NavSpeed to relay, each with its own text
+  requestSeq @25 :UInt32;
+  turnInDistance @26 :Float32;   # m from the vertex where turn-in starts; NavSpeed's local finish uses it
+  holdPrompt @27 :Bool;          # navd shows "Car holding: press RES when clear"; U19 hides stock resumeRequired
+
+  struct Alert {
+    event @0 :UInt16;            # OnroadEventSP.EventName value
+    text1 @1 :Text;
+    text2 @2 :Text;
+  }
+  # nested enums NavState, Intent, Side, Kind, Phase, GpsState declared inside the struct
+}
+```
+
+## 3. Phone-car contract
+
+### 3.1 Transports
+
+| Situation | Phone to car | Car to phone |
+|---|---|---|
+| In the car, BLE (default) | `params.set {values:{TurnPilotRoute:<doc>, NavigationEnabled:true}}` (`ble/rpc.py:226-239`, type-checked, `block=True`) | `params.get {keys:["TurnPilotNavStatus"]}` (`rpc.py:213-224`), polled at 1 Hz while a trip is active, plus `telemetry.subscribe {trip:{hz:1}, driving:{hz:1}}` for live pose and engagement (`telemetry.py:19-23`) |
+| Comma online, BLE down | sunnylink `saveParams` (subject to the onroad replacement rule, section 3.6) | sunnylink `getParams` every 2 s |
+| comma connect destination | athena `setNavDestination` writes `NavDestination` | none (the car asks the phone for a route) |
+| Desk, replay, sim | `Params().put` under `OPENPILOT_PREFIX` (`phone.py --link local`) | `Params().get` |
+| Bench and first car drives | `phone.py --link ssh` runs a one-line `Params().put` on the device | same over ssh |
+
+A JSON param accepts only a JSON object or list over BLE (`params.py:82-91` maps `dict` and `list` to `JSON`), so every document is an object. One BLE message carries at most 65,518 bytes of JSON: the 65,536-byte `SESSION_CAP` (`ble/link.py:21`) is enforced in link reassembly (`session.py:247,309`), less framing. `Rpc.handle` itself has no size check, so contract tests that claim "passes BLE" run through the session harness (WP12).
+
+**Live distances.** Status is written on transitions, not every second. The phone gets live distance by projecting `trip.pose` (1 Hz) onto its own copy of the route. Each status write carries `progress.s` (route meters) so the two stay in step. We will propose a `nav` telemetry topic to PR-2187 upstream (built with the pattern at `telemetry.py:196-207`) that carries the same status document as a push. If it lands, the phone switches from polling to push and the car's logic does not change. No fork hunk is planned under `ble/`.
+
+### 3.2 Route document (`TurnPilotRoute`)
+
+The car parses five shapes. Which of them it executes onroad depends on the provider (section 4, D1).
+
+**1. v0: today's `RouteCodec` output, byte for byte** (`Route.kt:6-21`): `{"steps":[{"line","turn","road","spoken"?,"seconds"?}],"seconds"}`.
+
+- `RouteCodec` uses kotlinx `Json` without `encodeDefaults` (`Route.kt:17-18`), so it omits a step's `seconds` when it is 0 and `spoken` when it is null (`Route.kt:8-10`). The top-level `seconds` has no default (`Route.kt:14`), so it is always written. The parser reads a missing `seconds` as 0 and a missing `spoken` as null. The fixture `app_v0.json` includes a step with neither key.
+- `id` is `v0-` plus the first 16 hex digits of SHA-1 over the UTF-8 of every step's `line` joined with `\n`. The phone can compute it from the same fields. Bytes cannot be used: BLE `params.set` hands the car a parsed dict, and `Params` re-serializes it with `json.dumps` (`params.py:88`), so the stored bytes differ from what the phone sent.
+- The destination is the last vertex of the last line.
+- The provider is `unknown`, because today's app builds v0 from Google Routes. Under D1 the car refuses it onroad (cause `provider`).
+- Step *i*'s `turn` happens at the step's first vertex. `RoutePlan.of` places each cue at the joint before decoding the step's line (`RoutePlan.kt:183-190`), and appends `Arrive` itself, so v0 never carries an `Arrive` step.
+- `turn` is only `Left`, `Right` or `Ahead`, collapsed by substring (`GoogleApi.kt:84-89`). The car classifies maneuvers from geometry, and the turn word is only a side hint.
+
+**2. v1 envelope.** Every field the car adds is optional, and `RouteCodec` ignores unknown keys (`Route.kt:17`). An app that routes on OSM sends its steps in this envelope with `provider: "valhalla_osrm"`.
+
+```json
+{"v":1,"id":"uuid","seq":7,"answers":12,"parent":"uuid-old","created_ms":0,
+ "provider":"valhalla_osrm|google_routes_v2|sim|fixture_osm|fixture_google",
+ "precision":5,"origin":{"lat":0,"lon":0,"heading":181},"destination":{"lat":0,"lon":0,"name":"Home"},
+ "route":{"seconds":900,"meters":12000,"steps":[
+   {"line":"...","turn":"Right","road":"Main St","spoken":"Turn right onto Main St","seconds":40,
+    "meters":410,"maneuver":"turn|right",
+    "lanes":[{"ind":["left"],"valid":false},{"ind":["straight","right"],"valid":true}],
+    "lane_count":2,
+    "junction":{"branches":3,"openings":[{"m_before":22,"side":"right"}]},
+    "oneway":true,"divided":false,"exit":"12B","manual":false}]}}
+```
+
+`maneuver` is the provider's raw value: a Google `Maneuver` name, or OSRM `type|modifier`. The app has to stop collapsing it. `lanes`, `lane_count` (the Valhalla intersection `lanes` array length, or the OSM `lanes`/`lanes:forward` tag), `junction`, `oneway`, `divided` and `exit` come only from OSM/Valhalla. Google Routes has none of them (critic check 18).
+
+**3. osrm passthrough.** This is `{"v":1,"id","provider":"valhalla_osrm","destination":{...},"osrm":{"steps":[...]}}`, where `steps` is Valhalla `format=osrm` `routes[0].legs[0].steps` unchanged.
+
+- OSRM and the app agree: step *i*'s maneuver is at its first point. The adapter maps steps one to one.
+- Missing `bannerInstructions` are synthesized from step *i+1*'s `maneuver{type,modifier}`. The public OSRM server omits them (`osrm_demo.json`).
+- Lane data comes from two places. The first is the `lanes` of the intersection at each maneuver, whose length is also `lane_count`. The second is the banner `sub` lane components, read by sunnypilot's unused `parse_banner_instructions` (`openpilot/sunnypilot/navd/helpers.py:143`) into `navInstruction.lanes`.
+
+These documents are large. The cached Valhalla response is 83,651 bytes of steps, and 79,861 bytes after stripping `voiceInstructions`. Both exceed the BLE cap, so osrm documents normally travel as shape 4, where the same route is 12,980 bytes.
+
+**4. gz wrapper.** `{"v":1,"gz":"<base64 gzip of any shape above>"}`. This is the gzip+base64 pattern at `rpc.py:251`. The car rejects a document over 60,000 bytes that is not wrapped, and a wrapped document whose decompressed size exceeds 1 MB (cause `size` for both). Size is measured on both sides as the UTF-8 length of `json.dumps(doc, separators=(',', ':'), ensure_ascii=False)`, never as stored bytes.
+
+**5. Control documents.**
+
+- Bare destination: `{"v":1,"id","destination":{lat,lon,name}}` with no route.
+- Cancel: `{"v":1,"cancel":true,"id":"<route id>"}`. This is a sentinel because BLE has no `params.remove` and refuses `null` (`params.py:82-91`).
+
+**Adapter rules** (`adapters.py`, `maneuvers.py`):
+
+- **Off-by-one.** Stock navd's banner on step *i* describes the maneuver at the end of step *i*, because `maneuverDistance = step distance - progress` (`navd.py:150-161`). `navInstruction` for step *i* therefore takes app or OSRM step *i+1*'s maneuver. Test: `test_turn_offset_by_one`.
+- **Distances.** Distances come from the decoded polyline (`cumulative_distance`, `route.py:28-32`) whenever `meters` is absent. If `seconds` is 0 or missing, time is estimated at 13.4 m/s.
+- **Kind.** The heading change θ is taken across the vertex, from bearings 15-30 m on each side:
+  - `turn` when |θ| is 45 deg or more.
+  - `keep` when |θ| is 15-45 deg at a fork, or the provider says ramp or fork.
+  - `none` for bends under 15 deg and for provider straight, merge or name change.
+  - `manual` for U-turns, roundabouts and |θ| over 135 deg.
+- **Corner radius.** R = T / tan(θ/2). T is 8 m curb side and 12 m far side, plus 3.5 m per extra exit lane when `lanes` says so. These are v1's Model 3 figures, to be re-measured.
+
+**Validation.** Every failure is loud: state `rejected`, a cause, `tpNavSkip` "Route rejected: <cause>", and the old valid route keeps running. Checks:
+
+- polylines decode, with at least 2 finite in-range points per step;
+- steps join within 15 m;
+- length within 5% of `meters` when given;
+- `v` is 0 or 1;
+- size limits (shape 4);
+- not expired;
+- onroad, the provider is allowed (D1);
+- onroad, the car lies within max(50 m, 10 s × v) of the route. Progress starts at that projection, so a late reroute or a navd restart mid-drive still loads.
+
+Causes: `version`, `size`, `polyline`, `gap`, `empty`, `stale`, `startsBehind`, `farFromCar`, `abandoned`, `provider`, `notParent`.
+
+Parsing runs in navd's worker thread. The 20 Hz loop keeps publishing the previous route's intent until the worker hands over a result.
+
+**Abandoned routes.** After a skip, off-route, wrong direction or missed turn, navd records the route `id` and never reloads it. Only a new `id` resumes guidance.
+
+**Expiry.** A document expires 30 minutes after the later of its receipt and its last active moment. Both are measured on the device's `CLOCK_MONOTONIC` and kept in status (`route.received_mono`, `last_active_mono`), so a navd restart within one boot keeps them; the param does not survive a manager start anyway. The phone's `created_ms` only orders documents and never feeds expiry, so a skewed phone or device wall clock cannot expire a route early or keep it too long. navd checks expiry at start and every minute, removes the param, and raises `tpNavInfo` "Previous route expired".
+
+**Stored route at the next drive.** `TurnPilotRoute` survives ignition off. On the first onroad transition with a stored, unexpired route, navd raises a chimed `tpNavPrompt` "Resuming route to <destination name>" ("Resuming route to destination" when the document has no name) before any maneuver is armed. Cancel from the phone ends it.
+
+### 3.3 Status document (`TurnPilotNavStatus`)
+
+```json
+{"v":1,"proto":{"min":0,"max":1},"caps":["v0","gz","osrm","cancel","bare_destination","lanes","keep"],
+ "exec_providers":["valhalla_osrm","fixture_osm","sim"],
+ "boot":"navd-start-id","seq":431,"ts_ms":0,"last_active_mono":0,"onroad":true,
+ "route":{"id":"uuid","state":"active","reason":null,"provider":"valhalla_osrm","answers":12,
+          "received_mono":0,"executable":true},
+ "progress":{"step":4,"s":2140.5,"m_to_next":212,"m_left":8120,"s_left":610,"gps":"ok"},
+ "next":{"step":5,"turn":"Left","kind":"turn","side":"left","angle":-88,"road":"Elm St",
+         "phase":"armed","v_turn":2.7,"manual":false},
+ "lane":{"need":"left","why":"lanes","stage":"Waiting","by":"nav"},
+ "car":{"pilot":"Engaged","blinker":null,"blindSpot":null,"laneTimer":0},
+ "request":{"seq":12,"kind":"reroute|route","reason":"skippedTurn","since_ms":0,
+            "pose":{"lat":0,"lon":0,"bearing":92,"speed":11.2,"acc":3.1},
+            "avoid":{"step":5,"lat":0,"lon":0,"kind":"turn","side":"left"}},
+ "phone":{"state":"ok|lost|unknown","link":"ble"},
+ "alert":{"event":"tpNavSkip","text":"Turn skipped: too fast"}}
+```
+
+`caps` lists the shapes the car parses; `exec_providers` lists the providers it will drive (D1), so the phone knows before it sends that a v0 or Google document will be held. `route.state` is one of `pending`, `held`, `active`, `rerouting`, `replace_pending`, `suspended`, `arrived`, `ended` or `rejected`. Offroad, a document from a provider D1 does not allow is parsed, validated and reported as `held` with reason `provider` and `executable: false`, so the phone learns early. It becomes `rejected` at the onroad transition, or at once if it arrives onroad.
+
+**Mapping to the app** (`Car.kt:15-28`, `RoutePlan.kt:34-45`):
+
+- `Guidance.step`, `nextMeters`, `remaining` and `secondsLeft` come from `progress.step`, `m_to_next`, `m_left` and `s_left`, recomputed live by the phone from pose between writes.
+- `Guidance.turn` comes from `next.turn` (the app's `Turn` names).
+- `CarLive.lane` comes from `lane.stage`, with values `Off`, `Waiting` or `Changing` (the app's `LaneStage`). `Waiting` means navd has asked for a lane and is waiting for the driver's stalk.
+- `CarLive.blinker`, `blindSpot` and `laneTimer` come from `car`. They are written on every change while a lane need is active, because the BLE `driving` topic has no blinker field (critic check 8).
+- `progress.step` indexes the phone's own `steps`, because the adapter maps steps one to one.
+
+**Lane prompts.** The app's lane-prompt rule `changesLanes` (`Car.kt:36-37`: engaged, `laneTimer >= 0`, 20 mph or more) does not describe nav lane changes, which run at any speed. The app should drive `lanePrompt` from `lane.need` and `lane.stage`. The app's own premise that "the car only moves after the driver signals" (`Car.kt:44-46`) matches this plan's lane changes.
+
+**When status is written.** On every state, phase, lane-stage, request, phone or alert transition, and every 60 s while following. That is a few writes per minute.
+
+### 3.4 Phone presence (`TurnPilotPhone`)
+
+`{"v":1,"app":"commacompanion","ver":"0.4.0","link":"ble|sunnylink|ssh|local","seq":7,"ts_ms":0}` is written on connect and with each route send. navd logs `ver` and `link` on each acceptance.
+
+- On BLE, `SunnylinkLocalBluetoothStatus.connected` is an integer count of authenticated sessions (`bluetooth_manager.py:479`, `session.py:147-148`). The phone is lost when it reads 0 and present when it reads 1 or more. With one phone in the car, that is good enough.
+- On other links there is no liveness signal. The 15 s reroute timeout (section 3.6) is the detector.
+
+### 3.5 Versioning
+
+`v` is the major version. The car advertises its range in `status.proto` and its features in `caps`, and the phone reads status before its first send. Added fields never bump `v`, and both sides ignore unknown fields. A removal or a change of meaning bumps `v`. An out-of-range document is rejected with cause `version` and the text "Route format too new: update TurnPilot". The JSON Schemas in `nav/schemas/` are the contract the app tests against. Car tests validate every fixture and every emitted status against them with a small validator in our test tree (`jsonschema` is not in the venv).
+
+### 3.6 Reroute handshake
+
+1. **The car asks** in these cases:
+   - off route: lateral offset over 30 m for 3 s, or no progress over 60 m of travel;
+   - a skipped or missed maneuver;
+   - a failed start-heading check: over the first 50 m above 3 m/s, more than 60 deg off the route tangent;
+   - a manual maneuver taken another way.
+
+   It increments `request.seq` and fills `pose` and `avoid`. Without `avoid`, a router returns the same turn or a U-turn back to it.
+2. **The phone answers** from `pose` with the heading set: Valhalla `heading`/`heading_tolerance`. It avoids the point with Valhalla `exclude_locations`. It writes a route with `answers=seq` and `parent=<old id>`.
+3. **The car accepts** only when `answers` matches the current `seq` and the route passes the near-the-car check. Otherwise it rejects with cause `stale`.
+4. **Timeout.** After 15 s with no answer, `tpNavHandback` "No new route" plays the handback chime. openpilot stays engaged. The request stays open, and a late answer resumes with `tpNavInfo` "Navigation resumed".
+5. **Onroad replacements.** A replacement that does not answer an open request is accepted onroad only when its `parent` equals the current route `id` (otherwise cause `notParent`). That stops a stale queued sunnylink write from replacing the route (`sunnylinkd.py:234-244` writes any unblocked key), and the chime below makes every accepted change audible. If a maneuver is committed, the replacement waits (`route.state = "replace_pending"`) until that maneuver reaches a terminal phase. When an accepted replacement changes the next maneuver, navd raises a chimed `tpNavPrompt` "New route: <next maneuver>". navd logs the `TurnPilotPhone` link on each acceptance. With no current route, any valid executable document is accepted.
+6. **Repeated reroutes.** Three consecutive skips or reroutes within 2 km end navigation (`tpNavHandback` "Repeated reroutes"). This bounds v1's 19-recalculation loop.
+
+### 3.7 Disconnects and restarts
+
+| Event | Car behaviour |
+|---|---|
+| Phone lost, car on route | Keeps executing the stored route. `tpNavPrompt` "Phone disconnected: route continues, no reroutes". |
+| Phone lost, reroute needed | After 15 s: `tpNavHandback` "Navigation ended: phone not connected". The route is kept as `suspended`. |
+| Phone reconnects | The phone reads status first. The same `route.id` resumes display, an open `request` gets answered, and a missing route is resent if the trip is active. |
+| Manager restart | `TurnPilotRoute` is cleared (`manager.py:31-34`). The phone sees `route.id = null` onroad and resends. |
+| Chestnut retry onroad cycle | The route survives (not offroad-flagged). navd keeps running because its gate ignores `started`. The `NavDestination` removal rule (section 2.3) re-mirrors instead of cancelling. |
+| Ignition off, then a new drive | The route survives. A chimed "Resuming route to <name>" plays at the onroad transition (section 3.2). |
+| navd dies or hangs | openpilot stays engaged (U17). NavSpeed raises `tpNavHandback` "Navigation stopped: navd not responding" once, in any state including idle. The RES prompt stops with navd, and stock's silent banner returns (section 5.10). A committed maneuver is finished locally by the desire helper and NavSpeed (section 5.9). The manager does not restart dead processes, so navigation stays off for the drive. |
+| mapsd dies | openpilot stays engaged (U17). navd sees it in `managerState` and raises `tpNavPrompt` "Map display stopped" once. Guidance continues. |
+| Bare destination (athena, or a v1 doc with no route) | State `pending`, `request.kind = "route"` with the car's pose. `tpNavPrompt` "Route needed from phone" every 30 s until answered. The car keeps lane keeping. |
+
+## 4. Route source
+
+The Google terms problem, stated plainly. This is the research's reading of the terms, not legal advice; no clause names driving automation. The Google Maps Platform Terms restrict use, not only display, and bar four things that a comma executing a Google route would run into:
+
+- use of Core Services "in connection with" a device embedded in a vehicle (3.2.3(f));
+- use with a non-Google map (3.2.3(e), Service Specific Terms 20.2). mapsd draws `navRoute` on a Protomaps/OSM basemap.
+- High Risk Activities (3.2.1(c)(i));
+- caching Routes lat/lng beyond 30 days (SST 20.3). rlogs upload to comma.
+
+The terms also bar text-to-speech of Google content (3.2.3(a)(iv), (c)(vi)), which affects the app's voice guidance. The EEA exemption would need EEA billing, and that is unverified. Separately, Apple's DPLA 3.3.3(F)(i) bars location-using iOS apps designed or marketed for automatic or autonomous vehicle control, whatever the route source, and F(iii) requires a specific EULA notice for any app with real-time route guidance (D12). Mapbox would need a vehicle licence, and Kellen has banned it. No running process imports stock navd, so its Mapbox path is unreachable by construction.
+
+**Provider gate (default, D1).** navd executes only `valhalla_osrm`, `fixture_osm` and `sim` documents. `google_routes_v2`, `fixture_google` and `unknown` (every v0 document) are parsed and validated, held offroad with `executable: false`, and refused onroad with cause `provider`, `tpNavSkip` "Route source not allowed for driving: send an OSM route", and a logged cause. Nothing ships off: `phone.py` already routes through Valhalla. Google fixtures are exercised by R2 and by the WP1/WP2 unit tests, which call the parsing and classification modules directly; R3-R5 run on OSM documents only. If Kellen accepts the terms risk, only this gate changes, and the withholding rules below then apply.
+
+**Testing Google through fixtures only.** `openpilot/tools/turnpilot/google_fixture.py`:
+
+- runs only with `--confirm <fixture-name>` matching the fixture name it is asked to write, and exits non-zero before any network call otherwise (amended after review: Kellen asked for the key to be used in testing, so the one fetch is run by the main session as a deliberate, single command, not by Kellen at a TTY);
+- keeps a request ledger at `~/turnpilot_data/fixtures/google/ledger.json` and refuses once the ledger holds 3 requests in total, so no mistake can spend more than a few cents;
+- prints the request summary (origin, destination, SKU, field mask) and requires the person to type that fixture name back at a prompt;
+- refuses if an unexpired fixture of that name exists;
+- reads the key with `security find-generic-password -s comma-maps-api-key -w` straight into the request header, and never prints, logs or commits it;
+- sends exactly one `computeRoutes` request (`TRAFFIC_UNAWARE`, no origin heading, so the Essentials SKU per critic check 19; `polylineQuality: HIGH_QUALITY`), with the field mask `routes.distanceMeters,routes.duration,routes.legs.endLocation,routes.legs.steps.distanceMeters,routes.legs.steps.staticDuration,routes.legs.steps.polyline,routes.legs.steps.navigationInstruction,routes.legs.steps.startLocation,routes.legs.steps.endLocation`;
+- writes the raw response plus a converted v1 document (`provider: fixture_google`) to `~/turnpilot_data/fixtures/google/<name>.json` with `created`/`expires` (30 days), outside git;
+- treats any `fallbackInfo` downgrade as a loud error.
+
+The main session runs the one fetch as a deliberate command; no build agent, test, loop or retry runs it. The budget is one request in total, between the public demo route's start and end (`5beb9b58bd12b691/0000010a--a51155e496`, San Diego I-5), never Kellen's places. The reroute fixture needs no request: `track_to_doc.py` builds it from the logged track after the t of about 855 s departure. A grep test asserts that nothing under `openpilot/turnpilot` imports `google_fixture`. No test, loop, timer or retry calls it. `phone.py watch` answers Valhalla reroutes automatically and never calls Google.
+
+**Real-car default: Valhalla on OSM.** Its `format=osrm` output already carries lanes and intersections, and the car accepts it unchanged (shape 3).
+
+- **Until the app routes,** `phone.py` on a laptop calls `valhalla_route.py`, which runs in `~/turnpilot_data/vh-venv` (pyvalhalla imports there; the repo venv does not have it). It uses tiles for Kellen's region, built under `~/turnpilot_data/valhalla/<region>/`, and sends over `ssh` or BLE.
+- **The app's target** is on-phone Valhalla (valhalla-mobile or Ferrostar) with offline tiles. Any preview of a car-bound trip draws the exact geometry of the document sent to the car, never a separately computed Google route, so the driver watches the route the car will turn along. ODbL attribution goes in the app.
+- **Destination search** for car-bound routes uses an OSM geocoder, because sending Google Places coordinates to a non-Google router is itself a terms question (research). Typeahead uses Photon (or a self-hosted geocoder). Public Nominatim is called only on an explicit submit, at most 1 request per second, with an identifying app User-Agent, a local result cache and visible "© OpenStreetMap contributors" attribution, as its usage policy requires; it forbids client-side autocomplete.
+
+CONTRACT.md records these as contract rules for the companion session: the provider gate, OSM-only destinations, preview equals executed geometry, the geocoder limits, and the iOS rules in D12.
+
+**Withholding rules (only if D1 changes).** If Kellen accepts the Google terms risk and the provider gate opens, these apply to `google_routes_v2`, `fixture_google` and `unknown`:
+
+- navd withholds `navRoute`, so mapsd never draws Google geometry on the OSM basemap. Without it, the panel shows no route line.
+- `navInstruction` carries the car's own type, modifier and distances with the banner text left empty. The mici panel does not render banner text (research), so the panel loses nothing.
+- The document is not logged to `customReservedRawData0`.
+- Alert text carries no road names ("Signal left", not "Signal left: Elm St"), so Google names do not reach `selfdriveState` or `customReserved19`.
+
+The residual under that choice: distances and angles derived from Google geometry would still reach rlogs through `navInstruction` (`services.py:55`, logged) and `customReserved19` (logged). The `NavDestination` mirror carries no coordinates for any provider (section 2.3).
+
+## 5. Maneuver execution on the 2016 Prius
+
+### 5.1 Position
+
+`position.py` takes the freshest of three sources by `recv_time`: `gpsLocationSP` (fused, 20 Hz, latency-compensated and dead-reckoned by the fuser; `custom.capnp:486-496`, `services.py:98`), `gpsLocationExternal` and `gpsLocation`.
+
+- **Trust.** A fix is trusted at `horizontalAccuracy` of 25 m or less.
+- **Filter.** A 1-D along-route state `s` predicts `s += vEgo * dt` every frame. It corrects with its own projection: it searches only the route segments within `s_pred ± max(30 m, 3 × s_std)`, using `nearest_segment` and `cumulative_distance` from `route.py:19,28`, applies a Mahalanobis gate, and carries `s_std`. It does not use `RouteTracker.project()`: that window is anchored on the tracker's own progress, which only increases (`route.py:8,54,60`), so after dead reckoning the first returning fix would project to the window edge and trigger a false reroute, and a backward GPS correction could never reduce `s`.
+- **GPS loss.**
+  - No trusted fix for 2 s: `navInstruction.valid = False`. Stock navd keeps the last position when GPS drops and marks `navInstruction` invalid only when it has no step (`navd.py:57-72,141-147`), so instructions built on an old fix go out valid.
+  - Dead reckoning continues to v1's bound of 480 m or 120 s. After that, `gps = lost`: navigation is suspended with `tpNavHandback` "GPS lost", and openpilot stays engaged.
+  - When a fix returns within 30 m of the route near the predicted `s`, navigation resumes. Otherwise the car asks for a reroute. WP4 tests a correct resume after 480 m of dead reckoning.
+- **Position gate.** A maneuver is skipped `positionUntrusted` when `s_std` at the centre of its pulse window exceeds 4 m. This absolute gate replaces the earlier "quarter of the remaining distance" rule, which allowed only 2 m at the 8 m curb pulse. The 4 m value is provisional; WP4 calibrates it against the measured error distribution, and R3 reports the share of maneuvers it would skip on the demo route.
+- **Start heading.** No maneuver fires before the heading is verified (section 3.6, step 1). v1's standstill-planned route went the wrong way on 11-06.
+- **Turned angle.** navd measures the angle turned during a maneuver from `deviceMotion.orientationNED` yaw, unwrapped from the first edge. It needs no GPS. The desire helper keeps its own estimate for the local finish (section 5.9).
+
+### 5.2 Per-maneuver state machine
+
+`pending -> prepare -> armed -> committed -> executing -> done`, with exits to `skipped`, `missed` and `manual`.
+
+- `committed` starts at the first rising edge and only moves forward from there. Nothing skips or cancels a committed maneuver.
+- Only one maneuver may be at `committed` or later at a time.
+- `executing` starts at 15 deg turned (turns) or 5 m before the gore (keeps).
+- **Exits from `executing`.** Besides done at the done angle (section 5.5), `executing` ends at the first of these:
+  - the car has travelled 30 m past the vertex by odometry;
+  - after at least 15 deg turned, yaw rate stays under 3 deg/s for 2 s of moving time (the car has stopped turning);
+  - 15 s of moving time in `executing`. Moving time counts only frames above 0.3 m/s, so waiting for oncoming traffic or pedestrians never runs it out.
+
+  The maneuver then goes to `done` (with `clearSeq` and the desire set to `none`) if the heading is within 20 deg of the exit leg's bearing. Otherwise it goes to `missed`: `tpNavSkip` "Turn missed" and a reroute request with `avoid`. A turn the model abandoned at 40 deg, or took into a 60 deg opening on a 90 deg route, therefore always reaches a terminal phase, and a phone replacement waiting in `replace_pending` is released.
+- **Speed release.** NavSpeed's `turnPilot` source releases at 10 m past the vertex by odometry, whatever the phase (section 5.8).
+- **Profiles.** `tuning.py` loads the profile for `ModelManager_ActiveBundleChestnut` and `ChestnutActive`, and reloads it when `modelV2.big` flips mid-drive (section 5.5). With no bundle, stock modeld runs the small model even with the chestnut attached (critic check 5). A model without a measured profile gets the provisional constants and a one-time `tpNavPrompt` "Turn timing not calibrated for this model" (chimed, because it is a degraded state). Navigation still runs.
+
+### 5.3 Desire seam and signalling
+
+**`TurnPilotDesireHelper` (`openpilot/turnpilot/desire.py`)** subclasses the shared `DesireHelper`. Both runners construct it (`modeld.py:357`, `modeld_v2/modeld.py:377`).
+
+- **No intent.** With no fresh intent (`recv_time` age over 0.25 s), no held nav desire, no local finish under way and no active mask, it calls `super().update()` unchanged. Stock behaviour is then frame-identical, which `test_desire_parity.py` (WP9) checks against stock `DesireHelper`.
+- **Intent present.** With fresh intent, it does three things in order:
+  1. Optionally enters a nav lane change by setting `lane_change_state = laneChangeStarting` itself, before calling `super()`. The stock rising-edge branch at `desire_helper.py:61` runs only from `off`, so the nav entry wins at any speed, including 20 mph and above.
+  2. Calls `super().update()` with `blinker_view(carState)`, a CarState proxy whose blinker on the side TurnPilot owns reads false (the mask).
+  3. Writes the nav desire after `super()` returns, so it takes precedence over sunnypilot's lane turn and the stock lane-change desire (`:105-115`), and sets `lane_turn_direction` to `none` while a nav maneuver holds a desire (section 6 explains why).
+- **Gaps in intent.** Through a gap, the helper keeps outputting the last nav desire unchanged until the gap reaches the stale threshold (provisional 0.5 s, fixed at R6; section 5.9). A shorter gap makes no edge, because the desire never drops to `none`. Past the threshold the helper starts the local finish and outputs `none`. After any frame of `none` it never re-emits a held desire: when intent returns, it stays at `none` until `pulseSeq` changes. A gap therefore can never produce the unplanned fresh edge that v1 measured restarting a turn.
+
+The mask gives the stalk guards without any `desire_helper.py` hunk. TurnPilot owns a side in two cases: a turn or keep on that side is in `turnZone`, or a nav lane change toward that side is requested or under way.
+
+- **During a nav turn or keep.** `turnZone` starts at the turn prompt (below) and lasts through `executing`: turnZone holds while d is at most max(prompt distance, 40 m, 4 s × v), and once set it latches until the maneuver reaches a terminal phase. In `turnZone`, a driver blinker on `maneuverSide` is masked. The `:61` edge cannot start `preLaneChange`, the "Steer Left to Start" prompt does not appear, and `LaneTurnController` (`lane_turn_desire.py:36-42`) sees no blinker. From the prompt on, a turn-side blinker means "turn", never "lane change". Lane changes toward the turn side happen only through `laneNeed` (section 5.4), whose deadline always falls before the turn prompt, so one stalk edge never has two meanings. `LaneTurnDesire` defaults to `"0"` (`params_keys.h:265`), but users can turn it on.
+- **After a nav lane change.** The mask holds until the driver releases the stalk. Stock completion at `:94-101` then goes to `off`, not back to `preLaneChange`. One correction to execution-first: the ALC latch `prev_lane_change` (`auto_lane_change.py:127-131`, reset only from `off`) already blocks a second automatic change under NUDGELESS. What an unmasked held stalk does cause is a `preLaneChange` re-entry with a steer prompt, and a second change on a nudge.
+- **Releasing the mask** happens only on release (both blinkers off), so stock never sees a false rising edge. If intent goes stale while TurnPilot owns a side, the mask keeps that side until its blinker turns off, so the local finish (section 5.9) is not interrupted.
+- **Blinker Pause Lateral.** sunnypilot's `BlinkerPauseLateral` reads raw `carState` in controlsd and returns "pause" whenever one blinker is on below `BlinkerMinLateralControlSpeed` (`controlsd_ext.py:59`, `blinker_pause_lateral.py:29-44`; default 20 mph, `params_keys.h:156`). With that user toggle on (`BlinkerPauseLateralControl`, `params_keys.h:157`), a driver who obeys "Signal left" would drop `latActive` for every urban turn. U18 passes `blinker_view(sm['carState'])` instead, so a blinker on the side TurnPilot owns never pauses steering. An opposite-side blinker still pauses. `blinker_view` reads its own `IntentReader`, updated with `sm.update(0)`, so controlsd's 100 Hz loop never waits on it. It follows the same release rule: on stale intent it keeps the last owned side until that blinker turns off.
+
+**Turns proceed on TurnPilot's own intent.** There is no consent step. The Prius cannot light its blinkers: there is no lighting message in the Toyota TX list (`opendbc/safety/modes/toyota.h:7-33`), and only Hyundai's carcontroller reads `CC.leftBlinker` (critic check 10).
+
+**The turn prompt is distance-based.** Texas Transportation Code 545.104(b) and California Vehicle Code 22108 require a continuous signal for the last 100 ft before turning. Each turn and keep raises `tpNavPrompt` "Signal left: Elm St" (OSM routes carry the road name) when d ≤ d_ti + 30.5 m + 2 s × v, where d is the distance to the vertex, d_ti the turn-in offset from the vertex (5 m, from the profile) and v the current speed. That leaves 100 ft of signal before turn-in plus 2 s to react. On the shipped approach curve from 35 mph, it fires about 55 m before the vertex. The prompt repeats every 3 s until a same-side blinker is seen or turn-in passes, and a maneuver turned in without a same-side blinker is logged `unsignalled`. `turnZone` starts at the same instant.
+
+The car turns whether or not the driver signals. A driver blinker opposite the maneuver side before commit counts as `driverOverride`: the maneuver is skipped and a reroute requested. After commit it is ignored.
+
+**Nav lane changes wait for the driver's stalk**, because the car cannot signal and has no trusted blind-spot sensing:
+
+- Enhanced BSM is alpha, polls only above about 7 mph, and fails silent (critic check 11).
+- navd sets `laneNeed` only when lane data supports it (section 5.4), and the car plays `tpNavPrompt` "Signal left to change lanes", which is distinct from the turn prompt.
+- A driver blinker rising edge on that side after the request starts the change. A stalk already on must be cycled.
+- The 20 mph floor (`:11,61`), the nudge and the brake latches are skipped.
+
+The real limits stay:
+
+- `lateral_active` and `LANE_CHANGE_TIME_MAX`, through the stock `:56` gate;
+- a user's `AutoLaneChangeTimer` OFF (-1), through the same gate;
+- completion when the model's lane-change probability drops below 0.02 after 0.5 s (`:94`);
+- at entry only, the blind-spot and edge checks, which stock applies only in `preLaneChange` (`:75-81`), plus `laneOk` from `lanes.py`;
+- a driver blinker the other way cancels the change.
+
+**ALC OFF is respected.** The default `AutoLaneChangeTimer` is `0`, which is NUDGE, not OFF (`params_keys.h:154`, `auto_lane_change.py:15-22`). When the user has set OFF (-1), route acceptance raises `tpNavPrompt` "Lane changes are off: maneuvers that need one will be skipped". Maneuvers whose lane data proves a change is needed, and keeps that need a lane change first (section 5.12), are then skipped and rerouted. Turns are unaffected.
+
+### 5.4 Which lane is valid (`lanes.py`)
+
+`lanes.py` counts the lane index from the right road edge, using `modelV2` `laneLines`, `laneLineProbs`, `roadEdges` and `roadEdgeStds`. On a two-way road the left edge lies beyond oncoming traffic, so the count is only meaningful from the right.
+
+**Changes toward the curb** (right in the US, from `traffic_convention`) are allowed when either of these holds:
+
+- route lane data shows a lane on that side of the current index;
+- the model shows two lane lines on that side bounding at least 2.8 m, with a road edge beyond the second line.
+
+A lane line followed by a road edge is never enough on its own: that is also a freeway shoulder, a bike lane plus a parking lane, or a parking lane against the curb. TurnPilot runs its own edge check at all speeds, because sunnypilot's RELC is off by default (`params_keys.h:196`) and gated to 20 mph or more (`relc.py:17`).
+
+**Changes away from the curb** need a lane count from the route (`lane_count`: the Valhalla intersection `lanes` array length, or the OSM `lanes` or `lanes:forward` tag) of at least the current index + 2. `oneway` or `divided` alone is not enough: a one-lane one-way street or a divided road with one lane each way has no second lane.
+
+**With no lane data** (every Google route, and OSM ways without lane tags), the car never requests a change away from the curb, and the turn is taken from the current lane. The car prompts "Left turn ahead" at 400 m with no lane request. A driver who wants another lane changes lanes the stock way before the turn prompt (stock `DesireHelper` rules: the 20 mph floor, nudge or ALC, blind spot). From the prompt on, the turn-side blinker is a turn signal only (section 5.3). This keeps execution-first's "target the leftmost lane" default out, and it cannot loop on skips.
+
+**Skip and reroute for lanes** happens only when lane data proves the current lane invalid and the valid lane is not reached by the deadline:
+
+- max(60 m, the turn prompt distance) before an urban turn, so a lane request always ends before the turn prompt fires;
+- max(300 m, 12 s × v) before a gore.
+
+Requests start at max(400 m, 15 s × v) before the maneuver. The cause is `laneNotReached`.
+
+**What the model cannot tell.** It cannot tell a double yellow from a white line, and it knows nothing of bus or turn-only lanes without route data. "Never change into an invalid lane" therefore holds as far as route data, the model and the driver's eyes at the stalk can see.
+
+### 5.5 Pulse timing
+
+modeld feeds the model rising edges only, and zeroes index 0 (`modeld.py:213-216`, `modeld_v2/modeld.py:169-173`).
+
+- **Edges.** On a `pulseSeq` change with `lateral_active`, the helper outputs one `none` frame, then the desire. Between edges it holds the value, including through `latActive` gaps (lateral is off at 0.3 m/s or less, `controlsd.py:114,119-120`) and intent gaps shorter than the stale threshold (section 5.3). Dropping to `none` and back would be an unplanned edge. An edge requested while `lateral_active` is false is dropped, and navd's response check re-requests it.
+- **Queue length Q.** In stock modeld, Q is 132: the `state_desire_q` length read from the model header (critic gap 1). modeld_v2 assigns `DH.turn_repulse = min(desire_frames) - 2` after construction (`modeld_v2/modeld.py:378-380`). The subclass's `turn_repulse` property setter records Q = value + 2 when that assignment happens after `__init__`. The helper writes Q to `TurnPilotModelStatus`, so navd's resume rule uses the same value.
+- **Refresh pulses.** While `repulseOk` (approach, under 15 deg turned), the helper sends a refresh edge when the last edge is Q - 6 frames old, 6 frames before it leaves memory.
+- **Stock re-pulse not used.** Nav never uses the stock `turn_frames % turn_repulse` re-pulse (`desire_helper.py:105-107`). It ignores `lateral_active`, and with stock modeld's 98 it fires inside the 132-frame memory.
+
+**Schedule.** These are v1's method and constants, provisional until WP0 and the car kit:
+
+- **Curb side** (right): one pulse, anchored on vision. v1 found that the model takes the first opening on the desired side, and GPS alone (WP4 accepts a 3 m median and 5 m p95 along-route error) would land an 8 m pulse anywhere from about 3 to 13 m before the vertex.
+  - GPS opens a window 20 m before the vertex.
+  - Inside the window, the pulse fires when `lanes.py`'s anchor detector sees the turn-side road edge open (a break in `modelV2.roadEdges`, or the lane lines ending; WP0 sets the detector and its thresholds) at 8 m or less ahead, and the anchor agrees with GPS: |d_gps - d_anchor| ≤ max(4 m, 2 × `s_std`). An opening that disagrees, such as a driveway 15 m short of the junction, is ignored.
+  - If no agreeing anchor appears by the hard deadline at d_gps = 5 m, the pulse fires there only when `s_std` ≤ 2 m. Otherwise the maneuver is skipped `positionUntrusted`.
+  - Every pulse logs its trigger (`anchor` or `gps`). The anchor detector is unverified until WP0 measures it on the demo route's junctions.
+- **Far side** (left): the first pulse at clamp(6 s × v, 15 m, 40 m).
+  - With `junction.openings` data, the first pulse waits until the car is past the last opening on the turn side.
+  - Without that data, the lead is capped at 20 m.
+  - An entry pulse goes out at 10 m unless an edge went out in the last 1.5 s.
+- **Keeps:** the first pulse at max(60 m, 5 s × v) before the gore, only when the keep lane rule holds (section 5.12); refresh by the Q - 6 rule; stop 20 m past the gore.
+- **No new edge** after 15 deg turned, or while the model's planned curvature toward the side exceeds 0.005 1/m. The one exception is the resume edge below.
+- **Resume after a long stop.** modeld runs and swaps its state queues on every frame, standstill included (`modeld.py:230-231`), so a yield longer than Q frames (6.6 s at Q = 132) erases the turn desire with the car part-way into the junction. If the car spent at least Q - 6 frames at standstill during `executing` and has turned less than angle - 30 deg, exactly one fresh edge goes out when `latActive` returns and `stopping` clears. The yaw-based done and clear bound it. WP0 and R4 measure it on a replayed pedestrian yield if the demo route has one; otherwise R7.
+- **Re-entry after a stop before turn-in.** Section 5.7: the entry edge is a new first pulse and obeys this schedule's window.
+- **Model swap mid-drive.** Both runners fall back from the big model to the small one on a runtime error (`modeld.py:448`, `modeld_v2/modeld.py:488`), and the small model never received the pulses. navd watches `modelV2.big` (`log.capnp:1065`, set every frame at `modeld.py:473` and `modeld_v2/modeld.py:514`). On a flip, navd reloads the profile, raises a chimed `tpNavPrompt` "Model changed: turn timing not calibrated", and logs the cause. A committed maneuver with under 15 deg turned gets a fresh `pulseSeq`, because the new model has no memory of the old pulse. An executing maneuver gets `tpNavTakeControl` "TAKE CONTROL: model changed mid-turn"; the car keeps steering, and done and the clear run on yaw as usual.
+- **Response check.** `modelV2.meta.desireState[d]` must cross the WP0 threshold, or the planned curvature must move toward the side, within 1.5 s. Otherwise one more edge is allowed, then the maneuver is `missed`: `tpNavSkip` "Turn missed" and a reroute request.
+- **Done** at turned >= max(25 deg, angle - 10 deg), or by one of the exits in section 5.2. navd then increments `clearSeq` and drops the desire to `none`. v1 measured both failure modes this rule avoids: clearing at 5-16 deg made the model abandon the turn, and a leftover pulse after 55 deg turned the car 122-126 deg into the curb.
+- **No "Turning" alert.** The helper leaves `lane_turn_direction` at `none` during nav maneuvers, so sunnypilot's LOW-priority "Turning Left/Right" alert (`selfdrived.py:385-389`) never covers TurnPilot's alerts, and the navigation panel shows the turn instead (section 6).
+- **Blendful.** Holding the desire keeps Blendful off for the whole maneuver (`modeld_v2/modeld.py:507`), as intended.
+
+### 5.6 Desire-memory clear (unverified until R4 and the car)
+
+`DH.before_run(sm, runners)` runs once per frame, immediately before `model.run` (U10, U12). That is after the previous run swapped its state buffers (`modeld.py:230-231`; `model_adapters.py:206-208`), so it touches the buffer the next run reads. On a new `clearSeq`, or when the local finish reaches its clear point (section 5.9), it calls `clear_turn_memory(runners)` and drops the held desire. `before_run` also integrates the helper's own turned-angle estimate from `sm['carState'].vEgo` and `sm['controlsState'].curvature`.
+
+`clear_turn_memory` first de-duplicates the runners by identity and drops `None`: in modeld_v2, `small_model` can be `None`, and after a fallback `model` is the same object as `small_model` (`modeld_v2/modeld.py:333-335,491`). For each remaining runner it zeroes channels 1-2 (turnLeft, turnRight; slice `1:3`) of the desire history:
+
+- **Stock `ModelState`:** keys in `model.state_pairs` containing `desire` only. `pack_inputs` also puts a `desire` pulse view into `input_queues` (`modeld.py:196-198`), and that one must not be touched. The target is `state_desire_q` (132, 1, 8).
+- **modeld_v2 `NativeTinygradAdapter`:** the same rule on `model.adapter.state_pairs` (`model_adapters.py:156,170-171`).
+- **modeld_v2 stock-dependency adapters:** `adapter.input_queues['desire_q']`, shape (frame_skip × N, ., 8) (`stock_dependencies.py:139`). This queue is shifted inside the jitted graph, so whether an in-place zero survives is unverified per layout.
+
+The write uses warmup's pattern: read to numpy (about 4 KB), zero, then `assign(...).realize()` (`modeld.py:245`).
+
+**Feedback to navd.** modeld has no message path to selfdrived: it publishes only `modelV2`, `drivingModelData`, `cameraOdometry` and `modelDataV2SP` (`modeld.py:324`), and `ModelDataV2SP` has no field for this (`custom.capnp:467-484`). The helper therefore writes `TurnPilotModelStatus` (section 2.3) with the layout (`stock`, `native`, `stockdep` or `unknown`), Q, `big`, the last `clearSeq` applied and whether the clear succeeded. navd polls it at 2 Hz. An unknown layout or a failed clear raises `tpNavPrompt` "Turn memory clear unsupported on this model" once per drive, through the intent's `alerts` list. The turn still runs, and the over-rotation detector (section 5.11) is the backstop.
+
+The clear fires in four cases:
+
+- at done;
+- on any abort before turn-in;
+- when stopping begins after a pulse with less than 5 deg turned (section 5.7);
+- in the local finish, at the done angle or at standstill under 5 deg (section 5.9).
+
+Unverified: whether intent also persists in `state_feat_q`, and the read-back cost over the chestnut's USB GPU.
+
+### 5.7 Red always means stop
+
+There is no light detector in v2. Stopping comes from the model's e2e candidate, always in the planner's `min()` (`longitudinal_planner.py:117-131`). `shouldStop` alone is useless while moving: `should_stop` is `v_ego < 0.3 and a_target < 0.1` (`drive_helpers.py:16-17`; also `modeld.py:76`, `modeld_v2/modeld.py:252`). navd therefore computes `stopping` as true when any of these holds:
+
+- `modelV2.action.shouldStop`;
+- `longitudinalPlan.shouldStop` (`log.capnp:1247`);
+- the model plan reaches below 0.5 m/s at a plan point whose `position.x` is no more than `d_junction + 5 m` (`fill_model_msg.py:91-92`);
+- the car is at standstill.
+
+While stopping, no turn or keep edge goes out. A right at a red therefore waits at the line with no desire in the model.
+
+If stopping starts after a pulse with less than 5 deg turned, navd increments `clearSeq`. When the plan clears and `latActive` holds, the entry edge is treated as a new first pulse. It obeys the same schedule window (section 5.5): curb side only inside the vision-anchored window at 8 m or less, far side only past the last opening and within the lead or the 20 m cap. It goes out only if the car has turned less than 15 deg. A car that stopped in a queue 30 m short of the junction therefore does not re-pulse when the queue moves, and cannot take a driveway or an earlier street on the turn side. TurnPilot never supplies a "go", so there is no right on red. v1's 11-06 failure (a turn desire pulled the car through a red right) is addressed only as far as the model sees the light.
+
+A false positive (a queue of cars) only delays the pulse. A false negative leaves stock behaviour plus a pulse, which is the logged residual risk.
+
+### 5.8 Turn speed, skip and reroute
+
+**Corner speed.** v_turn is the lower of two physical limits:
+
+- **Lateral:** v_lat = sqrt(0.8 × `CP.maxLateralAccel` × R). For `TOYOTA_PRIUS` that is 0.8 × 1.502 = 1.2 m/s^2 (`opendbc_repo/opendbc/car/torque_data/params.toml:69`).
+- **Steering rate:** v_rate = ω_max × L_ramp / δ(R), where δ(R) = steerRatio × atan(wheelbase / R) in degrees of wheel, with steerRatio 15.74 and wheelbase 2.7 m (`opendbc_repo/opendbc/car/toyota/values.py:234`). L_ramp is the distance over which the wheel winds up at turn-in, provisionally 6 m. ω_max is provisionally 90 deg/s, 0.9 × the 100 deg/s at which the Toyota carcontroller starts cutting the steer request (`carcontroller.py:34-35,121-122`): above that rate, `common_fault_avoidance` drops the request bit for one frame after every 17 consecutive frames (`opendbc_repo/opendbc/car/lateral.py:174-192`). The EPS's real authority is what limits the turn, and WP14 measures both constants.
+
+| Corner | R | Wheel angle | v_lat | v_rate | v_turn |
+|---|---|---|---|---|---|
+| 90 deg curb-side right | 8 m | 293.5 deg | 3.10 m/s | 1.84 m/s | 1.84 m/s |
+| 90 deg far-side left | 12 m | 199.6 deg | 3.79 m/s | 2.71 m/s | 2.71 m/s |
+
+Once the model responds to the pulse, R is re-taken from its plan as 1 / κmax, with κmax = max |`orientationRate.z` / `velocity.x`| over plan points up to 3 s with `velocity.x` above 1 m/s, and both limits are applied to that R. A wide turn is then not taken at 4 mph, and a tight one still caps speed. The skip test and NavSpeed use the same function from `speed_model.py`.
+
+**Why the stock cruise law needs a hunk.** The planner turns `v_target` into `v_cruise`. `get_cruise_accel` is `clip(v_cruise - v, a_min, ACCEL_MAX)` with `ACCEL_MAX = 2.0`, followed by a jerk window from min(a_cruise_prev, a_target_prev) - j × dt to a_cruise_prev + j × dt (`longitudinal_planner.py:28-33`, `opendbc_repo/opendbc/car/interfaces.py:28`). That is a proportional law with gain 1/s, clipped below at `A_CRUISE_MIN = -0.5` (`longitudinal_planner.py:23`). Two consequences:
+
+- The car trails any published curve by roughly its decel in m/s.
+- At -0.5, slowing from 35 mph to a 90 deg curb-side right starts about 240 m out and still arrives 2.4 m/s fast.
+
+I simulated the law with its real bounds (`ACCEL_MAX`, the a_target_prev jerk floor), the jerk table, a 0.3 s actuator lag, a set speed equal to the start speed and turn-in 5 m before the vertex (`scratchpad/design/final/approach_sim3.py`). The earlier simulation (`scratchpad/design/synth/approach_sim2.py`) hardcoded a 1.5 upper clip and a_prev only; for these approaches the two give identical numbers, because neither bound binds while decelerating with a non-binding e2e accel. Onset is the distance at which achieved decel first exceeds 0.05 m/s^2:
+
+| Setup (v_turn 1.84 m/s, curb-side right) | Onset from 20 mph | 25 mph | 30 mph | 35 mph | Speed at turn-in | Peak decel (m/s^2) |
+|---|---|---|---|---|---|---|
+| clip -0.5, curve 0.5, no lag compensation | 78 m | 124 m | 178 m | 241 m | 3.37-4.22 m/s | 0.50 |
+| clip -1.5, curve 1.0, no compensation | 41 m | 64 m | 90 m | 122 m | 3.30-3.32 m/s | 1.41 |
+| clip -1.5, curve 1.0, command lowered by 1.0 m/s, floor at v_turn | 51 m | 76 m | 105 m | 138 m | 2.10 m/s | 1.00 |
+| the same with the floor at v_turn - 0.4 m/s (shipped) | 51 m | 76 m | 105 m | 138 m | 1.88-1.90 m/s | 1.00 |
+
+With the floor at v_turn the car arrives 0.26 m/s over, which at R = 8 m asks about 103 deg/s of wheel, past the 100 deg/s guard. Lowering the floor by 0.4 m/s (`scratchpad/design/final/approach_sim4.py`) brings arrival to 1.88-1.90 m/s, about 93 deg/s, with the same onset and peak decel. With v_turn 2.71 m/s (a 90 deg left) the shipped row starts 48-136 m out and arrives at 2.75-2.78 m/s. In steady approach the shipped law never reaches the 1.5 clip. The clip is headroom for the jerk-limited catch-up when a route or a re-taken v_turn arrives late.
+
+**What ships:**
+
+- **Published command.** NavSpeed publishes v_cmd(d) = max(v_turn - 0.4 m/s, v_cap(d) - 1.0 m/s), where v_cap(d) = sqrt(v_turn^2 + 2 × 1.0 × max(d - 5, 0)). The source is `turnPilot`, the value is `(v_cmd, a_ego)`, and `a_ego` is the incoming argument passed through unchanged, as the `cruise` entry (`longitudinal_planner.py:79` in sunnypilot) and SCC-Map (`map_controller.py:99-100`) do. That matters because `:90` reseeds `output_a_target` from it for the MPC.
+- **Release.** The `turnPilot` source returns no cap (`vTarget = 255`) once the car is 10 m past the vertex by odometry, whatever the phase, so a maneuver stuck in a phase can never hold the car slow on the new road.
+- **Clip.** `tp_a_cruise_min` is -1.5 while `turnPilot` is the binding source and 0 otherwise. U14 (`a_cruise_min = min(a_cruise_min, self.tp_a_cruise_min)`, after `:90`, where the binding source is known) lowers the clip only then. The `forceDecel` path is unaffected, because its cruise target of 0 wins the `min()`.
+- **Ordering.** The clip (1.5) is at least the decel the skip test assumes (it simulates with the 1.5 clip), which is at least the curve decel (1.0). A clip at 1.5 m/s^2 is a firm but ordinary stop, far from Toyota's -3.5 limit, which fits "never brake hard for a turn".
+- **The model can brake harder.** The e2e candidate still wins `min()` when the model wants more, and no plan counts on it.
+
+**Skip test** (pre-commit, every frame in `prepare`/`armed`). `speed_model.py` integrates the same cruise law forward from the current speed and accel, with `ACCEL_MAX`, the jerk window carrying a_target_prev, the -1.5 clip and 0.3 s lag, commanding v_turn (both limits) from now. If the predicted speed at turn-in exceeds v_turn plus a tolerance for 5 consecutive frames, the maneuver is `skipped` (`tooFast`). The tolerance is 0.5 m/s when the lateral limit binds and 0.15 m/s when the steering-rate limit binds (0.15 m/s is about 7 deg/s of wheel at R = 8 m, which keeps the rate under 100 deg/s). A skip means:
+
+- no desire;
+- `tpNavSkip` "Turn skipped: too fast";
+- a reroute request with `avoid`;
+- the car keeps its lane at normal speed.
+
+Other skip causes: `laneNotReached`, `positionUntrusted` (section 5.1 gate, and the curb pulse's deadline case in section 5.5), `driverOverride` and `startsBehind`. Nothing skips after `committed`.
+
+**Without openpilot longitudinal** (Alpha Long off), NavSpeed cannot slow the car. navd raises `tpNavPrompt` "Turn speed control unavailable" once per drive and "Slow for turn" before each turn. The skip test then assumes no automatic decel.
+
+### 5.9 Faults and handback
+
+TurnPilot never disengages openpilot (D15). Its failures end in one of two ways, and neither changes engagement.
+
+**Navigation endings** are `tpNavHandback` (PERMANENT, `tp_handback` chime): no new route, phone gone, GPS lost, repeated reroutes, manual maneuver ahead, navd not responding, a navd error. The cause is logged and appears in status. openpilot keeps driving as stock sunnypilot. This follows the 10-30 "always drive" and 11-07 "no give-up handbacks" rulings.
+
+**Take-control warnings** are `tpNavTakeControl` (WARNING, `promptRepeat`): turn too tight or turning too far (section 5.11), model changed mid-turn (section 5.5), navigation stopped mid-turn (below). The car keeps steering, because dropping lateral mid-turn is worse and a turn under way is never cancelled. Driver torque takes over through MADS overriding.
+
+**When navd stops.** Intent counts as stopped when it is older than the stale threshold by `recv_time`, or when navd sets `fault` (3 consecutive failed ticks). The threshold is provisionally 0.5 s; R6 measures navd's p99.9 tick gap on the device before it is fixed. navd parses documents in a worker thread, so a large document cannot stall the tick that publishes intent. Three components react on their own, so no single dead process leaves a turn unsafe:
+
+- **The desire helper (local finish).** It keeps `maneuverAngle`, `maneuverSide` and `phase` from the last fresh intent, and has integrated its own turned angle since the first edge as the sum of `vEgo × curvature × dt`. modeld's SubMaster already carries `carState` and `controlsState` (`modeld.py:326-327`), and U10/U12 pass that `sm` to `before_run`. On a stop during `committed` or `executing`, it drops the desire to `none`; the pulse already in memory keeps the turn going for up to Q frames. It runs `clear_turn_memory` when its turned angle reaches max(25 deg, angle - 10 deg), or at once if the car is at standstill with under 5 deg turned. It then stays at `none` until a new `pulseSeq` (section 5.3) and records `local_finish` in `TurnPilotModelStatus`.
+- **NavSpeed in plannerd.** In any state, idle included (navd publishes intent at 20 Hz even with no route), it raises `tpNavHandback` "Navigation stopped: navd not responding" once per stop, and logs the cause. Raising it once means one frame: the alert shows for its 3 s duration with the chime, and is not asserted every frame for the rest of the drive. If the last fresh phase was `committed` or `executing`, it also keeps the speed cap: it dead-reckons the distance from the last `maneuverDistance` with `carState.vEgo`, keeps publishing v_cmd(d) until 10 m past the vertex, and raises `tpNavTakeControl` "TAKE CONTROL: navigation stopped mid-turn". With nothing committed, the cap releases at once. Without the cap, a committed left with its pulse in memory would be taken at cruise speed.
+- **selfdrived.** navd and mapsd are in `ignored_processes` (U17). A crash, a crash loop after a re-sync, or a renderer death no longer raises `processNotRunning` (`selfdrived.py:415-421`), which carries NO_ENTRY and SOFT_DISABLE (`events.py:696-699`). navd catches every per-tick exception anyway, and the manager does not restart dead processes, so navigation stays off for the rest of that drive.
+
+**Why `tpFault` is gone.** The earlier plan soft-disabled through a wrapper at `selfdrived.py:660` when intent went stale, or navd faulted, while a maneuver was committed. That disengaged mid-turn, against "never cancel a turn under way", and it did not stop the failure it targeted: the queued pulse stays in model memory for up to 6.6 s, and nothing cleared it during the 3 s soft disable. Once the clear runs locally in modeld and navd's death is no longer engage-critical, no trigger is left. The wrapper hunk, `handback.py` and the one-shot latch are dropped.
+
+**Also dropped from the graft lists:** "GPS lost with a maneuver within 30 s" (judge 1) and "position lost while committed" (judge 2) are not handbacks. Before commit, an untrusted position is a `positionUntrusted` skip. After commit, done and the clear run on yaw (section 5.1), so a GPS loss leaves nothing unsafe.
+
+### 5.10 Stops and resume
+
+Without the stop-and-go hack or an interceptor, the Toyota carcontroller requests standstill on stopping: the condition is `enableGasInterceptor or not STOP_AND_GO_HACK` (`opendbc_repo/opendbc/car/toyota/carcontroller.py:183-185`, the critic's corrected reading). `longcontrol` then holds in `stopping` while `cruise_standstill` is set (`longcontrol.py:13-15`). Stock `resumeRequired` is silent (WARNING, no sound, `events.py:408-414`).
+
+- **The prompt.** navd raises a chimed `tpNavPrompt` "Car holding: press RES when clear" when `wants_go` (`nav/resume.py`) holds: `cruiseState.standstill` is set, `modelV2.action.desiredAcceleration` has been above 0.2 for 0.5 s, `modelV2.action.shouldStop` is false, and no lead is closer than 4 m (`radarState.leadOne`). The predicate leaves out the `stopping` verdict and `longitudinalPlan.shouldStop`, because both are true at any standstill and would suppress the prompt forever. The wording asks the driver to judge the road, so it is not a go cue at a light. It runs with or without a route, whenever navd runs and openpilot longitudinal is on.
+- **Stock's banner.** For Toyota with openpilot longitudinal, stock raises `resumeRequired` (WARNING, LOW, silent) at standstill whenever the planner wants to resume (`openpilot/selfdrive/car/car_events.py:62-67`). At LOW it would outrank the LOWEST TurnPilot prompt, so the chime would never play. While the prompt is up, navd sets `holdPrompt`, and U19 removes `resumeRequired` in sunnypilot's car-specific events, the same way sunnypilot already removes it for interceptor cars (`car_specific.py:45-49`). If navd stops, `holdPrompt` goes stale and the stock banner returns.
+- **Seeing RES.** The SmartDSU path emits only `gapAdjustCruise` as a button event (`opendbc_repo/opendbc/car/toyota/carstate.py:205-208`), so RES is seen as `cruiseState.standstill` falling.
+- **The hack.** `ToyotaStopAndGoHack` (`params_keys.h:255`, alpha) is enabled only after the calibration kit's 120 s standstill hold test passes in an empty lot.
+- **The pedal.** A comma pedal (0x201) is the hardware alternative: `longcontrol` ignores cruise standstill with an interceptor (critic gap 9).
+
+### 5.11 Undershoot and over-rotation
+
+The Prius holds about 1.5 m/s^2 lateral, so 90 deg urban turns run wide (research). Stock is blind here:
+
+- `steerSaturated` needs more than 10 m/s (`latcontrol.py:11,26-27`);
+- the torque integrators freeze below 5 m/s (`latcontrol_torque.py:100`).
+
+**Undershoot trigger.** During `executing`, sign × (`desiredCurvature` - `curvature`) > 0.3 × |`desiredCurvature`| for 0.5 s with |`desiredCurvature`| > 0.03 1/m. Both values come from `controlsState`. A projected exit miss over 1.5 m also triggers it.
+
+**Over-rotation trigger.** During `executing`, turned angle exceeds angle + 30 deg. This catches a memory clear that did not take.
+
+**Response.** `tpNavTakeControl` (WARNING, `promptRepeat`) "TAKE CONTROL: turn too tight" or "TAKE CONTROL: turning too far". The car keeps steering and does not disengage. Driver torque takes over through MADS overriding. `torqueState` outputs are logged for the calibration kit.
+
+### 5.12 Forks, exits, manual maneuvers, arrival
+
+**Forks and exits.** Keep desires (`keepLeft`/`keepRight`, log.Desire 5/6) are emitted nowhere in the tree today. A keep is an unsignalled move toward the ramp, so it gets the same lane safeguards as a lane change:
+
+- A keep pulse goes out only when the car is already in the lane nearest the ramp side: `lanes.py` finds no qualifying lane between the car and the ramp side (section 5.4 rules), or route lane data marks the current lane valid for the ramp.
+- Otherwise navd first requests a stalk-gated nav lane change toward the ramp side, with the entry checks (blind spot, edge, `laneOk`), before the gore deadline of max(300 m, 12 s × v). If the change is not done by then, the keep is skipped and rerouted (`laneNotReached`).
+- With no lane data and the model showing a qualifying lane on the ramp side, the keep therefore waits for that lane change.
+
+WP0 measures whether the 1.0 small model responds to `keepRight`, comparing it against `laneChangeRight` at the demo's I-5 off-ramp. If it does not respond, the keep itself becomes a nav lane change into the exit lane, followed by the model's own lane following. A right exit is a change toward the curb. A left exit is a change away from the curb and needs a route `lane_count` (section 5.4); `divided` or `oneway` alone is not enough.
+
+**Manual maneuvers.** U-turns, roundabouts and turns sharper than 135 deg need near full lock (about 400-480 deg of wheel, research). The car announces them at 200 m with `tpNavHandback` "U-turn ahead: you take it" and does not pulse. Back on route it says "Navigation resumed". If the driver went another way, it requests a reroute.
+
+**Arrival.** Within 40 m, `tpNavPrompt` "Arriving: take over to park" plays and navigation ends. openpilot stays engaged. navd removes `TurnPilotRoute` once the car is 25 m past the destination, the same rule as stock (`navd.py:176-182`).
+
+## 6. Alerts and chimes
+
+There are five `OnroadEventSP` appends and three new sounds. PERMANENT is used wherever the driver must hear the alert while disengaged, because `update_alerts` clears WARNING unless the stock machine or MADS is active (`selfdrived.py:585-586`; `mads/state.py:132-133`). No TurnPilot event defines NO_ENTRY, SOFT_DISABLE or IMMEDIATE_DISABLE.
+
+| Event | Type | Priority | Sound | Text |
+|---|---|---|---|---|
+| `tpNavInfo` @26 | PERMANENT | LOWEST | none | Route accepted, Rerouting, Navigation resumed, Route cancelled, Previous route expired |
+| `tpNavPrompt` @27 | PERMANENT | LOWEST | `tpPrompt` (new) | Signal left: <road>, Signal left to change lanes, Left turn ahead, Car holding: press RES when clear, Phone disconnected, Route needed from phone, Resuming route to <name>, New route: <next maneuver>, Arriving: take over to park, Lane changes are off, Turn speed control unavailable, Slow for turn, Turn timing not calibrated, Model changed, Turn memory clear unsupported, Map display stopped |
+| `tpNavSkip` @28 | PERMANENT | LOWEST | `tpSkip` (new) | Turn skipped: too fast, lane not reached, position uncertain, signalled away; Turn missed; Route rejected: <cause>; Route source not allowed for driving |
+| `tpNavHandback` @29 | PERMANENT | LOWEST | `tpHandback` (new) | Navigation ended: <cause>; Navigation stopped: navd not responding; U-turn ahead: you take it |
+| `tpNavTakeControl` @30 | WARNING | LOWER | `promptRepeat` (stock) | TAKE CONTROL: turn too tight, turning too far, model changed mid-turn, navigation stopped mid-turn |
+
+**Priorities.** AlertManager shows one alert, the one with the highest (priority, start_frame) (`alertmanager.py:62-64`), and soundd plays only that alert's sound (`selfdriveState.alertSound`, `soundd.py:163`). Driver-monitoring alerts start at LOW: `driverDistracted1` and `driverUnresponsive1` are LOW, level 2 is MID and level 3 is HIGH (`events.py:352-397`; the scale is in `events_base.py:19-25`). Every TurnPilot event sits strictly below LOW, so no TurnPilot alert can replace a DM alert or its sound, whatever frame it starts on.
+
+The cost is that any LOW stock alert also hides TurnPilot's. Three matter. Stock `resumeRequired` (LOW, silent) would hide the RES prompt; U19 removes it while that prompt is up (section 5.10). sunnypilot's "Turning Left/Right" (`laneTurnLeft`/`laneTurnRight`, LOW, `openpilot/sunnypilot/selfdrive/selfdrived/events.py:192-205`) is raised whenever `modelDataV2SP.laneTurnDirection` is set (`selfdrived.py:385-389`), so the helper leaves `lane_turn_direction` at `none` during nav maneuvers, and that alert never covers `tpNavTakeControl`. Stock `laneChange` (LOW) can hide a TurnPilot prompt for the few seconds of a nav lane change; that is accepted.
+
+**Where the text comes from.** Each event's text comes from its own entry in the intent's `alerts` list (`{event, text1, text2}`), so two TurnPilot alerts active together never show each other's text. A callback reads a lazily created module-level `IntentReader` inside selfdrived, because selfdrived's own SubMaster lacks the service. Alert callbacks get selfdrived's `sm` (`openpilot/sunnypilot/selfdrive/selfdrived/events_base.py:141-142`). When intent is stale, the callbacks use texts hard-coded in `openpilot/turnpilot/events.py` ("Navigation stopped: navd not responding", "TAKE CONTROL: navigation stopped mid-turn"), never whatever navd wrote last. NavSpeed raises only the events navd lists and those two stale-intent events.
+
+**Registration.** `EVENTS_SP.update(TP_EVENTS_SP)` runs at the end of `events.py`, before any `EventsSP()` snapshots its keys (`events.py:76-79`). Event names resolve through `EVENT_NAME_SP`, built from the schema enumerants (`events.py:25`), so the appended names need no other registration. `openpilot/turnpilot/events.py` imports only from `events_base`, `opendbc.car.structs` and `openpilot.cereal`, never from sunnypilot's `events.py`, so importing it first (as `test_events.py` does) cannot hit a circular import.
+
+**Sounds.** The three sounds append to `AudibleAlert` after `promptSingleHigh @32`, plus three `sound_list_sp` entries whose relative names point into `openpilot/turnpilot/assets/sounds/` (U16). They are plain git blobs, outside the LFS rule (section 2.1). soundd asserts every listed file at startup (`soundd.py:100-106`), so WP11 opens each one through soundd's own path rule.
+
+**The navigation panel.** Any visible alert hides the mici navigation panel while it shows (`openpilot/selfdrive/ui/mici/onroad/augmented_road_view.py:242`). Only `AlertSize.none` alerts leave it up (`openpilot/selfdrive/ui/onroad/alert_renderer.py:96-98`), and the alert sanity test forbids text on those. TurnPilot alerts are therefore small (one line) with 3 s durations, so the panel comes back between prompts. `tpNavTakeControl` uses the stock mid size.
+
+**Tests.** The stock alert tests cover only stock `EVENTS` (`test_alerts.py:21-24`). Our test applies the same sanity rules to `TP_EVENTS_SP`, with callbacks evaluated against a fake SubMaster, and adds the DM priority test (WP11).
+
+## 7. Work packages
+
+Each package is one to two agent-hours. Every package keeps R0 green and touches no network. Use this shared setup from the repo root:
+
+```bash
+cd /Users/kaileh57/Projects/turnpilot
+export PATH=$PWD/.venv/bin:$PATH
+export PYTHONPATH=$PWD:$PWD/opendbc_repo:$PWD/msgq_repo:$PWD/rednose_repo:$PWD/teleoprtc_repo:$PWD/tinygrad_repo
+export TP_DATA=$HOME/turnpilot_data COMMA_CACHE=$HOME/turnpilot_data/cache DEMO=5beb9b58bd12b691/0000010a--a51155e496
+# after any change to params_keys.h, services.py or a .capnp file (full `scons` before using tools/replay or loggerd):
+scons -j$(sysctl -n hw.ncpu) openpilot/common openpilot/cereal
+```
+
+**What "green" means.** Two tests fail at baseline on this Mac, on every rerun, and both sit inside the R0, WP3 and WP10 commands:
+
+- `openpilot.cereal.messaging.tests.test_messaging.TestMessaging.test_recv_one_retry`: `TypeError: cannot pickle 'msgq._ipc.SubSocket' object`, because macOS starts multiprocessing workers with spawn;
+- `openpilot.selfdrive.controls.tests.test_leads.TestLeads.test_radar_fault`: `ProcessLookupError` in `openpilot/system/manager/process.py:114`.
+
+`test_runner.py`'s `-k` can only include tests (`tools/test_runner.py:264`), so S0 records these IDs in `openpilot/tools/turnpilot/baseline_failures.txt`. Green means no failure or error outside that file. `python -m openpilot.tools.turnpilot.green <paths>` runs `tools/test_runner.py` on the paths and fails on anything else.
+
+**No network.** Replay harnesses open logs only inside `openpilot/tools/turnpilot/offline.py`, which patches `URLFile._request` (`openpilot/tools/lib/url_file.py:91`) to raise on any cache miss, so a missing file fails loudly instead of downloading from comma's servers. Unit tests read only committed JSON fixtures and never construct a `LogReader`.
+
+**Order.**
+
+- S0 runs first, before anything else and before the scratchpad can be cleared.
+- WP0, WP1, WP3 and WP8 run in parallel.
+- WP2 needs WP1. WP4 needs WP1 and WP2.
+- WP5 needs WP1 and WP3. WP6 needs WP5.
+- WP7 needs WP2, WP3, WP4 and WP8.
+- WP9 and WP11 need WP3. WP10 needs WP3 and WP7 (`speed_model.py`).
+- WP17 (navd integration) needs WP5, WP6, WP7 and WP8.
+- WP12 needs WP3, WP5 and WP6.
+- WP13 needs WP9-WP12 and WP17.
+- WP14 and WP15 are car stage. WP16 is blocked.
+
+**S0: data and build setup (do first).** The research data lives in the session scratchpad, which a reboot or routine cleanup can clear.
+
+1. Copy the cached demo-route data into the durable cache: `rsync -a /private/tmp/claude-501/s/990067037334/scratchpad/understand/cache/ $COMMA_CACHE/` (about 330 MB, 230 entries).
+2. Copy `scratchpad/understand/osrm_demo.json`, `scratchpad/understand/extrouting/vh_tl_false.json`, the scripts WP0 ports (`scratchpad/understand/scripts/replay_modeld_live.py`, `modeld_replay.py`) and `scratchpad/design/final/approach_sim3.py` and `approach_sim4.py` into `$TP_DATA/research/`.
+3. Run the build line above, and write `offline.py`, `green.py` and `baseline_failures.txt`.
+4. From the cached qlogs, under the offline guard, extract `openpilot/turnpilot/nav/tests/fixtures/demo_gps.json` (GPS fixes for segments 0-15).
+5. Run R0.
+
+Accept: `ls $COMMA_CACHE | wc -l` prints 230; the offline guard raises on an uncached URL; R0 is green against the baseline file.
+
+**WP0: desire-response probe (measure first; tools only).**
+
+- **File:** `openpilot/tools/turnpilot/desire_probe.py`, ported from `$TP_DATA/research/replay_modeld_live.py` and `modeld_replay.py`.
+- **Method:** replay demo segment 10 through stock modeld on Metal, patching `DH.desire` to send single pulses against a no-pulse baseline:
+  - `turnRight` near the La Jolla right;
+  - `keepRight` versus `laneChangeRight` at the I-5 off-ramp;
+  - pulses at 2-3 m/s (the shipped v_turn range, section 5.8) and at 4-5 m/s. v1 saw the model drop a turn desire after braking to 4-5 m/s at 4 of 4 junctions, so the lower speeds are the main risk to measure;
+  - standstill negatives near t of about 700 s and 830 s;
+  - a pedestrian or traffic yield mid-turn, if the cached segments contain one, for the resume rule (section 5.5).
+- **Anchor detector:** at each curb-side junction in the cached segments, record `roadEdges`, `roadEdgeStds` and `laneLines` on the turn side over the last 30 m, and set the detector and thresholds for the curb-pulse anchor (section 5.5), including how often a driveway produces a false opening.
+- **Records:** `desireState[d]` and the 30 m planned lateral offset relative to baseline, plus the plan velocity response.
+- **Output:** `openpilot/turnpilot/nav/profiles/small_model.json` with response thresholds, margins and anchor parameters.
+- **Accept:** two baseline runs are frame-identical; the profile is written; the keep finding and the low-speed response are recorded.
+- **Command:** `python -m openpilot.tools.turnpilot.desire_probe --route $DEMO/10 --out openpilot/turnpilot/nav/profiles/small_model.json`
+
+**WP1: contract.**
+
+- **Files:** `nav/route_doc.py`, `nav/adapters.py` (step model half), `CONTRACT.md`, `schemas/*.json`, `tests/mini_schema.py`, `tests/fixtures/osm/` (both OSM fixtures, trimmed to one corridor, plus `LICENSE`).
+- **Interface:** `parse(raw: bytes | dict, pose | None) -> RouteDoc | Control | Reject(cause)`. Parsing is provider-agnostic; the provider gate lives in navd.
+- **Tests:**
+  - shapes: v0 exactly as `RouteCodec.encode` writes it, including a step with neither `seconds` nor `spoken` (fixture `app_v0.json`), v1, osrm (`valhalla_plano.osrm.json`), gz, cancel, bare destination;
+  - every reject cause;
+  - polyline vectors matching `decodeLine` at precision 5 and 6;
+  - `test_turn_offset_by_one`;
+  - banner synthesis on `demo_osm.doc.json`;
+  - a 60,000-byte unwrapped document accepted and 60,001 bytes rejected (`size`); a gz document decompressing to more than 1 MB rejected (`size`);
+  - schema validation of every fixture.
+- **Command:** `python tools/test_runner.py openpilot/turnpilot/nav/tests/test_route_doc.py`
+
+**WP2: maneuvers and fixtures.**
+
+- **Files:** `nav/maneuvers.py`, `tests/fixtures/osm/demo_osm.doc.json`.
+- **Interface:** `derive(doc) -> list[Maneuver]`.
+- **Tests:**
+  - synthetic T, Y, ramp, U-turn and roundabout geometries;
+  - Google enum and OSRM `type|modifier` tables;
+  - θ from geometry when only `turn` exists;
+  - `demo_osm.doc.json`'s 7 steps classify as depart (none), on ramp right (keep), merge slight left (none), off ramp slight right (keep right), turn right (turn), turn left (turn), arrive;
+  - `valhalla_plano.osrm.json` yields `lanes` and `lane_count` at the maneuvers whose intersections carry them;
+  - angles within 5 deg of hand measurement.
+- **Command:** `python tools/test_runner.py openpilot/turnpilot/nav/tests/test_maneuvers.py`
+
+**WP3: schema, params and build (U2-U8).**
+
+- **Files:** the `custom.capnp`, `services.py` and `params_keys.h` hunks; `turnpilot/intent.py`; the `nav/tuning.py` skeleton with a provisional profile (v1 schedule constants, ω_max 90 deg/s, L_ramp 6 m, d_ti 5 m, stale threshold 0.5 s, curb window 20/8/5 m, position gate 4 m, command floor 0.4 m/s under v_turn, skip tolerance 0.5 m/s lateral-bound and 0.15 m/s rate-bound).
+- **Build:** the scons line in the setup block, run after the hunks.
+- **Tests:**
+  - `messaging.new_message('customReserved19')` round-trips every field, including a two-entry `alerts` list;
+  - `Params().check_key` succeeds for all five keys, and `Params().get_default_value('NavigationEnabled') is True` (a stale `libparams_c` fails here, loudly);
+  - `Params` put/get of the five keys under a prefix;
+  - BLE `Rpc(Params()).handle` `params.set` of each phone-written key in-process (`rpc.py:59,68`);
+  - `IntentReader` returns in under 5 ms with no publisher (it calls `sm.update(0)`);
+  - the existing service tests pass.
+- **Command:** `python -m openpilot.tools.turnpilot.green openpilot/cereal/messaging/tests openpilot/sunnypilot/system/ble/tests openpilot/turnpilot/tests/test_schema.py openpilot/turnpilot/tests/test_intent.py`
+
+**WP4: position.**
+
+- **File:** `nav/position.py`.
+- **Interface:** `update(sm, t) -> Progress(s, s_std, lateral, heading_err, gps_state, trusted)`.
+- **Tests,** on `fixtures/demo_gps.json` through an in-process `GpsFuser` and the maneuver points from WP2's `derive()` on `demo_osm.doc.json`:
+  - the median along-route error at maneuver points is under 3 m and p95 at most 5 m. Stock navd fires steps 17-28 m late (research);
+  - no false off-route before t = 850 s, and off-route within 5 s of the departure near 855 s;
+  - a 20 s dropout gives `deadReckoning`, then `lost` past 480 m or 120 s;
+  - after 480 m of dead reckoning, the returning fix projects near the predicted `s` and resumes with no reroute (`test_resume_after_dead_reckoning`);
+  - a GPS correction behind the prediction reduces `s`;
+  - never `ok` on a fix older than 2 s;
+  - the `s_std` distribution at maneuver points is recorded and the 4 m gate checked against it.
+- **Command:** `python tools/test_runner.py openpilot/turnpilot/nav/tests/test_position.py`
+
+**WP5: navd process (U1).**
+
+- **Files:** `nav/navd.py`, `nav/outputs.py`, `nav/link.py` (status, mirror and expiry half).
+- **Behaviour:**
+  - 20 Hz onroad, 1 Hz offroad;
+  - detects a new document at 2 Hz by comparing the bytes of the file at `Params().get_param_path('TurnPilotRoute')`, because `Params.get` always parses JSON (`params.py:155-163`); parses in a worker thread;
+  - publishes `navInstruction` (1 Hz, `allManeuvers`, lanes, `valid=False` after 2 s without a fix) and `navRoute` (simplified to 5,000 points or fewer, on change and every 10 s), every message through `safe_send`;
+  - logs OSM documents once on `customReservedRawData0` as the compact step model in parts of at most 60,000 bytes;
+  - applies the provider gate (section 4);
+  - writes status on transitions and every 60 s; mirrors `NavDestination` as `{tpRouteId}`; applies the removal rule (section 2.3);
+  - runs the `NavigationEnabled` migration.
+- **Tests** run in-process under `OpenpilotPrefix`, in the pattern of `test_navigation.py:158-215`, unless marked:
+  - `requests.get` patched to raise from navd start to exit;
+  - in a fresh interpreter: `subprocess.run([sys.executable, '-c', "import sys, openpilot.turnpilot.nav.navd; assert 'openpilot.selfdrive.navigation.navd' not in sys.modules"])` exits 0. A `sys.modules` check inside the suite would flake, because `test_runner` imports every collected module in the parent and `test_navigation.py:20` imports stock navd;
+  - in a subprocess: a 50,000-point route publishes `navRoute` and RawData0 and exits with code 0, every message under 80,000 bytes (`test_long_route_no_abort`);
+  - a reject keeps the old route;
+  - an injected exception gives `fault` with a cause, not a crash;
+  - offroad acknowledgement;
+  - expiry: 30 minutes after monotonic receipt or last activity; a phone `created_ms` 2 hours off neither expires nor extends the route;
+  - park and resume: a stored route at the onroad transition raises the chimed "Resuming route to <name>" before any maneuver is armed;
+  - an abandoned `id` is refused;
+  - `NavDestination`: the manager's ordering (clear, then the `IsOffroad` write) during a simulated chestnut onroad cycle, with the removal in the same tick as a started-to-not-started `deviceState` in both orders, keeps the route and re-mirrors; a removal with `started` true for 3 s before and after cancels;
+  - the mirror holds only `tpRouteId`, never latitude or longitude;
+  - provider gate: a `google_routes_v2`, `fixture_google` or v0 document is held offroad with `executable: false`, rejected with `provider` and `tpNavSkip` at the onroad transition, rejected at once when it arrives onroad, and never produces `navRoute`, banner text, RawData0 or a maneuver;
+  - provider gate open (D1 flipped): the gate is one module constant, `ALLOW_GOOGLE_ROUTES` in `nav/providers.py`. With it patched to `True`, a `google_routes_v2`, `fixture_google` or v0 document is accepted onroad and produces maneuvers and intent, and the section 4 withholding rules hold: no `navRoute`, empty banner text in `navInstruction`, no RawData0, and no road names in alert text (`test_provider_gate_open_withholds`). Flipping D1 is then a one-line change that is already tested;
+  - migration: stored `NavigationEnabled = "0"` with no migration key becomes true and sets the key; with the key set and the user's value false, it stays false.
+- **Command:** `python tools/test_runner.py openpilot/turnpilot/nav/tests/test_navd.py openpilot/selfdrive/navigation`
+
+**WP6: link.**
+
+- **File:** `nav/link.py`, request and answer half.
+- **Tests,** on a fake clock and Params:
+  - phone lost when `SunnylinkLocalBluetoothStatus.connected` is 0, present at 1 or more;
+  - reroute answered;
+  - stale answer rejected;
+  - 15 s timeout, then a late answer resumes;
+  - an onroad replacement accepted only when its `parent` is the current `id` or it answers an open request (`notParent` otherwise);
+  - a replacement that changes the next maneuver raises the chimed "New route: <next maneuver>", and the `TurnPilotPhone` link is logged;
+  - a replacement deferred during commit and released when that maneuver reaches any terminal phase;
+  - cancel;
+  - bare destination;
+  - the 3-reroutes-in-2-km cap;
+  - status write count equals the transition count plus the 60 s refreshes.
+- **Command:** `python tools/test_runner.py openpilot/turnpilot/nav/tests/test_link.py`
+
+**WP7: executor.**
+
+- **Files:** `nav/executor.py`, `nav/speed_model.py`, `nav/resume.py`.
+- **Interface:** `step(progress, sm) -> intent fields`.
+- **Table-driven tests:**
+  - curb pulse: fires on an agreeing anchor at 8 m or less inside the 20 m window; ignores a disagreeing anchor (a driveway 15 m short); with no anchor, fires at d_gps = 5 m only when `s_std` ≤ 2 m, else `positionUntrusted`; logs the trigger;
+  - far-side lead, 20 m cap and openings wait; entry pulse;
+  - turn prompt: across 15-35 mph approaches it leads turn-in by at least 30.5 m + 2 s × v, repeats every 3 s until a same-side blinker, and logs `unsignalled` (`test_prompt_leads_turn_in`);
+  - no edge after 15 deg or while stopping (`test_red_veto_rolling`: plan stops 8 m short of the junction at 6 m/s with `shouldStop` false, so no edge);
+  - clear when stopping begins under 5 deg;
+  - re-entry obeys the window (`test_reentry_waits_for_window`: cleared pulse, stop 30 m short, plan clears there, no edge until the schedule window);
+  - response check and missed;
+  - done at the right angle increments `clearSeq`;
+  - exits from `executing`: an abandoned turn at 40 deg, and a turn into a 60 deg opening on a 90 deg route, both reach a terminal phase, and the speed cap releases 10 m past the vertex; a 20 s standstill yield does not trip the 15 s moving-time exit (`test_executing_always_terminates`);
+  - a mid-turn standstill longer than Q - 6 frames gives exactly one resume edge when `latActive` returns (`test_midturn_stop_longer_than_queue`);
+  - a `modelV2.big` flip mid-approach gives a fresh `pulseSeq` and the chimed prompt; mid-turn it gives `tpNavTakeControl` and no edge (`test_model_swap`);
+  - `keepRight` with no lane data, while the model shows two lane lines and a lane to the right, sends no keep edge until the nav lane change completes (`test_keep_waits_for_ramp_lane`);
+  - skip boundaries from `speed_model` (`test_skip_matches_cruise_law`);
+  - nothing skipped after commit;
+  - `positionUntrusted` above 4 m `s_std`; `driverOverride` before commit, ignored after;
+  - manual announcement at 200 m; arrival at 40 m;
+  - undershoot fires at 0.5 s and over-rotation at angle + 30 deg; neither changes engagement (`test_undershoot_never_disengages`);
+  - `speed_model` equals the stock `get_cruise_accel` on a grid that includes a_target_prev different from a_cruise_prev and positive accel up to `ACCEL_MAX`, and its jerk table equals `J_CRUISE_BP`/`J_CRUISE_VALS` (`test_cruise_law_parity`);
+  - v_turn is 1.84 m/s at R = 8 m and 2.71 m/s at R = 12 m with the provisional profile (`test_v_turn_rate_bound`);
+  - `wants_go` at standstill with the model wanting to go raises the RES prompt within 0.6 s, and never with `shouldStop` or a lead under 4 m (`test_res_prompt`).
+- **Command:** `python tools/test_runner.py openpilot/turnpilot/nav/tests/test_executor.py`
+
+**WP8: lanes.**
+
+- **File:** `nav/lanes.py`.
+- **Interface:** `lane_ok(model_v2, side, route_lanes) -> Allowed | Blocked(reason)`, `lane_index(model_v2)` counted from the right edge, and `anchor(model_v2, side, thresholds) -> distance | None` (the caller passes the profile's thresholds; WP0 sets them). `route_lanes` is a plain record (lane validity, `lane_count`), so WP8 waits for neither WP2 nor WP3.
+- **Tests,** on synthetic `laneLines`/`roadEdges` for 1-, 2- and 3-lane one-way roads and 2- and 4-lane two-way roads:
+  - `test_no_away_from_curb_without_lane_data`;
+  - away from the curb is blocked on a one-lane one-way street and on a 1+1 divided road even with `oneway`/`divided` set, and allowed with `lane_count` at least index + 2;
+  - toward the curb is blocked for a freeway shoulder, a parking lane, a bike lane plus parking lane, and a line followed by an edge within one lane; it is allowed with two lines at least 2.8 m apart and an edge beyond (`test_toward_curb_needs_two_lines`);
+  - an expired deadline with lane data gives `laneNotReached`; with no lane data, the deadline never skips;
+  - `anchor` reports an edge opening and ignores a continuous edge.
+- **Command:** `python tools/test_runner.py openpilot/turnpilot/nav/tests/test_lanes.py`
+
+**WP9: desire seam (U9-U12, U18).**
+
+- **Files:** `turnpilot/desire.py`, `turnpilot/modeld_hooks.py`, `turnpilot/blinker.py`.
+- **Tests,** in the `DummyCarState` style of `test_lane_turn_desire.py`:
+  - one edge per `pulseSeq`; none while `lateral_active` is false;
+  - a hold across a `latActive` gap makes no edge;
+  - intent stale for 0.3 s during `executing`, then fresh with an unchanged `pulseSeq`, gives zero rising edges in the modeld input; a gap past the threshold starts the local finish, and intent returning with the same `pulseSeq` gives no edge (`test_intent_gap_no_edge`);
+  - local finish: the integrated turned angle reaching max(25 deg, angle - 10 deg) runs the clear once; standstill under 5 deg clears at once (`test_local_finish`);
+  - the Q - 6 refresh only with `repulseOk`; Q is 132 by default and `turn_repulse + 2` after a modeld_v2-style assignment;
+  - a stalk-confirmed nav lane change starts at 5 mph and at 25 mph with no `preLaneChange` frame (`test_lane_change_needs_stalk`: no stalk, no change);
+  - blind spot, edge and `laneOk` false block entry;
+  - a held stalk after completion gives `off` and no second change;
+  - prompt raised at 75 m on a two-lane two-way road, left blinker rising edge at 70 m and 22 mph: `lane_change_state` stays `off` and no lane-turn desire (`test_prompted_blinker_never_changes_lane`);
+  - a same-side blinker in `turnZone` gives no stock lane change and no lane-turn desire, and `lane_turn_direction` stays `none` during nav maneuvers;
+  - ALC OFF gives no nav lane change but turns still pulse;
+  - stale intent with nothing committed gives stock behaviour;
+  - with `BlinkerPauseLateralControl = 1`, `BlinkerPauseLateral.update(blinker_view(cs))` does not pause for a same-side blinker in `turnZone` or on the `laneNeed` side, still pauses for an opposite blinker, and keeps not pausing when intent goes stale mid-turn until that blinker turns off (`test_blinker_pause_exemption`).
+- **Memory clear:** `clear_turn_memory` on CPU fakes of the stock, native and stock-dependency layouts zeroes channels 1-2 only and leaves the `desire` pulse view untouched, in 2 ms or less. Runner tuples containing `None` or the same object twice clear each runner once. `TurnPilotModelStatus` records the layout (`unknown` for an unrecognised one), Q, and each clear's result, and a runner identity change rewrites it.
+- **Regression:** the stock tests build stock `DesireHelper` (`test_lane_turn_desire.py:6,25`, `test_auto_lane_change.py:9,25`), so running them proves nothing about the subclass. `openpilot/turnpilot/tests/test_desire_parity.py` does two things instead. It re-runs the test classes of those two modules with their module-level `DesireHelper` rebound to `TurnPilotDesireHelper` (a `patch.object` in our file, no edit to theirs). It also drives stock and subclass side by side for 10,000 randomized frames with no intent (blinkers, torque, speed, `lateral_active`, lane-change probability, blind spots, edges, ALC modes) and asserts frame-identical `desire`, `lane_change_state`, `lane_change_direction` and `lane_turn_direction`.
+- **Command:** `python tools/test_runner.py openpilot/turnpilot/tests/test_desire.py openpilot/turnpilot/tests/test_desire_parity.py openpilot/turnpilot/tests/test_modeld_hooks.py openpilot/turnpilot/tests/test_blinker.py openpilot/sunnypilot/selfdrive/controls/lib/tests`
+
+**WP10: planner seam (U13, U14).**
+
+- **Files:** `turnpilot/nav_speed.py`.
+- **Tests:**
+  - the source switches to `turnPilot` when it is lowest; `tp_a_cruise_min` is -1.5 only then;
+  - the returned `a` equals the incoming `a_ego`;
+  - with no intent, output is identical to stock across randomized `sm`, and NavSpeed reads nothing from a dict that holds only `carState` (`test_partial_sm_dict`);
+  - relayed events carry their own texts;
+  - stale intent in any non-idle state raises `tpNavHandback` with the hard-coded text; with a committed maneuver it keeps the cap by dead reckoning to 10 m past the vertex and raises `tpNavTakeControl`; with nothing committed the cap releases at once (`test_stale_intent`);
+  - the cap releases 10 m past the vertex whatever the phase.
+- **Closed-loop test** `test_approach_achieved_speed` drives the real `LongitudinalPlanner` (U13 and U14 applied) with a point-mass car (0.3 s lag), no lead, and a non-binding e2e accel. From 8.9, 11.2, 13.4 and 15.6 m/s, with v_turn 1.84 and 2.71 m/s:
+  - achieved speed at turn-in is at most v_turn + 0.15 m/s (both shipped corners are rate-bound; v_turn + 0.5 m/s applies only where the lateral limit binds);
+  - accel is at least -1.5 on every frame;
+  - slowing starts no earlier than 145 m out at 35 mph (138 m simulated), and decel stays at or under 1.1 m/s^2 once the curve binds from a steady approach.
+- **Command:** `python -m openpilot.tools.turnpilot.green openpilot/turnpilot/tests/test_nav_speed.py openpilot/selfdrive/controls/tests openpilot/selfdrive/test/longitudinal_maneuvers openpilot/sunnypilot/selfdrive/controls/lib/smart_cruise_control/tests`. The longitudinal maneuver suite (245 tests) drives the real planner with a partial dict, so it is the check that NavSpeed stays out of stock callers' way.
+
+**WP11: events, sounds, ignored processes, resume banner (U15-U17, U19, three wavs).**
+
+- **Files:** `turnpilot/events.py`, `turnpilot/assets/sounds/` (three wavs and `.gitattributes`), `openpilot/tools/turnpilot/make_sounds.py`, `openpilot/tools/turnpilot/play_sounds.py`.
+- **Tests:**
+  - no TurnPilot event defines NO_ENTRY, SOFT_DISABLE or IMMEDIATE_DISABLE, and randomized event sets with TurnPilot events give the same `enabled` and `active` as without them (`test_tp_events_never_change_engagement`);
+  - for every `TP_EVENTS_SP` entry, added on the same or a later frame than each of `driverDistracted1`-`3` and `driverUnresponsive1`-`3`, `AM.current_alert` is the DM alert and `selfdriveState.alertSound` is the DM sound (`test_dm_alerts_win`);
+  - two concurrent TurnPilot events show their own texts, and with stale intent the callbacks show the hard-coded texts (`test_alert_text_per_event`);
+  - `managerState` with navd or mapsd not running, with no route and with a route pending, raises no `processNotRunning` and leaves engagement unchanged (`test_navd_death_keeps_engagement`; NavSpeed's handback is tested in WP10);
+  - at standstill with stock car events raising `resumeRequired`, fresh intent with `holdPrompt` set makes the TurnPilot RES prompt the current alert with its chime; with stale intent, `resumeRequired` stays (`test_res_prompt_outranks_stock`);
+  - with no TurnPilot events, randomized event sets give stock results;
+  - alert sanity rules on `TP_EVENTS_SP`;
+  - every new `AudibleAlertSP` has a `sound_list_sp` entry whose file opens through soundd's path rule as mono, 16-bit, 48 kHz, and `git check-attr filter` reports `unset` for it (`test_sounds_not_lfs`);
+  - `make_sounds.py` regenerates byte-identical files.
+- **Command:** `python tools/test_runner.py openpilot/turnpilot/tests/test_events.py openpilot/selfdrive/selfdrived/tests openpilot/sunnypilot/mads/tests`
+
+**WP12: phone stand-in and fixture tools.**
+
+- **Files:** `phone.py` (`--link local|ssh|ble-inproc`; `send`, `cancel`, `status`, `watch`, `route --from fixture|valhalla`, `setup`), `valhalla_route.py`, `google_fixture.py`, `track_to_doc.py`, `check_fixture.py`.
+- **Contract tests** go through the BLE session `Harness` and `Phone` from `ble/tests/test_ble_session.py:61-244`, so the link's `SESSION_CAP` is exercised, not only `Rpc.handle`:
+  - a 60 KB v1 `valhalla_osrm` document passes BLE and is accepted;
+  - a 60,001-byte document passes BLE and navd rejects it with `size`;
+  - a document over the session cap fails at the link;
+  - the gz osrm document is accepted;
+  - `app_v0.json` is held offroad and rejected onroad with `provider`;
+  - cancel and status read-back work.
+- **Fixture tool tests:** `google_fixture.py` exits non-zero before any network call without `--confirm`, when `--confirm` does not match the fixture name, when an unexpired fixture of that name exists, and when the ledger is full (`test_google_fixture_needs_confirm`, with the network layer patched to raise); the grep test finds no import of it under `openpilot/turnpilot`.
+- **Command:** `python tools/test_runner.py openpilot/tools/turnpilot/tests`
+
+**WP17: navd integration.**
+
+- **Files:** `nav/navd.py` (wiring), `nav/link.py`.
+- **Work:** wire position, executor, lanes, `resume.py` and the `TurnPilotModelStatus` poll into navd's loop; publish intent with the `alerts` list; watch `managerState` for mapsd; handle `modelV2.big` flips.
+- **Tests:**
+  - an in-process navd run over `demo_gps.json` and `demo_osm.doc.json` produces the planned maneuvers in order, with every intent field filled;
+  - an `unknown` layout or a failed clear in `TurnPilotModelStatus` raises one "Turn memory clear unsupported" prompt per drive;
+  - mapsd not running raises "Map display stopped" once;
+  - the loop stays under 5% of one core on the Mac with a document parse in flight.
+- **Command:** `python tools/test_runner.py openpilot/turnpilot/nav/tests/test_navd_integration.py`
+
+**WP13: replay harnesses.**
+
+- **Files:** `replay_follow.py`, `replay_nav_model.py` (A/B), `replay_planner.py`.
+- **Accept:** R2-R5 run unattended under the offline guard, on OSM documents only, and print per-maneuver rows, including the pulse trigger (`anchor` or `gps`) and whether the position gate would have skipped it.
+- **Timing:** the 20 Hz loop under 5% of one core on the Mac, with the tick-gap distribution recorded. Re-check on the device at R6.
+
+**WP14: tuning profiles and on-car calibration kit (car stage).**
+
+- **Files:** `tuning.py` (real profiles), `openpilot/tools/turnpilot/calibrate/`.
+- **Procedures,** each with an analyzer that writes a profile for the active bundle:
+  - low-speed lateral authority at 2-6 m/s with `openpilot/tools/lateral_maneuvers`;
+  - steering rate and turn-in distance (ω_max, L_ramp) on a 90 deg corner in an empty lot;
+  - pulse lead against turn-in on a hand-built route, and the turn-in offset d_ti;
+  - the curb-pulse anchor on Kellen's own junctions;
+  - keep response;
+  - a 10-20 mph nav lane change;
+  - the memory clear A/B;
+  - the 120 s standstill hold with `ToyotaStopAndGoHack`;
+  - RES while a stop is commanded.
+
+**WP15: BLE live transport (car stage).**
+
+- **File:** `ble_link.py`, which ports the `Phone` client from `ble/tests/test_ble_session.py:61-244`.
+- **Dependency:** `bleak`, installed in a separate tools venv (not in the repo's `uv.lock`).
+- **Accept:** route sent and status read over the air on the bench.
+
+**WP16: BeamNG v2 bridge (blocked).** There is no v2 bridge, beamngpy is not installed, and the PC is unreachable. When it exists, routes come from Valhalla on `~/turnpilot_data/valhalla/west_coast_usa_signals` through the same param, with no sim branch in `openpilot/turnpilot`.
+
+## 8. Test ladder
+
+R0-R5 run on the Mac. R4 is the MVP gate: it shows that documents parse, the tracker follows real GPS, pulses fire only where planned, the real small model responds against a baseline, and nothing touches the network. It cannot show that the car turns.
+
+| Rung | Command | Pass | Unverified until the car |
+|---|---|---|---|
+| R0 baseline | `python -m openpilot.tools.turnpilot.green openpilot/selfdrive/navigation openpilot/sunnypilot/selfdrive/controls/lib/tests openpilot/sunnypilot/system/ble/tests openpilot/selfdrive/selfdrived/tests openpilot/sunnypilot/mads/tests openpilot/cereal/messaging/tests openpilot/selfdrive/controls/tests openpilot/selfdrive/test/longitudinal_maneuvers` | Green (no failure outside `baseline_failures.txt`) before and after every hunk | none |
+| R1 unit and contract | the scons line, then `python tools/test_runner.py openpilot/turnpilot openpilot/tools/turnpilot/tests` | All pass: build freshness (`check_key('TurnPilotRoute')`, `NavigationEnabled` default true), no-network lifecycle, off-by-one, BLE session round trip, schemas, never-disengage and DM-priority tests, closed-loop approach | Real BLE MTU, latency and pairing on Kellen's comma |
+| R2 fixtures | `python -m openpilot.tools.turnpilot.check_fixture openpilot/turnpilot/nav/tests/fixtures/osm/demo_osm.doc.json --route $DEMO`; after the one manual fetch, the same on `$TP_DATA/fixtures/google/demo_main.json` | Valid, unexpired, 95% of logged fixes before t = 855 s within 15 m of the route. If Google's route diverges, record it, with no second fetch. | Google and OSM geometry quality on Kellen's roads |
+| R3 follower, open loop | `python -m openpilot.tools.turnpilot.replay_follow --route $DEMO --segments 0-15 --doc openpilot/turnpilot/nav/tests/fixtures/osm/demo_osm.doc.json` (rlog, 10 Hz GPS) | Crossing error at most 5 m p95; reroute request within 5 s of the 855 s departure and none before 850 s; never `ok` on a fix older than 2 s; 0 faults. Reports `s_std` at each window centre and the share of maneuvers the 4 m gate would skip (target under 10%; recorded either way). | comma four GPS, gps_fuser on device, urban canyons |
+| R4 model A/B (MVP gate) | `python -m openpilot.tools.turnpilot.replay_nav_model --route $DEMO/10 --doc <same> --ab` | Live navd plus `TurnPilotDesireHelper` in stock modeld on Metal, against the same frames with no route. The harness blocks logged `carControl` and publishes `latActive = vEgo > 0.3`, because the logged `latActive` drops in t = 640-660 s. Pulses land at their planned trigger (agreeing vision anchor, or the GPS deadline) ± 2 m, and the anchor agrees with GPS within 4 m at the curb-side junctions. Responses beat baseline by the WP0 margins. 0 pulses at standstill or while stopping. With the memory clear, `desireState[turn]` decays faster than without, and non-turn frames match baseline. | Springbock under modeld_v2 (the Mac runs only the small model; `chestnut_compiled()` is `False`, `modeld/helpers.py:41-42`); closed-loop turning; the clear on the chestnut's USB GPU |
+| R5 planner closed loop | `python -m openpilot.tools.turnpilot.replay_planner --route $DEMO/10 --nav-log <R4 rlog> --closed-loop` | The real planner with logged `modelV2` and a point-mass car. `turnPilot` binds before the La Jolla right. Achieved speed at turn-in at most v_turn + 0.15 m/s where the rate limit binds, v_turn + 0.5 m/s where the lateral limit binds. Accel at least -1.5 every frame. No TurnPilot event changes engagement. | SmartDSU accel tracking, the PCM standstill latch, the model's own braking on the Prius |
+| R6 parked bench | install the build; `python -m openpilot.tools.turnpilot.phone send --link ssh ...`, then BLE; set `OnroadCycleRequested`; `python -m openpilot.tools.turnpilot.play_sounds` | navd running; 20 Hz loop under 5% of one core; navd's p99.9 tick gap over 10 minutes measured, and the stale threshold set to max(0.5 s, 2 × p99.9); the route survives the onroad cycle; the panel shows it (OSM document); every TurnPilot sound plays (`play_sounds.py` stops selfdrived and publishes `selfdriveState` with `alertSound` raw 33-35, because the `alertDebug` path only plays `prompt`, `events.py:186-194`); status round trip; mapsd CPU recorded; killing navd onroad leaves no `processNotRunning` and plays the handback chime | BLE on Kellen's AGNOS; Enhanced BSM radar replies |
+| R7 empty lot, then quiet roads | calibration kit (WP14); then in order: a stalk lane change at 15 mph, an empty exit, quiet rights, a protected left, a right with a pedestrian yield, a deliberate fast approach (skip and reroute), a red at a right turn, a turn with Blinker Pause Lateral on, a phone drop | Every failure alerted with its cause in the log; zero unexplained edges. Each drive's rlog replays through R3-R5. | (these rungs are the car) |
+| R8 Kellen's drive | A to B | Disengagements per drive (north-star metric); maneuvers executed, skipped and handed back, with causes | none |
+| BeamNG | blocked (WP16) | not a gate | none |
+
+## 9. Fatal flaws closed
+
+The judges named no fatal flaws in companion-brain or execution-first. Every flaw they named in the other two designs is closed here, and each fix has a named test.
+
+| Flaw (judge, design) | Fix in this plan | Test that proves it |
+|---|---|---|
+| The red gate keyed on `shouldStop`, which is true only below 0.3 m/s (both judges, stock-max) | Plan-based `stopping` veto plus a clear when stopping starts under 5 deg (5.7) | `test_red_veto_rolling` (WP7); R4 standstill and stopping negatives |
+| The approach curve and commit test assumed decel the -0.5 cruise clip cannot give: 1.0-1.5 m/s^2 in stock-max, up to 2.0 in mvp-ladder (both judges) | U14 lowers the clip to -1.5 only while `turnPilot` binds; lag-compensated command; the skip test integrates the same law (5.8) | `test_approach_achieved_speed` (WP10), `test_skip_matches_cruise_law`, `test_cruise_law_parity` (WP7), R5 |
+| Plannerd rung checked only `v_target`/`aTarget` (both judges, mvp-ladder) | R5 and WP10 assert achieved speed in closed loop | R5 |
+| Unsignalled nav lane changes away from the curb on edge evidence alone (both judges, mvp-ladder) | Stalk-gated nav lane changes; no away-from-curb request without a route lane count; toward-curb changes need two lane lines or route lane data; lane index from the right edge (5.3, 5.4) | `test_lane_change_needs_stalk` (WP9), `test_no_away_from_curb_without_lane_data`, `test_toward_curb_needs_two_lines` (WP8) |
+| Undershoot soft-disabled mid-turn (judge 2, mvp-ladder) | `tpNavTakeControl` WARNING; the car keeps steering (5.11) | `test_undershoot_never_disengages` (WP7), `test_tp_events_never_change_engagement` (WP11) |
+
+## 10. Graft ledger
+
+Judge 1 list:
+
+| # | Graft | Where | Status |
+|---|---|---|---|
+| 1 | Turns on own intent with a chimed signal prompt; stalk only for nav lane changes | 5.3 | Adopted. Companion-brain's skip-if-no-consent is removed. The prompt is now distance-based (S17). |
+| 2 | Respect ALC OFF with a loud notice | 5.3 | Adopted |
+| 3 | Lane-validity rule, index from the right edge | 5.4, WP8 | Adopted, with stricter rules (S7). The driver-initiated nav change with no lane data is removed (S1). |
+| 4 | `with_turnpilot_handback` for real faults | 5.9 | Adopted, then removed in review (S3, S4): no trigger is left once the clear runs locally in modeld and navd's death no longer disengages. "GPS lost with a maneuver within 30 s" stays dropped (5.9). |
+| 5 | One-shot latch, no NO_ENTRY, excluded from `has_disable_events` | 5.9 | Removed with item 4. No TurnPilot event defines NO_ENTRY. |
+| 6 | Desire-memory clear in both runners | 5.6, U10, U12, WP9 | Adopted. Placement is `before_run`, ahead of the `mt1` line; it now also runs the local finish. |
+| 7 | Q - 6 re-pulse; hold through `latActive` gaps | 5.5, WP9 | Adopted, plus holding through short intent gaps (S5) |
+| 8 | Full red veto | 5.7, WP7 | Adopted; the re-entry edge obeys the schedule window (S9) |
+| 9 | `a_cruise_min` hunk active only while binding | 5.8, U14 | Adopted at -1.5 (curve 1.0), so the ordering holds |
+| 10 | Corner speed from the model plan | 5.8 | Adopted, with the steering-rate limit applied to the re-taken R (S13) |
+| 11 | Pin lane-change state on a same-side blinker; pin after a nav change until release; nav entry ahead of `:61` | 5.3 | Adopted through the CarState mask, with no `desire_helper.py` hunk. The pin now starts at the turn prompt (S1). |
+| 12 | RES as standstill falling; SnG after the hold test; pedal | 5.10, WP14 | Adopted, with a separate `wants_go` predicate so the prompt can fire (S16) |
+| 13 | Per-bundle profiles and notice; calibration kit; `s_std` and `positionUntrusted` | 5.1, 5.2, 5.8, WP14 | Adopted. The position gate is absolute (4 m) and the curb pulse is vision-anchored (S12). |
+| 14 | Never reload abandoned ids; osrm steps; banner synthesis; `parse_banner_instructions` | 3.2, WP1, WP2 | Adopted |
+| 15 | WP0 desire probe first | WP0 | Adopted |
+| 16 | "Unverified until the car" column; achieved speed in plannerd rungs | 8, WP10 | Adopted |
+| 17 | Route doc `DONT_LOG`; logged once on RawData0, OSM only; plan on a typed slot | 2.3, 4, WP5 | Adopted on `CustomReserved19`. RawData0 carries the compact step model in parts of at most 60,000 bytes (C1). |
+| 18 | 30-min expiry; `requests.get`-raises lifecycle test; grep test; manual confirmation; one-request budget; contract tests at 60 KB and 60,001 B; R4 publishes `latActive` | 3.2, 4, WP5, WP12, R4 | Adopted. Expiry is on the device's monotonic clock (S26); the confirmation needs a TTY (S25); the 60 KB tests run through the BLE session (C18). |
+
+Judge 2 list:
+
+| # | Graft | Where | Status |
+|---|---|---|---|
+| 1 | WP0 first; R4 passes on its margins | WP0, R4 | Adopted |
+| 2 | Runnable ladder, env block, unverified column, `demo_osm.doc.json`; achieved-speed rung | 7, 8 | Adopted, with S0, the build line and the baseline-failure file (C3, C4, C10) |
+| 3 | SoftDisableView with latch, real faults only, no NO_ENTRY, undershoot and skips non-disengaging | 5.9, 5.11 | Non-disengaging undershoot and skips adopted. The SoftDisableView and latch were removed in review (S3, S4). "Position lost while committed" stays dropped (5.9). |
+| 4 | Cut 1 Hz status and the 5 s heartbeat; BLE status for phone loss; propose a BLE nav topic | 3.1, 3.3, 3.4 | Adopted |
+| 5 | Log the route once on RawData0, OSM only; position-source abstraction and dropout test | 4, 5.1, WP4 | Adopted; the filter uses its own projection (C9) |
+| 6 | Fixture hygiene; reroute fixture from the logged track; under 5% CPU | 4, WP12, WP13 | Adopted; OSM fixtures carry an ODbL licence (S24) |
+| 7 | Lane-validity rule with two-way-road tests | 5.4, WP8 | Adopted, with shoulder, parking and one-lane cases (S7) |
+| 8 | Offset test, banner synthesis, lanes, `allManeuvers`, `valid=False` after 2 s, proximity validation, abandoned ids, no-network test | 3.2, 5.1, WP1, WP5 | Adopted |
+| 9 | Split signalling | 5.3 | Adopted |
+| 10 | Stalk-hold guards | 5.3 | Adopted through the mask. The NUDGELESS claim is corrected (5.3). |
+| 11 | Real queue length, hold through gaps, response check, done angle, `positionUntrusted` | 5.5, 5.8 | Adopted, plus exits from `executing` (S10) and the resume rule (S11) |
+| 12 | Concrete memory clear on `state_pairs` only, CPU fakes plus Metal A/B, built only after logs show over-rotation | 5.6, WP9, R4 | Mechanics adopted. The "only after logs" gate is dropped (top of document). |
+| 13 | `a_cruise_min` as a gated work package | 5.8, U14 | The gate is dropped; it ships on |
+| 14 | Profiles, notice, calibration kit, RES detection | 5.2, 5.10, WP14 | Adopted |
+
+Also dropped from the base design:
+
+- the 5 s `TurnPilotPhone` heartbeat;
+- the at-least-1 Hz status writes;
+- the per-turn stalk consent;
+- overriding ALC OFF;
+- the gated DM maneuver allowance (D13).
+
+From the other designs, these were not taken:
+
+- stock-max's subclass of stock `RouteEngine` (it couples to a moving alpha class);
+- stock-max's arrival soft-disable;
+- execution-first's hold-and-confirm lefts (they contradict the 11-08 ruling that lefts are driven);
+- execution-first's private capnp on `customReservedRawData0`.
+
+## 11. Risks and unknowns
+
+- **Model response.** Whether the 1.0 models take junction turns and keeps from pulses alone at Prius speeds is unknown. The steering-rate limit pushes turn speed down to about 1.8-2.7 m/s, below the 4-5 m/s at which v1 saw the model drop a turn desire, so WP0's low-speed probe is the first gate. If the model does not respond, turns become loud skips and misses. Springbock is measurable only on the car, and only if a bundle is selected.
+- **Prius steering.** A 90 deg corner needs 165-310 deg of wheel (research); the rate limit keeps the commanded wheel rate near 90 deg/s, but ω_max and L_ramp are provisional until WP14. Expect `tpNavTakeControl` on many urban turns until the profile is tuned. Kellen accepts this.
+- **Curb-pulse anchor.** The vision anchor is a new detector with no measurement behind it yet. If WP0 finds the model's road edges do not open reliably at junctions, curb-side rights fall back to the GPS deadline with a 2 m `s_std` requirement, and more of them skip as `positionUntrusted`.
+- **Unprotected lefts.** Yielding to oncoming traffic is the model's alone. R7 starts with protected lefts.
+- **Red lights.** The red rule holds only as far as the model sees the light. The veto stops TurnPilot from adding a go.
+- **Memory clear.** Unverified for the feature queue and for the modeld_v2 stock-dependency layout. The over-rotation warning is the backstop.
+- **Never disengaging.** With `tpFault` gone, a turn that goes wrong under way relies on the take-control warnings and the driver. Stock disengagement paths (DM, car faults, `processNotRunning` for every other process) are untouched.
+- **Google route source.** Today's app output is refused onroad until D1 is decided, so the companion app must route on OSM before it can drive the car.
+- **BLE.** PR-2187 is open and may change. Pairing, MTU and coexistence with the hotspot are unmeasured on Kellen's comma.
+- **Kellen's car.** Trim (BSM radars), EPS firmware, ZSS, a gas interceptor, and whether TSS-P radar tracks arrive through the SmartDSU are all unknown.
+- **Re-syncs.** Enum appends conflict every re-sync and are renumbered by hand. The subclass and alias approach means upstream changes to `DesireHelper.update` drift silently rather than conflict. `test_desire_parity.py` (WP9) is the tripwire: it fails when the subclass and the re-synced stock class diverge with no intent. U18 depends on `BlinkerPauseLateral.update` keeping its CarState argument.
+
+## Appendix: Review log
+
+One line per finding. C = codebase reviewer, S = rules, safety and legal reviewer, numbered in the order the review listed them.
+
+| # | Finding | Resolution |
+|---|---|---|
+| C1 | msgq aborts navd on messages over a third of the 250 KB queue | Fixed: `safe_send` refuses anything over 80,000 bytes; RawData0 carries the compact step model in parts of at most 60,000 bytes; gz documents are capped at 1 MB decompressed (`size`); `navRoute` is simplified to 5,000 points or fewer; WP5 runs a 50,000-point route in a subprocess and asserts exit 0 (2, 2.1, 3.2, WP5). |
+| C2 | New wavs fall under the LFS rule and the bucket Kellen cannot push to; v1's generator needs scipy | Fixed: chimes move to `openpilot/turnpilot/assets/sounds/` with a scoped `.gitattributes` (`git check-attr` on a scratch repo shows filter unset), `sound_list_sp` uses relative names that soundd's path rule resolves, `make_sounds.py` uses stdlib `wave` plus numpy, and fixtures are JSON only (2.1, U16, WP11). |
+| C3 | `libparams_c` and generated C++ go stale after U2, U3, U8 | Fixed: the scons line is in the env block, WP3 and R1, with a full `scons` before C++ replay or loggerd; WP3 and R1 assert `check_key('TurnPilotRoute')` and the `NavigationEnabled` default (2.2 notes, 7, 8). |
+| C4 | R0 is not green at baseline on the Mac | Fixed: both test IDs are recorded in `baseline_failures.txt`, `green.py` fails only on failures outside it, and R0, WP3 and WP10 use it (7, 8). |
+| C5 | The 245-test longitudinal maneuver suite passes a partial dict to the real planner | Fixed: the suite is in R0 and WP10; NavSpeed reads intent from its own reader and touches only `carState.vEgo` in the planner's `sm`, and only with fresh intent or a committed maneuver (`test_partial_sm_dict`) (2.2 notes, WP10). |
+| C6 | Work packages depend on files created by parallel or later packages | Fixed: U4-U8, `intent.py` and the `tuning.py` skeleton move to WP3; WP2 needs WP1, WP4 needs WP1 and WP2, WP7 needs WP3, WP10 needs WP7, WP12 needs WP3, WP5 and WP6; WP17 wires position, executor and lanes into navd before WP13 (7). |
+| C7 | No path from modeld to selfdrived for the "clear unsupported" notice | Fixed with the param option: the helper writes `TurnPilotModelStatus`, navd polls it and raises the prompt; a `ModelDataV2SP` field was not chosen because it needs fill lines in both runners (`modeld.py:484`, `modeld_v2/modeld.py:525`) (2.3, 5.6). |
+| C8 | NavDestination removal races the manager's offroad clear | Fixed together with S15: navd subscribes to `deviceState`, and one rule (started for 3 s before and after, no `ChestnutRetry` or `OnroadCycleRequested` in 10 s) replaces both proposals; 3 s is used because it also covers the 1 s case; WP5 reproduces the manager ordering in both orders (2.3, WP5). |
+| C9 | `RouteTracker.project()` window is anchored on monotonic progress | Fixed: `position.py` projects within `s_pred ± max(30 m, 3 × s_std)` using `nearest_segment` and `cumulative_distance`; WP4 tests resume after 480 m of dead reckoning and a backward correction (5.1, WP4). |
+| C10 | `COMMA_CACHE` does not exist and research data is in the volatile scratchpad | Fixed: S0 copies the cache, fixtures and ported scripts first; `offline.py` makes a cache miss raise; WP4 reads a committed `demo_gps.json` instead of LogReader (7, WP4). |
+| C11 | The "never imported" check flakes under `test_runner` | Fixed: the check runs in a fresh interpreter via `subprocess.run` (WP5). |
+| C12 | Flipping the default does nothing on installs that stored `"0"` | Fixed: navd runs a one-time migration keyed on `TurnPilotNavMigrated`, and U1's gate starts navd while that key is unset; the phone's write stays as a second path (2.3, U1, U3, WP5). |
+| C13 | No tool plays arbitrary sunnypilot sounds | Fixed: `play_sounds.py` stops selfdrived and publishes `selfdriveState` with `alertSound` raw 33-35; R6 uses it (2.1, WP11, R6). |
+| C14 | Cruise law described with a 1.5 upper clip and an `a_prev` jerk floor | Fixed: text uses `ACCEL_MAX = 2.0` and min(a_cruise_prev, a_target_prev); `speed_model.py` imports `ACCEL_MAX` and copies the jerk table (importing the planner would pull the acados MPC into navd, `longitudinal_planner.py:13`) with a parity test; the rerun (`approach_sim3.py`) gives identical numbers for decelerating approaches (5.8, WP7). |
+| C15 | `connected` is a session count, not a boolean | Fixed: lost at 0, present at 1 or more (3.4, WP6). |
+| C16 | `RouteCodec` omits `seconds` = 0 and `spoken` = null | Fixed: the parser defaults a step's missing `seconds` and `spoken`, and `app_v0.json` includes such a step; the top-level `seconds` has no default in `Route.kt:14` and is always written (3.2, WP1). |
+| C17 | The stalk mask does not reach Blinker Pause Lateral | Resolved by S8's fix rather than an acceptance prompt or skip: with U18 the prompted blinker no longer pauses steering, so there is nothing to warn about; tested in WP9 (5.3, D14). |
+| C18 | `SubMaster.update()` blocking, duplicate or `None` runners, no raw-byte param API, BLE cap not exercised | Fixed: `IntentReader` calls `sm.update(0)`; `clear_turn_memory` de-duplicates and drops `None`; navd compares the bytes of the file at `get_param_path`; the 60 KB and 60,001-byte tests run through the BLE session `Harness` and `Phone` (2.1, 5.6, WP3, WP5, WP12). |
+| S1 | Obeying the left-turn prompt can start a lane change into oncoming traffic | Fixed: `turnZone` starts at the turn prompt and latches; a turn-side blinker after the prompt is never a lane change; lane changes toward the turn side happen only through `laneNeed`, backed by lane data, whose deadline is max(60 m, prompt distance) so it always ends before the prompt; the "driver signals before turnZone with no lane data" path is removed; `test_prompted_blinker_never_changes_lane` (5.3, 5.4, WP9). |
+| S2 | TurnPilot alerts can replace DM alerts and their sounds | Fixed: four events at LOWEST and `tpNavTakeControl` at LOWER, strictly below the LOW DM alerts (ties go to the later start frame, so MID would fail); the helper leaves `lane_turn_direction` at `none` so the LOW "Turning" alert cannot hide TurnPilot's, and U19 hides the LOW stock `resumeRequired` while the RES prompt is up; `test_dm_alerts_win`, `test_res_prompt_outranks_stock` (6, 5.10, WP11). |
+| S3 | NavigationEnabled on makes navd and mapsd engage-critical | Fixed: U17 adds both to `ignored_processes`; NavSpeed raises a chimed handback on stale intent in any non-idle state; navd reports a mapsd death; `test_navd_death_keeps_engagement` (5.9, 3.7, WP11). |
+| S4 | tpFault soft-disables mid-turn and leaves the queued pulse in memory | Fixed: the helper finishes locally (turned angle from `vEgo × curvature` via the `sm` passed to `before_run`, clear at the done angle), NavSpeed keeps the speed cap, `tpNavTakeControl` replaces the mid-turn fault, parsing runs in a worker thread, and the stale threshold is set from R6's measured p99.9 tick gap; with no trigger left, `tpFault`, its wrapper and its latch are removed (5.9, WP9, WP10, R6). |
+| S5 | An intent gap mid-turn creates an unplanned rising edge | Fixed: the helper holds the desire through gaps below the threshold, and after any `none` frame stays at `none` until `pulseSeq` changes; `test_intent_gap_no_edge` (5.3, WP9). |
+| S6 | Keeps bypass every lane-change safeguard | Fixed: a keep pulse goes out only from the lane nearest the ramp side or with route lane validity; otherwise a stalk-gated nav lane change comes first, with skip and reroute at the deadline; `test_keep_waits_for_ramp_lane` (5.12, WP7). |
+| S7 | Lane rules accept shoulders, parking lanes and one-lane roads | Fixed: toward the curb needs route lane data or two lines at least 2.8 m apart with an edge beyond; away from the curb needs `lane_count` at least index + 2; `oneway`/`divided` alone no longer count; WP8 covers shoulder, parking, bike plus parking, one-lane one-way and 1+1 divided (5.4, 5.12, WP8). |
+| S8 | Blinker Pause Lateral drops steering when the driver obeys the prompt | Fixed: U18 passes `blinker_view(carState)` to `BlinkerPauseLateral` in `controlsd_ext.py`, exempting the side TurnPilot owns; `test_blinker_pause_exemption`; D14 (2.2, 5.3, WP9). |
+| S9 | The post-stop entry edge has no distance gate | Fixed: it is a new first pulse that obeys the schedule window; `test_reentry_waits_for_window` (5.7, WP7). |
+| S10 | A maneuver can stay in `executing` forever | Fixed: exits at 30 m past the vertex, 2 s of steady heading, or 15 s of moving time (so a yield cannot trip it), ending in `done` or `missed` by heading; the speed source releases 10 m past the vertex in any phase; `test_executing_always_terminates` (5.2, 5.8, WP7). |
+| S11 | A mid-turn stop longer than the desire memory loses the turn | Fixed: exactly one resume edge after Q - 6 standstill frames with under angle - 30 deg turned, bounded by done and the clear; `test_midturn_stop_longer_than_queue`, measured in WP0/R4 or R7 (5.5, WP7). |
+| S12 | The position budget contradicts the 8 m curb pulse | Fixed: GPS opens a 20 m window, the curb pulse fires on an agreeing vision anchor, the GPS deadline needs `s_std` ≤ 2 m, and an absolute 4 m gate replaces the d/4 rule; R3 reports the skip share and R4 checks the anchor (5.1, 5.5, R3, R4). |
+| S13 | Corner speed ignores the Prius's steering rate | Fixed: v_turn = min(lateral, rate limit) with provisional ω_max 90 deg/s and L_ramp 6 m, giving 1.84 and 2.71 m/s, applied to the re-taken R and the skip test; the command floor drops to v_turn - 0.4 m/s and the skip tolerance to 0.15 m/s where the rate limit binds, because the rerun showed the old floor arriving at about 103 deg/s (`approach_sim4.py`); one correction: the carcontroller drops the request for one frame per 17 frames above 100 deg/s (`lateral.py:174-192`), not for good, so WP14 measures the real EPS limit; `test_v_turn_rate_bound` (5.8, WP7, WP14). |
+| S14 | A mid-drive big-to-small model fallback silently loses the desire | Fixed: navd watches `modelV2.big` (both runners fall back, `modeld.py:448`, `modeld_v2/modeld.py:488`), reloads the profile, chimes, re-pulses under 15 deg and warns mid-turn; `test_model_swap` (5.5, WP7). |
+| S15 | NavDestination removal races the chestnut onroad cycle | Fixed with the single rule described under C8, tested in both tick orders (2.3, WP5). |
+| S16 | "Press RES to go" can never fire | Fixed: a separate `wants_go` predicate without the standstill-bound `stopping` or `longitudinalPlan.shouldStop`, worded "Car holding: press RES when clear"; it moves to navd so its text comes through the alerts list (test in WP7 rather than WP10), and because the LOWEST prompt would lose to stock's LOW `resumeRequired`, U19 removes that silent banner while the prompt is up (5.10, U19, WP7, WP11). |
+| S17 | The signal prompt comes too late for 100 ft of signalling | Fixed: the prompt fires at d ≤ d_ti + 30.5 m + 2 s × v, repeats every 3 s until a same-side blinker, logs `unsignalled`, and starts `turnZone`; `test_prompt_leads_turn_in` (5.3, WP7). |
+| S18 | Six events share one text pair | Fixed: `alerts @24 :List(Alert)` gives each event its own text, and stale-intent texts are hard-coded in `events.py`; `test_alert_text_per_event` (2.4, 6, WP11). |
+| S19 | Google-sourced routes are executed by default | Fixed: the provider gate refuses `google_routes_v2`, `fixture_google` and `unknown` (v0) onroad with cause `provider`, holds them offroad, and R3-R5 run OSM only; D1 and CONTRACT.md record the change to what the companion was told (D1, 3.2, 4, WP5, WP12). |
+| S20 | The NavDestination mirror logs destination coordinates | Fixed: the mirror is `{tpRouteId}` for every provider, since the UI gate checks presence only (`ui_state.py:103,275`) and no running process reads the coordinates; WP5 asserts it (2.3, WP5). |
+| S21 | D1 contradicts section 4 on Google search and preview | Fixed: car-bound destinations come only from an OSM geocoder, and any preview draws the executed document's geometry; recorded in CONTRACT.md (D1, 4). |
+| S22 | Nominatim usage limits are missing | Fixed: Photon for typeahead; public Nominatim only on submit, at most 1 request per second, with an app User-Agent, a cache and attribution; in CONTRACT.md (4). |
+| S23 | iOS destination entry arguably falls under DPLA F(i); F(iii) EULA notice missing | Fixed: iOS is display-only for car trips until legal review, and shows the F(iii) notice if it displays guidance; in CONTRACT.md (D12, 4). |
+| S24 | An attribution field does not satisfy ODbL in an MIT repo | Fixed: OSM fixtures live in `fixtures/osm/` with an ODbL 1.0 `LICENSE` excluding them from the MIT grant, trimmed to one corridor (2.1, WP1). |
+| S25 | `--confirm <name>` can be typed by an agent | Superseded after review (Kellen asked for the key to be used in testing): `--confirm <name>` plus a 3-request ledger cap, run only by the main session. Original fix: the tool requires a TTY on stdin and stdout and a typed confirmation of the printed request summary, exits before any network call otherwise, and Kellen runs it himself; `test_google_fixture_needs_tty` (4, WP12, R2). |
+| S26 | A stored route resumes silently; expiry mixes phone and device clocks | Fixed: a chimed "Resuming route to <name>" at the first onroad transition, and expiry on the device's monotonic receipt and last-active times, with `created_ms` used only for ordering; WP5 tests park-and-resume and a 2-hour phone clock offset (3.2, WP5). |
+| S27 | A remote write can change the route mid-drive without the driver hearing | Fixed: onroad replacements need `parent` equal to the current `id` or must answer an open request (`notParent` otherwise), a changed next maneuver chimes "New route", and the `TurnPilotPhone` link is logged; WP6 tests (3.6, WP6). |
