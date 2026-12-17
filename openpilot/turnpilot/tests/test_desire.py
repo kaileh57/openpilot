@@ -161,7 +161,9 @@ class DesireTestCase(OpenpilotTestCase):
 
   @staticmethod
   def flush_status(dh: TurnPilotDesireHelper) -> None:
-    if dh.runners:  # the status write is non-blocking: let it land before the test's params directory goes away
+    # the status write is non-blocking: let it land before the test's params directory goes away. It is written on a
+    # runner change and when the first intent sets the clearSeq baseline
+    if dh.runners or dh.clear_seq is not None:
       wait_status(dh.status)
 
   def commit(self, d: Drive, cs: CarState, desire: str = 'turnLeft') -> None:
@@ -236,6 +238,31 @@ class TestEdges(DesireTestCase):
     self.assertEqual(d.dh.status['clear_seq_applied'], 1)
     self.assertTrue(d.dh.status['clear_ok'])
     np.testing.assert_array_equal(turn_memory(runner)[1][0].numpy()[..., 1:3], 0)  # cleared before the new edge ran
+
+  def test_first_clear_seq_is_reported_as_baseline(self):
+    """K10: modeld starting just after navd bumped clearSeq takes that clearSeq as its baseline, clears nothing for it, and
+    says so in TurnPilotModelStatus, so navd does not read it as a clear never applied. Later clears are applied."""
+    runner = stock_runner()
+    d = self.drive(turn_left(clearSeq=7), runner=runner)
+    cs = CarState(vEgo=4.)
+    with mock.patch.object(desire_module, 'clear_turn_memory', wraps=clear_turn_memory) as clear:
+      d.run(5, cs)
+      clear.assert_not_called()
+    self.assertEqual((d.dh.status['clear_seq_baseline'], d.dh.status['clear_seq_applied']), (7, None))
+    self.assertEqual(wait_status(d.dh.status)['clear_seq_baseline'], 7)
+    d.navd.clear()
+    d.run(3, cs)
+    self.assertEqual((d.dh.status['clear_seq_baseline'], d.dh.status['clear_seq_applied']), (7, 8))
+    self.assertEqual(wait_status(d.dh.status)['clear_seq_applied'], 8)
+
+  def test_no_status_write_without_intent(self):
+    """With no intent the helper writes nothing on the frame path: the baseline is set only by a followed intent."""
+    d = self.drive(runner=stock_runner())
+    d.run(3, CarState(vEgo=4.))  # the first before_run writes the runner layout
+    with mock.patch.object(d.dh, '_write_status') as write:
+      d.run(20, CarState(vEgo=4.))
+      write.assert_not_called()
+    self.assertIsNone(d.dh.status['clear_seq_baseline'])
 
   def test_navd_release_drops_desire(self):
     d = self.drive(turn_left())
@@ -583,6 +610,7 @@ class TestRealIntent(OpenpilotTestCase):
     set_params(AutoLaneChangeTimer=0)
     pm = messaging.PubMaster([TP_INTENT])  # before the reader: a new publisher resets msgq's readers
     dh = TurnPilotDesireHelper()
+    self.addCleanup(DesireTestCase.flush_status, dh)
     navd = turn_left()
     cs = CarState(vEgo=4.)
     desires = []

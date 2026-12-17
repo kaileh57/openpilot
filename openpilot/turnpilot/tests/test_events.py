@@ -35,7 +35,7 @@ from openpilot.sunnypilot.mads.state import StateMachine as MadsStateMachine
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EVENT_NAME_SP, EVENTS_SP, EventsSP
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import Alert, Priority
 from openpilot.tools.turnpilot import make_sounds, play_sounds
-from openpilot.turnpilot.events import NAVD_STOPPED, STOPPED_MID_TURN, TP_ALERTS, TP_EVENTS_SP
+from openpilot.turnpilot.events import FALLBACK_ALERTS, NAV_STOPPED, NAVD_STOPPED, STOPPED_MID_TURN, TP_ALERTS, TP_EVENTS_SP
 from openpilot.turnpilot.intent import INTENT_VERSION, TP_INTENT
 
 EventName = log.OnroadEvent.EventName
@@ -393,8 +393,10 @@ class TestAlerts(TpEventsTestCase):
       feed.send({})
     assert callback_alert(EventNameSP.tpNavPrompt).alert_text_1 == TP_ALERTS[EventNameSP.tpNavPrompt].unlisted[0]
 
-    # unlisted while intent is fresh: NavSpeed's own stale-intent raises carry the stale texts
-    assert (callback_alert(EventNameSP.tpNavHandback).alert_text_1, "") == NAVD_STOPPED
+    # unlisted while intent is fresh: NavSpeed raised these on its own (a fault in plannerd, or its view of the intent went
+    # stale first), so the handback says only that navigation stopped, and the take-control alert why to take control
+    handback = callback_alert(EventNameSP.tpNavHandback)
+    assert (handback.alert_text_1, handback.alert_text_2) == NAV_STOPPED
     take_control = callback_alert(EventNameSP.tpNavTakeControl)
     assert (take_control.alert_text_1, take_control.alert_text_2) == STOPPED_MID_TURN
 
@@ -506,6 +508,82 @@ class TestAlerts(TpEventsTestCase):
     car_.step()
     assert EventName.resumeRequired in car_.sd.events.names
     assert car_.sd.AM.current_alert.alert_type == "resumeRequired/warning"
+
+
+class Boom(Exception):
+  """The injected fault."""
+
+
+class TestFaults(TpEventsTestCase):
+  """selfdrived calls tp_hold_prompt() every frame and the alert callbacks whenever a TurnPilot event is up: an exception
+  there must never reach selfdrived. The hold prompt falls back to False (stock's banner stays), each alert to its generic
+  text, and each failing entry point is logged at most once per LOG_EVERY_S."""
+
+  def setup_method(self):
+    for name, value in (('_view_failed', False), ('_logged', {})):
+      patcher = mock.patch.object(tp_events, name, value)
+      patcher.start()
+      self.addCleanup(patcher.stop)
+    patcher = mock.patch.object(tp_events, 'cloudlog')
+    self.log = patcher.start()
+    self.addCleanup(patcher.stop)
+
+  def assert_fallbacks(self) -> None:
+    assert tp_events.tp_hold_prompt() is False
+    for event, spec in TP_ALERTS.items():
+      alert = callback_alert(event)
+      assert alert is FALLBACK_ALERTS[event]
+      assert (alert.alert_text_1, alert.alert_text_2) == spec.unlisted, EVENT_NAME_SP[event]
+
+  def test_reader_that_fails_to_build(self):
+    boom = mock.Mock(side_effect=Boom("no intent reader"))
+    with mock.patch.object(tp_events, 'IntentAlerts', boom):
+      for _ in range(100):
+        self.assert_fallbacks()
+    assert boom.call_count == 1  # not rebuilt every frame
+    assert self.log.exception.call_count == 2  # once per entry point (tp_hold_prompt, alert) within LOG_EVERY_S
+    with mock.patch.object(tp_events.time, 'monotonic', return_value=time.monotonic() + tp_events.LOG_EVERY_S + 1.):
+      self.assert_fallbacks()
+    assert self.log.exception.call_count == 4
+
+  def test_reader_that_fails_to_read(self):
+    feed = IntentFeed()
+    feed.send(NAVD_TEXTS, hold_prompt=True)
+    assert tp_events.tp_hold_prompt()
+    boom = mock.Mock(side_effect=Boom("bad intent"))
+    with mock.patch.object(feed.view.reader, 'update', boom):
+      self.assert_fallbacks()
+    assert boom.called
+    assert tp_events.tp_hold_prompt()  # the fault passed: the view reads again
+    assert callback_alert(EventNameSP.tpNavPrompt).alert_text_1 == NAVD_TEXTS[EventNameSP.tpNavPrompt][0]
+
+  def test_selfdrived_survives_view_faults(self):
+    """The real selfdrived at a hold with the RES prompt up: a failing view leaves stock's resumeRequired banner and
+    engagement as they were, and the TurnPilot alert plannerd relayed still shows, with its generic text."""
+    feed = IntentFeed()
+    car_ = Selfdrive(self)
+    car_.CS.vEgo = 0.
+    car_.CS.standstill = True
+    car_.CS.cruiseState.standstill = True
+    car_.raise_tp((EventNameSP.tpNavPrompt,))
+    feed.send({EventNameSP.tpNavPrompt: RES_PROMPT}, hold_prompt=True)
+    car_.step()
+    assert car_.sd.AM.current_alert.alert_type == "tpNavPrompt/permanent"  # control: the prompt replaces stock's banner
+
+    boom = mock.Mock(side_effect=Boom("view"))
+    for patch in (mock.patch.object(tp_events.IntentAlerts, 'poll', boom),
+                  mock.patch.object(tp_events, 'intent_alerts', boom)):
+      car_.sd.AM = AlertManager()
+      with patch:
+        for _ in range(10):
+          car_.step()
+      assert boom.called
+      assert EventName.resumeRequired in car_.sd.events.names
+      assert car_.sd.AM.current_alert.alert_type == "resumeRequired/warning"
+      prompt = car_.sd.AM.alerts["tpNavPrompt/permanent"].alert
+      assert (prompt.alert_text_1, prompt.alert_text_2) == TP_ALERTS[EventNameSP.tpNavPrompt].unlisted
+      assert car_.engagement() == ENGAGED
+      boom.reset_mock()
 
 
 class TestImports(OpenpilotTestCase):

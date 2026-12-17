@@ -162,6 +162,8 @@ class Sim:
     self.cruise_standstill, self.accel, self.lead = False, 0., None
     self.late_arc = False  # the plan's arc starts past the vertex: it answers the pulse but does not curve within 3 s
     self.plan_R: float | None = None  # the plan's corner radius, when it differs from the route's
+    self.driver_turn_at: float | None = None  # the driver steers into the corner from this d, pulse or not
+    self.lateral = 0.  # Progress.lateral: m right of the route
     self.yaw, self.turned, self.turning = 0., 0., False
     self.memory_until, self.memory_sign = -math.inf, 0.
     self.pulse_seq, self.clear_seq = counters.pulse_seq, counters.clear_seq
@@ -201,7 +203,7 @@ class Sim:
       curvature = self.curvature or ((self.sign / self.m.R,) * 2 if self.turning else (0., 0.))
       sm = services(self.model(), self.v, self.a, standstill, self.blinkers, self.lat_active, self.yaw,
                     self.v_set * 3.6 if self.v_set else 0., self.cruise_standstill, curvature, a_target=self.a_target, lead=self.lead)
-      p = Progress(self.s + self.s_offset, self.s_std, 0., self.heading_err, 'ok', self.trusted, self.off_route)
+      p = Progress(self.s + self.s_offset, self.s_std, self.lateral, self.heading_err, 'ok', self.trusted, self.off_route)
       d = self.d
       g = self.ex.step(p, sm, self.now)
       self._react(g, d)
@@ -238,6 +240,8 @@ class Sim:
       self.a += (self.a_target - self.a) * DT / APPROACH.lag_s
       self.v = max(self.v + self.a * DT, 0.)
     if self.memory_until > self.now and self.responds and not self.turning and self.turned == 0. and 0. < self.d <= self.m.R:
+      self.turning = True
+    if self.driver_turn_at is not None and not self.turning and self.turned == 0. and self.d <= self.driver_turn_at:
       self.turning = True
     if self.turning and self.v > 0.:
       step = math.degrees(self.v * DT / self.m.R)
@@ -900,6 +904,249 @@ class TestManeuvers(unittest.TestCase):
     sim = Sim(route(maneuver('turn', 'right', s=150.), maneuver('turn', 'left', s=400., step=2)), target=2, s=200.)
     g = sim.tick()
     self.assertEqual(g.maneuver_idx, 2)
+
+
+def ended(g: Guidance) -> bool:
+  return g.phase in ('done', 'missed', 'skipped')
+
+
+def jump_at(sim: Sim, d_before: float = 6.72, d_after: float = -7.2) -> None:
+  """Drives to d_before, then moves the tracker's s so its d reads d_after on the next tick, and keeps it there: the La
+  Jolla corner jump (R4 OSM run, 650.19 s: navd's d went 6.72 -> -7.2 m in one tick, the car 5.4 m short of the vertex)."""
+  while sim.d > d_before:
+    sim.tick()
+  sim.s_offset = d_before - d_after
+
+
+def alerts_text(sim: Sim) -> list[str]:
+  return [a.text1 for _, _, g in sim.log for a in g.alerts]
+
+
+def cap_holds_to_release(sim: Sim, ticks_after: int = int(2. / DT)) -> bool:
+  """The speed cap holds from 6 m out to where it releases, 10 m past the vertex, also when the turn ends there unpulsed."""
+  release = APPROACH.release_past_vertex_m
+  while sim.log[-1][1] > -release - 1. and ticks_after > 0:
+    sim.tick()
+    ticks_after -= 1
+  return all(g.v_target < NO_CAP for _, d, g in sim.log if -release + 0.5 < d < 6.)
+
+
+class TestTrackerJump(unittest.TestCase):
+  """K4: a one-tick jump of the tracker's d is a position event, never a driver miss."""
+
+  def test_corner_jump_pulses_on_odometry(self):
+    # under 15 deg turned and short of the vertex by odometry: the deadline pulse fires when the odometry d crosses 5 m
+    sim = Sim(curb_right(s=150., theta=97.3))
+    jump_at(sim)
+    g = sim.until(ended)
+    self.assertEqual(g.phase, 'done')
+    jumps = [e for e in sim.events if e['event'] == 'positionJump']
+    self.assertEqual(len(jumps), 1)
+    self.assertAlmostEqual(jumps[0]['d_tracker'], -7.2, delta=0.2)
+    self.assertTrue(jumps[0]['held'])
+    self.assertNotIn('missed', [e['event'] for e in sim.events])
+    self.assertTrue(all(e['d'] > 0. for e in sim.events if e['event'] == 'unsignalled'))
+    self.assertEqual([p['trigger'] for p in sim.pulses()], [GPS])
+    d_edge = sim.edges[0][1]  # the true d on the tick the model took it
+    self.assertLessEqual(d_edge, PROFILE.pulse.curb_deadline_m)
+    self.assertGreater(d_edge, PROFILE.pulse.curb_deadline_m - 0.5)
+    self.assertTrue(all(g.reroute is None for _, _, g in sim.log))
+    # the speed cap holds through the jump until 10 m past the vertex
+    release = APPROACH.release_past_vertex_m
+    self.assertTrue(all(g.v_target < NO_CAP for _, d, g in sim.log if -release + 0.5 < d < 6.))
+
+  def test_corner_jump_while_the_driver_turns(self):
+    # the driver is 37 deg into the corner when the tracker jumps: no pulse, no "Turn missed", the turn ends quietly
+    sim = Sim(curb_right(s=150., theta=97.3))
+    sim.driver_turn_at = 12.
+    jump_at(sim)
+    self.assertGreater(sim.turned, PROFILE.pulse.no_edge_turned_deg)
+    g = sim.until(ended)
+    self.assertEqual(g.phase, 'done')
+    self.assertEqual(sim.pulses(), [])
+    self.assertEqual([e['cause'] for e in sim.events if e['event'] == 'done'], ['positionJump'])
+    self.assertTrue(all(g.reroute is None for _, _, g in sim.log))
+    self.assertFalse(any(text.startswith(("Turn missed", "Turn skipped")) for text in alerts_text(sim)))
+    self.assertEqual(g.counters.clear_seq, 0)  # nothing was pulsed, so nothing to clear
+    self.assertLess(sim.log[-1][1], 0.)  # it ended past the vertex, short of where the cap releases ...
+    self.assertTrue(cap_holds_to_release(sim))  # ... and the cap still held to there
+    jump = next(e for e in sim.events if e['event'] == 'positionJump')
+    self.assertGreater(jump['turned'], PROFILE.pulse.no_edge_turned_deg)  # the log says why no pulse went out
+
+  def test_corner_jump_then_straight(self):
+    # no pulse can go out (lateral off) and the car goes straight: a loud skip with the position cause, and a reroute
+    sim = Sim(curb_right(s=150., theta=97.3))
+    jump_at(sim)
+    sim.lat_active = False
+    g = sim.until(ended)
+    self.assertEqual((g.phase, g.reroute.reason, g.reroute.avoid), ('skipped', SKIPPED_TURN, 1))
+    self.assertEqual([e['cause'] for e in sim.events if e['event'] == 'skipped'], ['positionJump'])
+    self.assertIn("Turn skipped: position uncertain", [a.text1 for a in g.alerts])
+    self.assertAlmostEqual(sim.log[-1][1], -APPROACH.release_past_vertex_m, delta=0.5)
+
+  def test_one_tick_glitch_is_ridden_out(self):
+    # the tracker reads 10 m ahead for one tick 12 m out, then agrees again: the usual deadline pulse, nothing else
+    sim = Sim(curb_right(s=150.))
+    while sim.d > 12.:
+      sim.tick()
+    sim.s_offset = 10.
+    sim.tick()
+    sim.s_offset = 0.
+    g = sim.until(ended)
+    self.assertEqual(g.phase, 'done')
+    self.assertEqual([e['event'] for e in sim.events if e['event'].startswith('position')], ['positionJump', 'positionAgrees'])
+    self.assertEqual([p['trigger'] for p in sim.pulses()], [GPS])
+    self.assertAlmostEqual(sim.edges[0][1], PROFILE.pulse.curb_deadline_m, delta=0.5)
+
+  def test_no_pulse_while_stopping_after_a_jump(self):
+    # the existing guards stay on the jump path: stopped at a red 6 m short, the held d waits, then pulses on the move
+    sim = Sim(curb_right(s=150.))
+    jump_at(sim)
+    sim.v, sim.follow_cap, sim.should_stop = 0., False, True
+    sim.tick(int(5 / DT))
+    self.assertEqual(sim.pulses(), [])
+    self.assertEqual(sim.g.phase, 'armed')
+    sim.should_stop, sim.follow_cap, sim.v = False, True, 0.5
+    g = sim.until(ended)
+    self.assertEqual(g.phase, 'done')
+    self.assertEqual([p['trigger'] for p in sim.pulses()], [GPS])
+    self.assertLessEqual(sim.edges[0][1], PROFILE.pulse.curb_deadline_m)
+
+  def test_correction_far_from_the_vertex_is_followed(self):
+    # the tracker read 8 m long and a fix corrects it 100 m out: logged, followed, and the pulse lands on the true deadline
+    sim = Sim(curb_right(s=200.))
+    sim.s_offset = -8.
+    while sim.d > 100.:
+      sim.tick()
+    sim.s_offset = 0.
+    g = sim.until(ended)
+    self.assertEqual(g.phase, 'done')
+    jumps = [e for e in sim.events if e['event'] == 'positionJump']
+    self.assertEqual([j['held'] for j in jumps], [False])
+    self.assertAlmostEqual(sim.edges[0][1], PROFILE.pulse.curb_deadline_m, delta=0.5)
+    # a correction within three s_std is the tracker's own uncertainty, not a jump
+    sim = Sim(curb_right(s=200.), s_std=3.)
+    sim.s_offset = -8.
+    while sim.d > 10.:
+      sim.tick()
+    sim.s_offset = 0.
+    sim.tick()
+    self.assertNotIn('positionJump', [e['event'] for e in sim.events])
+
+
+class TestTurnedAngle(unittest.TestCase):
+  """K5: the turned angle runs from the incoming leg (the yaw before the corner), not from the first pulse."""
+
+  def test_driver_began_before_the_deadline_pulse(self):
+    # La Jolla (R4 track run): 97.3 deg, 25 deg of it before the 5 m deadline pulse, measured 72.4 deg -> missed wrongExit
+    sim = Sim(curb_right(s=150., theta=97.3))
+    sim.driver_turn_at = PROFILE.pulse.curb_deadline_m + math.radians(25.) * sim.m.R
+    sim.until(lambda g: bool(sim.pulses()))
+    self.assertEqual(sim.pulses()[0]['trigger'], GPS)
+    self.assertAlmostEqual(sim.turned, 25., delta=1.5)
+    g = sim.until(ended)
+    self.assertEqual(g.phase, 'done')
+    self.assertNotIn('missed', [e['event'] for e in sim.events])
+    done = [e for e in sim.events if e['event'] == 'done']
+    self.assertGreaterEqual(done[0]['turned'], 97.3 - PROFILE.pulse.done_margin_deg)
+    self.assertTrue(all(g.reroute is None for _, _, g in sim.log))
+
+  def test_over_rotation_counts_the_turn_before_the_pulse(self):
+    # 25 deg before the pulse, 125 deg in all on a 90 deg route: past angle + 30 deg, so "Turning too far"
+    sim = Sim(curb_right(s=150., theta=90.), turn_to=125.)
+    sim.driver_turn_at = PROFILE.pulse.curb_deadline_m + math.radians(25.) * sim.m.R
+    sim.until(lambda g: sim.turned >= 125. and not sim.turning)
+    sim.tick(10)
+    self.assertIn("Turning too far", [a.text2 for _, _, g in sim.log for a in g.alerts])
+
+
+class TestLateralOff(unittest.TestCase):
+  """K6: openpilot lateral off through the approach. The driver is told in time, nothing pulses, and what the car did
+  decides: the route's turn taken ends quietly, straight on is the normal missed path."""
+
+  def test_driver_takes_a_curb_right(self):
+    sim = Sim(curb_right(s=150.))
+    sim.lat_active, sim.driver_turn_at = False, 8.
+    g = sim.until(ended)
+    self.assertEqual(g.phase, 'done')
+    self.assertEqual(sim.pulses(), [])
+    self.assertEqual([e['cause'] for e in sim.events if e['event'] == 'done'], ['driver'])
+    self.assertIn('latInactive', [e['event'] for e in sim.events])
+    self.assertTrue(all(g.reroute is None for _, _, g in sim.log))
+    self.assertFalse(any(text.startswith(("Turn missed", "Turn skipped")) for text in alerts_text(sim)))
+    self.assertTrue(all(a.event != 'tpNavTakeControl' for _, _, g in sim.log for a in g.alerts))
+    self.assertEqual(g.counters, NO_COUNTS)  # no pulse, no clear, no lane request
+    # told in time: the turn prompt leads turn-in by 100 ft of signal plus 2 s
+    raised = sim.raised("Signal right: Elm St")
+    self.assertTrue(raised)
+    d_first = next(d for t, d, _ in sim.log if t == raised[0])
+    self.assertGreaterEqual(d_first - D_TI, 30.5 + 2. * sim_speed(sim, raised[0]))
+    self.assertTrue(cap_holds_to_release(sim))  # done before the cap releases: the cap holds through the corner anyway
+
+  def test_driver_takes_a_curb_right_at_their_own_speed(self):
+    # not engaged, the driver on the pedals: 10 m/s to 30 m out, then 4.5 m/s round the corner, whatever the cap says.
+    # The skip test would read too fast from 40 m out (R4 OSM, 41 m at 10.4 m/s), but it guards a pulse and none goes out.
+    for long_control in (True, False):
+      with self.subTest(long_control=long_control):
+        sim = Sim(curb_right(s=150.), v=10., v_set=10., follow_cap=False, long_control=long_control)
+        sim.lat_active, sim.driver_turn_at = False, 6.
+        while sim.d > 30.:
+          sim.tick()
+        sim.v = 4.5
+        g = sim.until(ended)
+        self.assertEqual((g.phase, g.reroute), ('done', None))
+        self.assertEqual([e['event'] for e in sim.events if e['event'] in ('skipped', 'missed')], [])
+        self.assertFalse(any(text.startswith(("Turn missed", "Turn skipped")) for text in alerts_text(sim)))
+        self.assertTrue(sim.raised("Signal right: Elm St"))
+
+  def test_too_fast_skips_once_lateral_comes_on(self):
+    # the same approach, openpilot lateral back on at 25 m and still far too fast: the skip, at once
+    sim = Sim(curb_right(s=150.), v=10., v_set=10., follow_cap=False, long_control=False)
+    sim.lat_active = False
+    while sim.d > 25.:
+      sim.tick()
+    self.assertIn(sim.g.phase, ('prepare', 'armed'))  # no skip while lateral was off
+    sim.lat_active = True
+    g = sim.until(ended, limit_s=1.)
+    self.assertEqual((g.phase, g.reroute.reason), ('skipped', SKIPPED_TURN))
+    self.assertEqual([e['cause'] for e in sim.events if e['event'] == 'skipped'], [TOO_FAST])
+
+  def test_driver_takes_a_late_far_left(self):
+    # the driver turns only from the vertex on: 10 m past it the car has turned 48 deg, so it is not judged straight
+    sim = Sim(far_left(s=150., R=12.))
+    sim.lat_active, sim.driver_turn_at = False, 0.
+    g = sim.until(ended)
+    self.assertEqual(g.phase, 'done')
+    self.assertEqual(sim.pulses(), [])
+    self.assertTrue(all(g.reroute is None for _, _, g in sim.log))
+
+  def test_straight_on_is_missed(self):
+    sim = Sim(curb_right(s=150.))
+    sim.lat_active = False
+    g = sim.until(ended)
+    self.assertEqual((g.phase, g.reroute.reason, g.reroute.avoid), ('missed', MISSED_TURN, 1))
+    self.assertEqual([e['cause'] for e in sim.events if e['event'] == 'missed'], [NOT_TAKEN])
+    self.assertIn("Turn missed", [a.text1 for a in g.alerts])
+    # judged where the speed cap releases: a turning car has turned well past 15 deg by then
+    self.assertAlmostEqual(sim.log[-1][1], -APPROACH.release_past_vertex_m, delta=0.5)
+
+  def test_keep_judged_by_route_progress(self):
+    keep = maneuver('keep', 'right', s=700., theta=30., R=200., action='off ramp', road='Exit 12')
+    # the driver takes the ramp: the car stays on the route past the gore
+    sim = Sim(route(keep), v=20., v_set=20., lines='twoCurb')
+    sim.lat_active = False
+    g = sim.until(ended)
+    self.assertEqual(g.phase, 'done')
+    self.assertEqual(sim.pulses(), [])
+    self.assertTrue(all(g.reroute is None for _, _, g in sim.log))
+    # the driver stays on the main road: the route diverges 30 deg to the right
+    sim = Sim(route(keep), v=20., v_set=20., lines='twoCurb')
+    sim.lat_active = False
+    while not ended(sim.g or sim.tick()):
+      sim.lateral = min(sim.d, 0.) * math.sin(math.radians(30.))
+      sim.tick()
+    self.assertEqual((sim.g.phase, sim.g.reroute.reason), ('missed', MISSED_TURN))
+    self.assertEqual([e['cause'] for e in sim.events if e['event'] == 'missed'], [NOT_TAKEN])
 
 
 class TestAlerts(unittest.TestCase):

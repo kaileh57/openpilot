@@ -358,6 +358,43 @@ class TestPlannerHarness(unittest.TestCase):
     self.assertEqual(set(got), {'tpNavInfo', 'tpNavSkip'})
     self.assertTrue(all(e['turnpilot'] and not e['engagement'] for e in got.values()))
 
+  def test_accel_verdict_judges_turnpilots_own_command(self):
+    """K12: the stock lead MPC braking below -1.5, and the achieved accel lagging it, are information; the verdict is
+    turnPilot's own command (the cruise law's accel on every frame turnPilot sets the target, won or not)."""
+    TP, CRUISE, MPC = r5.LPS.turnPilot, r5.LPS.cruise, r5.MpcSource
+    def row(k: int, a_target: float, source: int, candidate: int, a_cruise: float, a: float | None = None) -> r5.Row:
+      return r5.Row(k, k * DT_MDL, 0.5 * k, 10., a_target if a is None else a, a_target, source, candidate, 255., None, None,
+                    None, None, None, (), a_cruise=a_cruise)
+    lead_braking = [row(0, -0.2, CRUISE, MPC.cruise, -0.2),
+                    row(1, -1.2, TP, MPC.cruise, -1.2),
+                    row(2, -3.5, TP, MPC.lead0, -1.3),  # a lead wins while turnPilot sets the target
+                    row(3, -3.5, CRUISE, MPC.lead1, -0.5),
+                    row(4, -1.4, TP, MPC.cruise, -1.4, a=-2.6)]  # turnPilot wins again; the car still lags the braking
+    doc = json.loads(r5.DEMO_DOC.read_text())
+
+    def accel(rows: list[r5.Row]) -> dict:
+      return r5.summarize(r5.Run(rows), r5.NavLog([], None), doc, True, PROFILE, 2.5)['verdicts']['accel_at_least_min']
+
+    v = accel(lead_braking)
+    self.assertTrue(v['pass'], v)
+    m = v['measured']
+    self.assertEqual((m['min_a_target_turnpilot'], m['turnpilot_frames'], m['turnpilot_below_frames']), (-1.4, 3, 0))
+    # the all-frame minimum stays in the report, with what won the planner's min() on each frame below -1.5
+    self.assertEqual((m['min_a_target'], m['min_a'], m['below_frames']), (-3.5, -3.5, 3))
+    self.assertEqual(m['min_a_target_at'], {'t': 0.1, 'source': 'turnPilot', 'candidate': 'lead0'})
+    self.assertEqual(m['below_by_candidate'], {'turnPilot/lead0': 1, 'cruise/lead1': 1, 'turnPilot/cruise': 1})
+    self.assertEqual([(b['source'], b['candidate']) for b in m['below']],
+                     [('turnPilot', 'lead0'), ('cruise', 'lead1'), ('turnPilot', 'cruise')])
+
+    v = accel(lead_braking + [row(5, -1.6, TP, MPC.cruise, -1.6)])
+    self.assertFalse(v['pass'])
+    self.assertEqual(v['measured']['turnpilot_below_frames'], 1)
+    v = accel(lead_braking + [row(5, -3.5, TP, MPC.lead0, -1.55)])  # turnPilot's own command, even where a lead won
+    self.assertFalse(v['pass'])
+    v = accel([r for r in lead_braking if r.source != TP] + [row(5, -0.5, CRUISE, MPC.cruise, -2.)])
+    self.assertFalse(v['pass'])  # turnPilot never set the target: not exercised is not a pass
+    self.assertIsNone(v['measured']['min_a_target_turnpilot'])
+
   def test_nav_log_round_trip_and_planner_on_a_straight_approach(self):
     with tempfile.TemporaryDirectory() as tmp:
       path = Path(tmp) / 'approach_nav.rlog.zst'
@@ -376,6 +413,12 @@ class TestPlannerHarness(unittest.TestCase):
     self.assertTrue(turn['turn_in_ok'], turn)
     self.assertLess(turn['turn_in']['v'], 1.84 + PROFILE.approach.skip_tol_rate_mps)
     self.assertGreaterEqual(turn['min_a'], PROFILE.approach.a_cruise_min_mps2 - 1e-6)
+    self.assertIsNotNone(turn['min_a_target_turnpilot'])
+    self.assertGreaterEqual(turn['min_a_target_turnpilot'], PROFILE.approach.a_cruise_min_mps2 - 1e-6)
+    # where the cruise law wins while turnPilot sets the target, turnPilot's command is the planner's output
+    won = [r for r in run.rows if r.source == r5.LPS.turnPilot and r.candidate == r5.MpcSource.cruise]
+    self.assertTrue(won)
+    self.assertTrue(all(abs(r.a_cruise - r.a_target) < 1e-9 for r in won))
     self.assertEqual(run.stalls, 0)
     self.assertGreater(len(run.rows), len(nav_log.frames))  # the simulated car slows; the logged one did not
 

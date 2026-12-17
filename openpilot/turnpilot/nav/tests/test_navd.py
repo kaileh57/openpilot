@@ -19,13 +19,17 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.params import Params
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.system.manager.process_config import managed_processes
+from openpilot.turnpilot.events import ALERT_DURATION
 from openpilot.turnpilot.intent import TP_INTENT
+from openpilot.turnpilot.nav import navd as navd_module
 from openpilot.turnpilot.nav.adapters import encode_polyline
-from openpilot.turnpilot.nav.link import ROUTE_KEY, STATUS_KEY, describe
+from openpilot.turnpilot.nav.link import REJECT_SHOW_S, ROUTE_KEY, STATUS_KEY, describe
 from openpilot.turnpilot.nav.navd import FAULT_TICKS, MIGRATED_KEY, PUBLISHES, SUBSCRIBES, NavD
-from openpilot.turnpilot.nav.outputs import (ALERT_PENDING_MAX_S, EVENT_IDS, MAX_MSG_BYTES, NAV_ROUTE_MAX_POINTS, RAW_SERVICE, Alert,
-                                             AlertList, Counters, Guidance, join_parts)
+from openpilot.turnpilot.nav.executor import ARRIVING
+from openpilot.turnpilot.nav.outputs import (ALERT_PENDING_MAX_S, CHIME_MARGIN_S, EVENT_IDS, MAX_MSG_BYTES, NAV_ROUTE_MAX_POINTS,
+                                             RAW_SERVICE, Alert, AlertList, Counters, Guidance, join_parts)
 from openpilot.turnpilot.nav.position import Position
+from openpilot.turnpilot.nav.resume import RES_TEXT
 from openpilot.turnpilot.nav.route_doc import PROVIDER, Reject, parse
 from openpilot.turnpilot.nav.tests import mini_schema
 from openpilot.turnpilot.nav.tests.test_position import car_state, gps_message
@@ -153,7 +157,7 @@ class Harness:
     self.navd.next_poll = -math.inf  # the next tick polls
     self.tick()
     if self.navd.job is not None:
-      self.navd.job.result()
+      self.navd.job.exception()  # waits; a parse that raised fails the next tick, as in navd
     self.tick()
     self.test.assertIsNone(self.navd.job)
 
@@ -343,6 +347,83 @@ class TestRoutes(NavdCase):
     h.drive(11.)
     self.assertEqual((h.status['route']['id'], h.status['route']['state']), ('fixture-demo-osm', 'active'))
 
+  def test_refused_document_does_not_replace_the_route_at_restart(self):
+    """Item 6: a document the link refuses leaves the route param holding the route it keeps, so navd restarted within the
+    boot (navigation switched off and on) loads that route again, and not the refused document. Restarted once status has
+    stopped showing the refusal (REJECT_SHOW_S), it keeps the route's receipt time too. Within that window status names the
+    refused document, so the restarted navd counts the route as received at the restart."""
+    refused = ({'v': 9, 'id': 'future'}, route_doc('stranger'), route_doc('stale', answers=3),
+               {'v': 1, 'cancel': True, 'id': 'other'})
+    for doc, wait in itertools.product(refused, (1., REJECT_SHOW_S + 1.)):
+      with self.subTest(refused=doc['id'], wait=wait):
+        Params().remove(STATUS_KEY)  # the subtests share one params directory
+        h = self.harness(executor_factory=Stubs())
+        h.send(load(DEMO_OSM))
+        received = h.status['route']['received_mono']
+        h.drive(1.)
+        h.send(doc)
+        self.assertEqual(h.navd.link.current_id, 'fixture-demo-osm')
+        self.assertEqual(h.params.get(ROUTE_KEY), load(DEMO_OSM))
+        h.drive(wait)
+        self.assertIsNone(h.navd.job)  # navd does not parse its own write
+        h.navd.close()
+        deadline = time.monotonic() + 5
+        while Params().get(STATUS_KEY) != h.status and time.monotonic() < deadline:  # the status write is non-blocking
+          time.sleep(0.01)
+        again = self.harness(executor_factory=Stubs())
+        again.t, again.started = h.t, True
+        again.tick()  # reads the route param
+        if again.navd.job is not None:
+          again.navd.job.result()
+        again.drive(1.)
+        again.navd.close()
+        self.assertEqual((again.status['route']['id'], again.status['route']['state']), ('fixture-demo-osm', 'active'))
+        if wait > REJECT_SHOW_S:
+          self.assertEqual(again.status['route']['received_mono'], received)
+
+  def test_newer_document_is_not_overwritten(self):
+    """The phone writes again while navd parses the refused document: the newer document stays, and gets its turn."""
+    h = self.harness(executor_factory=Stubs())
+    h.send(load(DEMO_OSM))
+    h.drive(1.)
+    parse = navd_module.prepare
+
+    def phone_writes_meanwhile(raw, pose):
+      h.params.put(ROUTE_KEY, route_doc('next', parent='fixture-demo-osm'), block=True)
+      return parse(raw, pose)
+
+    with patch.object(navd_module, 'prepare', phone_writes_meanwhile):
+      h.send({'v': 9, 'id': 'future'})
+    self.assertEqual(h.status['route']['reason'], 'version')
+    self.assertEqual(h.params.get(ROUTE_KEY)['id'], 'next')
+    h.navd.next_poll = -math.inf
+    h.tick()
+    if h.navd.job is not None:
+      h.navd.job.result()
+    h.tick()
+    self.assertEqual(h.navd.link.current_id, 'next')
+
+  def test_abandoned_route_is_not_put_back(self):
+    """After a reroute request the abandoned route is not written back: a restart would run it again."""
+    h = self.harness()
+    h.send(load(DEMO_OSM))
+    h.drive(0.5)
+    h.navd.link.request_reroute('missedTurn', h.navd._context(h.t, True))
+    h.send({'v': 9, 'id': 'future'})
+    self.assertEqual(h.params.get(ROUTE_KEY), {'v': 9, 'id': 'future'})
+
+  def test_document_navd_failed_on_does_not_replace_the_route(self):
+    """A document whose parse raised (a navd bug) is put back the same way."""
+    h = self.harness(executor_factory=Stubs())
+    h.send(load(DEMO_OSM))
+    h.drive(1.)
+    with patch.object(navd_module, 'prepare', side_effect=RuntimeError('parse bug')):
+      h.send(route_doc('broken'))
+    h.tick()  # the tick that collected the failed parse raised before writing status
+    self.assertEqual((h.status['route']['state'], h.status['route']['reason']), ('rejected', 'error'))
+    self.assertEqual(h.params.get(ROUTE_KEY), load(DEMO_OSM))
+    self.assertEqual(h.navd.link.current_id, 'fixture-demo-osm')
+
   def test_abandoned_id_refused(self):
     h = self.harness()
     h.send(load(DEMO_OSM))
@@ -407,11 +488,11 @@ class TestProfile(NavdCase):
     h = self.harness(executor_factory=Stubs())
     h.send(load(DEMO_OSM))
     h.extra = [model_v2(h.t, big=False)]
-    h.drive(2.)
+    h.drive(4.)  # after "Resuming route to ...", which has the prompt event for its ALERT_DURATION
     self.assertEqual([text for _, text in h.alerts()].count('Turn timing not calibrated for this model'), 1)
     self.assertNotIn('Model changed: turn timing not calibrated', [text for _, text in h.alerts()])
     h.extra = [model_v2(h.t, big=True)]  # a fallback the other way, or the big model loading late
-    h.drive(1.)
+    h.drive(3.)
     self.assertIn(('tpNavPrompt', 'Model changed: turn timing not calibrated'), h.alerts())
     self.assertTrue(h.navd.profiles.big)
 
@@ -547,7 +628,7 @@ class TestProviderGate(NavdCase):
         onroad = self.harness(executor_factory=Stubs())
         onroad.drive(1.)
         onroad.send(doc)  # arriving onroad
-        onroad.drive(1.)
+        onroad.drive(3.5)  # "Route accepted" waits for the stub executor's own tpNavInfo alert to leave the screen
         self.assertEqual(onroad.status['route']['state'], 'active')
         self.assertGreater(onroad.navd.executor_factory.made[0].steps, 0)
         self.assertEqual(onroad.intents()[-1].maneuverIdx, 1)
@@ -557,6 +638,18 @@ class TestProviderGate(NavdCase):
         self.assertIn('Route accepted', texts)
         for name in names:
           self.assertNotIn(name, texts)
+
+
+def runs(listed: list[list[str]], dt: float = 0.05) -> list[tuple[str, float, float]]:
+  """(text, first, last listed time) for each run of one event's listing, in order."""
+  out: list[tuple[str, float, float]] = []
+  for k, texts in enumerate(listed):
+    for text in texts:
+      if out and out[-1][0] == text and abs(out[-1][2] - (k - 1) * dt) < 1e-9:
+        out[-1] = (text, out[-1][1], k * dt)
+      else:
+        out.append((text, k * dt, k * dt))
+  return out
 
 
 class TestAlertList(unittest.TestCase):
@@ -569,6 +662,17 @@ class TestAlertList(unittest.TestCase):
       listed.append([a.text1 for a in alerts.listed(now, k >= relayed_from)])
     return listed
 
+  def assert_each_chimes(self, listed: list[list[str]]) -> list[tuple[str, float, float]]:
+    """selfdrived keeps one alert per event, on screen ALERT_DURATION from its start or while listed if longer, and soundd
+    chimes only when alertSound changes. So each listing of one event must start after the one before has left the screen,
+    with CHIME_MARGIN_S to spare, and be listed at least 3 ticks (WP11)."""
+    out = runs(listed)
+    for (_, first, last), (text, nxt, _) in itertools.pairwise(out):
+      self.assertGreaterEqual(nxt + 1e-9, max(first + ALERT_DURATION, last) + CHIME_MARGIN_S, f'{text} cuts the one before')
+    for text, first, last in out:
+      self.assertGreaterEqual(round((last - first) / 0.05) + 1, 3, text)
+    return out
+
   def test_one_tick_raise_is_listed_half_a_second(self):
     listed = self.run_list(AlertList(), {0: [Alert('tpNavInfo', 'Rerouting')]}, 20)
     self.assertEqual(sum(1 for texts in listed if texts == ['Rerouting']), 11)
@@ -576,12 +680,98 @@ class TestAlertList(unittest.TestCase):
 
   def test_second_alert_for_an_event_waits_its_turn(self):
     a, b = Alert('tpNavPrompt', 'Signal left'), Alert('tpNavPrompt', 'New route: Turn left')
-    raises = {k: [a] for k in range(40)}  # the executor repeats its prompt every tick
+    raises = {k: [a] for k in range(140)}  # a sustained prompt, raised every tick
     raises[2] = [a, b]
-    listed = self.run_list(AlertList(), raises, 40)
-    b_ticks = [k for k, texts in enumerate(listed) if texts == [b.text1]]
-    self.assertGreaterEqual(len(b_ticks), 3)
-    self.assertTrue(all(texts in ([a.text1], [b.text1]) for texts in listed))  # one entry per event
+    listed = self.run_list(AlertList(), raises, 140)
+    self.assertTrue(all(len(texts) <= 1 for texts in listed))  # one entry per event
+    out = self.assert_each_chimes(listed)
+    self.assertEqual([text for text, _, _ in out], [a.text1, b.text1, a.text1])  # b gets its turn, then a resumes
+
+  def test_every_alert_of_an_event_goes_out_in_order(self):
+    """K9: a newer raise never replaces one waiting. Four prompts raised together and one later all go out, oldest first,
+    each chiming."""
+    texts = ['Model changed: turn timing not calibrated', 'Turn memory clear unsupported on this model', 'Map display stopped',
+             'Turn speed control unavailable', 'New route: Turn left']
+    raises = {0: [Alert('tpNavPrompt', text) for text in texts[:4]], 30: [Alert('tpNavPrompt', texts[4])]}
+    listed = self.run_list(AlertList(), raises, 300)
+    self.assertEqual([text for text, _, _ in self.assert_each_chimes(listed)], texts)
+
+  def test_urgent_alerts_go_ahead_of_notices(self):
+    """The executor's alerts (urgent) queue URGENT_LEAD_S ahead of their raise: ahead of navd's and the link's notices
+    raised less than that before them, and never cutting the alert on screen. Otherwise first in, first out."""
+    alerts = AlertList()
+    listed = []
+    notices = ['Map display stopped', 'Turn memory clear unsupported on this model', 'Phone disconnected: route continues, no reroutes']
+    for k in range(400):
+      now = k * 0.05
+      if k == 0:
+        for text in notices:
+          alerts.raise_alert(Alert('tpNavPrompt', text), now)
+      if k == 20:
+        alerts.raise_alert(Alert('tpNavPrompt', 'Right turn ahead'), now, urgent=True)
+        alerts.raise_alert(Alert('tpNavPrompt', notices[1]), now, urgent=True)  # waiting: now urgent from its first raise
+      if k == 21:
+        alerts.raise_alert(Alert('tpNavPrompt', ARRIVING), now, urgent=True)
+      listed.append([a.text1 for a in alerts.listed(now, True)])
+    out = self.assert_each_chimes(listed)
+    self.assertEqual([text for text, _, _ in out], [notices[0], notices[1], 'Right turn ahead', ARRIVING, notices[2]])
+
+  def test_prompts_cannot_hold_a_notice_back(self):
+    """A stream of urgent prompts, one every CHIME_GAP_S as the executor paces them, holds a notice back at most for the
+    urgent prompts raised within URGENT_LEAD_S after it."""
+    alerts = AlertList()
+    listed = []
+    for k in range(600):
+      now = k * 0.05
+      if k % 61 == 0:  # CHIME_GAP_S = 3.05 s
+        alerts.raise_alert(Alert('tpNavPrompt', f'Signal right {k}'), now, urgent=True)
+      if k == 30:
+        alerts.raise_alert(Alert('tpNavPrompt', 'Turn speed control unavailable'), now)
+      listed.append([a.text1 for a in alerts.listed(now, True)])
+    order = [text for text, _, _ in self.assert_each_chimes(listed)]
+    self.assertLessEqual(order.index('Turn speed control unavailable'), 3, order)
+    self.assertEqual(len(order), len(set(order)))  # nothing listed twice, nothing lost: every prompt is in order
+    self.assertEqual([t for t in order if t.startswith('Signal')], sorted((t for t in order if t.startswith('Signal')),
+                                                                         key=lambda t: int(t.split()[-1])))
+
+  def test_sustained_res_cannot_starve_or_cut_the_arrival(self):
+    """K9: the RES prompt is raised every tick while the car holds; the arrival shares its event (tpNavPrompt) and is raised
+    once. The arrival goes out within a second, chimes, keeps the screen for its full ALERT_DURATION, and the RES prompt,
+    still raised, comes back after it and chimes again."""
+    res, arriving = Alert('tpNavPrompt', RES_TEXT), Alert('tpNavPrompt', ARRIVING)
+    raises = {k: [res] for k in range(200)}
+    raises[40] = [res, arriving]
+    listed = self.run_list(AlertList(), raises, 200)
+    out = self.assert_each_chimes(listed)
+    self.assertEqual([text for text, _, _ in out], [RES_TEXT, ARRIVING, RES_TEXT])
+    self.assertLessEqual(out[1][1] - 40 * 0.05, 1.)
+    # and the other way round: the arrival listed first is not cut by the RES prompt that starts while it shows
+    raises = {0: [arriving], **{k: [res] for k in range(2, 200)}}
+    out = self.assert_each_chimes(self.run_list(AlertList(), raises, 200))
+    self.assertEqual([text for text, _, _ in out], [ARRIVING, RES_TEXT])
+
+  def test_sustained_alert_that_ended_while_waiting_is_not_listed(self):
+    """The driver pressed RES while the arrival showed: the RES prompt stopped being raised before its turn came, so it is
+    not news any more. A one-tick raise that waits is always listed."""
+    res, arriving, info = Alert('tpNavPrompt', RES_TEXT), Alert('tpNavPrompt', ARRIVING), Alert('tpNavPrompt', 'Map display stopped')
+    raises = {k: [res] for k in range(60)}
+    raises[40] = [res, arriving]
+    raises[41] = [res, info]
+    out = self.assert_each_chimes(self.run_list(AlertList(), raises, 300))
+    self.assertEqual([text for text, _, _ in out], [RES_TEXT, ARRIVING, 'Map display stopped'])
+
+  def test_finished_follows_the_listing_it_was_given(self):
+    alerts = AlertList()
+    a, b = Alert('tpNavPrompt', 'Resuming route to destination'), Alert('tpNavPrompt', 'Map display stopped')
+    first, second = alerts.raise_alert(a, 0.), alerts.raise_alert(b, 0.)
+    alerts.listed(0., True)
+    self.assertFalse(alerts.finished(first, 0.4) or alerts.finished(second, 0.4))
+    alerts.listed(0.55, True)
+    self.assertTrue(alerts.finished(first, 0.55))
+    self.assertFalse(alerts.finished(second, 0.55))  # still waiting its turn
+    alerts.listed(ALERT_DURATION + CHIME_MARGIN_S + 0.05, True)
+    self.assertFalse(alerts.finished(second, ALERT_DURATION + CHIME_MARGIN_S + 0.05))  # listed now
+    self.assertTrue(alerts.finished(second, ALERT_DURATION + CHIME_MARGIN_S + 0.6))
 
   def test_alerts_wait_for_selfdrived(self):
     listed = self.run_list(AlertList(), {0: [Alert('tpNavPrompt', 'Resuming route to destination')]}, 40, relayed_from=30)
@@ -591,8 +781,10 @@ class TestAlertList(unittest.TestCase):
     self.assertEqual(dropped, [['Route accepted']] * 2)
     alerts = AlertList()
     alerts.raise_alert(Alert('tpNavInfo', 'Route accepted'), 0.)
+    alerts.raise_alert(Alert('tpNavInfo', 'Rerouting'), 0.)  # waits behind it
+    alerts.raise_alert(Alert('tpNavInfo', 'Navigation resumed'), 20.)
     alerts.listed(ALERT_PENDING_MAX_S + 1., False)
-    self.assertEqual(alerts.listed(ALERT_PENDING_MAX_S + 2., True), [])
+    self.assertEqual([a.text1 for a in alerts.listed(ALERT_PENDING_MAX_S + 2., True)], ['Navigation resumed'])  # 30 s each
 
 
 class TestOutputs(NavdCase):
@@ -601,6 +793,7 @@ class TestOutputs(NavdCase):
     with patch('openpilot.turnpilot.nav.navd.prepare', side_effect=ValueError('parser bug')):
       h.started = True
       h.send(load(DEMO_OSM))
+    h.tick()  # the tick that collected the failed parse raised before writing status
     self.assertEqual((h.status['route']['state'], h.status['route']['reason']), ('rejected', 'error'))
     h.tick(3)
     self.assertIn(('tpNavSkip', 'Route not usable: navd error'), h.alerts())

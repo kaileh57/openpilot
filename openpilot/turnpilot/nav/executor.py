@@ -18,7 +18,16 @@ Edges follow plan 5.5 and 5.7: never while stopping (standstill included), never
 heading is verified, and for turns no new edge after 15 deg turned or while the plan already curves toward the side (first
 pulses and the resume edge excepted). The response check reads the plan, not desireState, which echoes every pulse (WP0;
 tuning.Response). A missed response gets one more edge, then the maneuver is missed. Turned angle comes from
-deviceMotion.orientationNED yaw, unwrapped, from the maneuver's first edge (plan 5.1).
+deviceMotion.orientationNED yaw, unwrapped, from the incoming leg: the yaw the car held YAW_REF_M before the vertex, so a
+turn the driver began before the pulse still counts in full (ladder K5).
+
+Before commit the distance to the vertex is the tracker's, except after a tracker jump: a one-tick change of d far beyond
+the odometry and the tracker's own s_std (a corner projection jump, ladder K1/K4). The jump is logged (positionJump); near
+the vertex the executor then carries d by odometry from the last consistent reading, with that reading's s_std. A turn
+whose vertex the car passes without a pulse (openpilot lateral off, a jump, an unverified heading) is not missed there: what
+the car does decides (ladder K4, K6). Turned onto the exit leg, it ends done without a chime (causes driver, noPulse,
+positionJump); straight on 10 m past the vertex, or into another exit, it is the loud missed path (a skip, positionJump,
+after a jump). A keep is judged by route progress instead, because yaw cannot tell a gentle diverge.
 
 navd also injects q (TurnPilotModelStatus), the curb side (lanes.curb_side(isRHD)), lane_changes (AutoLaneChangeTimer is
 not OFF), long_control (openpilot longitudinal), the car's maxLateralAccel and a shared ResumePrompt, and calls
@@ -56,10 +65,14 @@ TERMINAL = (DONE, SKIPPED, MISSED)
 
 # skip and miss causes, logged with the maneuver
 TOO_FAST, POSITION_UNTRUSTED, DRIVER_OVERRIDE, STARTS_BEHIND = 'tooFast', 'positionUntrusted', 'driverOverride', 'startsBehind'
+POSITION_JUMP = 'positionJump'  # the tracker jumped near the vertex and no pulse went out
 LANE_NOT_REACHED = lanes.LANE_NOT_REACHED
 NO_RESPONSE, WRONG_EXIT, NOT_TAKEN = 'noResponse', 'wrongExit', 'notTaken'
 SKIP_TEXT = {TOO_FAST: "too fast", LANE_NOT_REACHED: "lane not reached", POSITION_UNTRUSTED: "position uncertain",
-             DRIVER_OVERRIDE: "signalled away", STARTS_BEHIND: "too close at start"}
+             DRIVER_OVERRIDE: "signalled away", STARTS_BEHIND: "too close at start", POSITION_JUMP: "position uncertain"}
+# causes of a turn taken without a pulse, logged with its quiet done: the driver steered (latActive never seen in turnZone),
+# or openpilot steered and the car turned without one
+DRIVER, NO_PULSE = 'driver', 'noPulse'
 # reroute reasons (status request.reason)
 SKIPPED_TURN, MISSED_TURN, START_HEADING = 'skippedTurn', 'missedTurn', 'startHeading'
 
@@ -108,6 +121,20 @@ OPENING_PAST_M = 1.  # far side: the car is past an opening's mouth once this fa
 LANE_HOLD_S = 0.5
 LANE_SETTLE_S = 1.  # after a finished lane change, the debounced verdicts catch up before a further lane is requested
 ANCHOR_FRAMES = 2
+# K5: the turned angle's reference follows the yaw until this far before the vertex, then holds. It lies inside the 15-30 m
+# chord that gives the maneuver's theta (maneuvers._chord), before any driver or corner swing (R4: the human had turned
+# about 25 deg by the 5 m deadline).
+YAW_REF_M = 20.
+# K4: tracker jumps. A change of d over one regular tick more than max(JUMP_MIN_M, JUMP_STD x s_std) beyond the odometry is a
+# jump (R3: along-route error p95 0.71 m; the corner jump 13.5 m at s_std 1.5 m). Within JUMP_NEAR_M of the vertex (the
+# farthest first pulse is the 40 m far lead) the executor holds odometry over it, until the tracker agrees within JUMP_MIN_M.
+JUMP_MIN_M = 3.
+JUMP_STD = 3.
+JUMP_NEAR_M = 40.
+# K6: a keep passed without a pulse is judged once the route and the other branch lie KEEP_APART_M apart at the keep's
+# angle (taken within half of that), and at the latest KEEP_JUDGE_MAX_M past the gore.
+KEEP_APART_M = 8.
+KEEP_JUDGE_MAX_M = 150.
 # One event's alerts chime one at a time: navd lists a raise ALERT_LIST_S, selfdrived shows it ALERT_DURATION longer, and
 # the next raise must find that alert ended to chime again
 CHIME_GAP_S = ALERT_LIST_S + ALERT_DURATION + DT_MDL
@@ -182,6 +209,14 @@ class _Track:
   passed: bool = False  # behind the car when first seen, or a manual maneuver driven past
   d: float = math.inf  # m to the vertex (the gore for keeps)
   latch: tuple[float, float] | None = None  # (d, odometer) at commit
+  # before commit
+  odo: float = 0.  # odometer when d was last read
+  hold: tuple[float, float] | None = None  # (d, odometer): d by odometry from here, after a jump or once the vertex is passed
+  hold_std: float = math.inf  # s_std of the reading the hold carries
+  jumped: bool = False  # d is held over a tracker jump near the vertex
+  unpulsed: bool = False  # the car passed the vertex without a pulse: what it does decides
+  lat_seen: bool = False  # latActive in turnZone before commit
+  lat_off_said: bool = False
   # announcements and the turn prompt
   ahead_said: bool = False
   slow_said: bool = False
@@ -201,7 +236,7 @@ class _Track:
   gate_checked: bool = False
   fast_frames: int = 0
   anchor_frames: int = 0
-  yaw0: float = 0.
+  yaw_ref: float | None = None  # deg: the incoming leg's yaw, held from YAW_REF_M before the vertex or the first edge
   last_edge: float = -math.inf
   entry_done: bool = False
   cleared: bool = False  # a stop cleared the pulse: the next edge is a new first pulse inside the window
@@ -288,7 +323,9 @@ class Executor:
     self.arrived = False
     self.active: _Track | None = None  # the one maneuver at committed or executing
     self.watch: _Track | None = None  # the last committed turn after it ended: speed cap and over-rotation watch
-    self.s_std = math.inf
+    self.passing: _Track | None = None  # a maneuver that ended without a pulse, capped by odometry to 10 m past its vertex
+    self.s_std = self.s_std_prev = math.inf
+    self.regular = False  # this step followed the last within MAX_DT, so the odometer covers the gap
     self.stopping = False
     self.done_now = False
     if not lane_changes:
@@ -333,12 +370,14 @@ class Executor:
     return events
 
   def step(self, progress: Progress, sm, now: float) -> Guidance:
-    dt = 0. if self.t is None else min(max(now - self.t, 0.), MAX_DT)
+    gap = None if self.t is None else now - self.t
+    dt = 0. if gap is None else min(max(gap, 0.), MAX_DT)
+    self.regular = gap is not None and 0. <= gap <= MAX_DT
     self.t = now
     self.odometer += max(sm['carState'].vEgo, 0.) * dt
     self._update_yaw(sm['deviceMotion'].orientationNED.z, dt)
     self._update_lane_change(sm['modelV2'].meta.laneChangeState)
-    self.s_std = progress.s_std
+    self.s_std_prev, self.s_std = self.s_std, progress.s_std
     self.stopping = stopping_verdict(sm, None)
     self.done_now = False
 
@@ -348,6 +387,7 @@ class Executor:
     reroute = self._committed(self.active, sm, now, dt) if self.active is not None else None
     reroute = self._route_step(progress, sm, now, dt) or reroute
     self._watch_ended(now)
+    self._passing_ended()
     return self._guidance(progress, sm, now, hold, reroute)
 
   # shared state
@@ -365,8 +405,8 @@ class Executor:
     self.lc_busy = busy
 
   def _turned(self, t: _Track) -> float:
-    """Degrees turned toward the maneuver side since its first edge."""
-    return t.sign * (self.yaw - t.yaw0) if t.latch is not None else 0.
+    """Degrees turned toward the maneuver side from the incoming leg (t.yaw_ref); 0 until the approach has a reference."""
+    return t.sign * (self.yaw - t.yaw_ref) if t.yaw_ref is not None else 0.
 
   def _odometry_d(self, t: _Track) -> float:
     assert t.latch is not None
@@ -411,7 +451,8 @@ class Executor:
         self._log(now, 'noSide', t)
         continue
       if t.latch is None:
-        t.d = t.m.s - progress.s
+        t.d = self._approach_d(t, progress, now) if t.seen else t.m.s - progress.s
+        t.odo = self.odometer
       if not t.seen:
         t.seen = True
         if t.d < 0. and t.m.kind != 'arrive':
@@ -422,6 +463,35 @@ class Executor:
           return t, True
       return t, False
     return None, False
+
+  def _approach_d(self, t: _Track, progress: Progress, now: float) -> float:
+    """d before commit: the tracker's, or odometry from the last consistent reading over a tracker jump (ladder K4).
+
+    At a curb-side corner the raw fix projects onto the outgoing leg before the vertex, and the tracker's d once went from
+    6.72 to -7.2 m in one tick with the car 5.4 m short (K1). A jump is a change more than max(JUMP_MIN_M, JUMP_STD x s_std)
+    beyond the odometry over one regular tick. Every jump is logged. Within JUMP_NEAR_M of a turn or keep the executor holds
+    odometry from the reading before it, with that reading's s_std, until the tracker agrees again within JUMP_MIN_M; farther
+    out a jump is a correction (a fix after dead reckoning) and is followed."""
+    raw = t.m.s - progress.s
+    if t.hold is not None:
+      held = t.hold[0] - (self.odometer - t.hold[1])
+      if t.unpulsed or abs(raw - held) > JUMP_MIN_M:
+        return held
+      t.hold, t.jumped = None, False  # the tracker is back: its d, and the first pulse's usual rules
+      self._log(now, 'positionAgrees', t, d_tracker=round(raw, 2))
+      return raw
+    if not self.regular or not math.isfinite(t.d) or t.m.kind not in ('turn', 'keep'):
+      return raw
+    expected = t.d - (self.odometer - t.odo)
+    if abs(raw - expected) <= max(JUMP_MIN_M, JUMP_STD * self.s_std_prev):
+      return raw
+    held = expected <= JUMP_NEAR_M
+    self._log(now, POSITION_JUMP, t, d_tracker=round(raw, 2), d_odometry=round(expected, 2), s_std=round(self.s_std_prev, 2),
+              held=held, turned=round(self._turned(t), 1))
+    if not held:
+      return raw
+    t.hold, t.hold_std, t.jumped = (expected, self.odometer), self.s_std_prev, True
+    return expected
 
   def _check_heading(self, progress: Progress, v: float, now: float, dt: float) -> Reroute | None:
     """No edge before the start heading is verified, and over the first 50 m above 3 m/s, more than 60 deg off the route
@@ -444,6 +514,10 @@ class Executor:
     cs, model = sm['carState'], sm['modelV2']
     v, d = cs.vEgo, t.d
     self.stopping = stopping_verdict(sm, d)
+    if t.yaw_ref is None or (d > YAW_REF_M and not t.unpulsed):
+      t.yaw_ref = self.yaw
+    if t.unpulsed or d <= 0.:
+      return self._unpulsed(t, progress, sm, v, d, now, dt)
     if d > lanes.lane_request_start(v) and not t.zone:
       return None
     if t.phase == PENDING:
@@ -455,27 +529,98 @@ class Executor:
     if (cause := self._lanes(t, model, v, d, now)) is not None:
       return self._skip(t, cause, now)
     self._slow_prompt(t, v, d)
-    if t.speed is not None and self._too_fast(t, sm, v, d):
+    # the skip guards a pulse, and none goes out while openpilot does not steer: the driver takes the corner at their own
+    # speed and the vertex decides (ladder K6). The test keeps counting, so it skips at once if lateral comes on too fast.
+    if t.speed is not None and self._too_fast(t, sm, v, d) and sm['carControl'].latActive:
       return self._skip(t, TOO_FAST, now)
     self._prompt(t, cs, v, d, now)
+    if t.zone:
+      self._lateral_seen(t, sm['carControl'].latActive, now)
     if t.zone and self._override(t, cs, dt):
       return self._skip(t, DRIVER_OVERRIDE, now)
     gate = self.profile.position.gate_std_m
+    s_std = t.hold_std if t.hold is not None else progress.s_std  # a held d carries the s_std of the reading it holds
     if not t.gate_checked and d <= self._window_centre(t, v):
       t.gate_checked = True
-      if progress.s_std > gate:
+      if s_std > gate:
         return self._skip(t, POSITION_UNTRUSTED, now)
 
-    if d > 0. and progress.s_std <= gate and self._edge_ok(t, sm, first=True):
-      trigger = self._first_due(t, model, v, d, progress.s_std)
+    if s_std <= gate and self._edge_ok(t, sm, first=True):  # d > 0 here
+      trigger = self._first_due(t, model, v, d, s_std)
       if trigger == POSITION_UNTRUSTED:
         return self._skip(t, POSITION_UNTRUSTED, now)
       if trigger is not None:
         self._commit(t, trigger, now)
-        return None
-    if d <= 0.:
-      return self._miss(t, NOT_TAKEN, now)
     return None
+
+  def _lateral_seen(self, t: _Track, lat_active: bool, now: float) -> None:
+    """Whether openpilot steered in turnZone before commit, for the cause of a turn taken without a pulse; logs once when
+    it does not (ladder K6). Nothing here waits on it: the turn prompt goes out by distance whatever latActive is."""
+    if lat_active:
+      t.lat_seen = True
+    elif not t.lat_off_said:
+      t.lat_off_said = True
+      self._log(now, 'latInactive', t)
+
+  def _unpulsed(self, t: _Track, progress: Progress, sm, v: float, d: float, now: float, dt: float) -> Reroute | None:
+    """The car passed the vertex without a pulse: openpilot lateral off, a tracker jump, an unverified heading. One tick of d
+    is no verdict, because a correct turn is about half done at the vertex, so what the car does decides (ladder K4, K6).
+    For turns, from the incoming leg's yaw: the done angle, or the exits of plan 5.2 within 20 deg of the exit leg, is the
+    route's turn taken, which ends done with no chime, clear or reroute (nothing was pulsed). Under 15 deg turned where the
+    speed cap releases (10 m past by odometry) is straight on, and another exit is a wrong one: the loud missed path, or,
+    after a tracker jump, a skip with the position cause. Keeps are judged by route progress (_keep_passed)."""
+    if not t.unpulsed:
+      t.unpulsed = True
+      if t.hold is None:
+        t.hold, t.hold_std = (d, self.odometer), progress.s_std
+      self._log(now, 'unpulsed', t, turned=round(self._turned(t), 1), lat_active=bool(sm['carControl'].latActive),
+                jumped=t.jumped, heading_ok=self.heading_ok)
+    self._prompt(t, sm['carState'], v, d, now)
+    moving = v > MOVING_MPS
+    t.moving_s += dt if moving else 0.
+    if not t.turn:
+      return self._keep_passed(t, progress, d, now)
+    pulse = self.profile.pulse
+    turned, angle = self._turned(t), abs(t.m.theta)
+    if turned >= max(pulse.done_min_deg, angle - pulse.done_margin_deg):
+      return self._taken(t, now)
+    if moving and turned >= pulse.no_edge_turned_deg:
+      t.calm_s = t.calm_s + dt if abs(self.yaw_rate) < EXIT_CALM_DPS else 0.
+    if turned < pulse.no_edge_turned_deg and d <= -self.profile.approach.release_past_vertex_m:
+      return self._not_taken(t, NOT_TAKEN, now)
+    if d <= -EXIT_PAST_VERTEX_M or t.calm_s >= EXIT_CALM_S or t.moving_s >= EXIT_MOVING_S:
+      if abs(turned - angle) <= EXIT_HEADING_DEG:
+        return self._taken(t, now)
+      return self._not_taken(t, WRONG_EXIT, now)
+    return None
+
+  def _keep_passed(self, t: _Track, progress: Progress, d: float, now: float) -> Reroute | None:
+    """A keep passed without a pulse: once the branches lie KEEP_APART_M apart at the keep's angle, a car within half of
+    that of the route took it. Without a fix by KEEP_JUDGE_MAX_M past the gore it is the missed path, which reroutes from
+    where the car is."""
+    past = -d
+    if past * math.sin(math.radians(abs(t.m.theta))) < KEEP_APART_M and past < KEEP_JUDGE_MAX_M:
+      return None
+    if progress.lateral is not None and abs(progress.lateral) <= KEEP_APART_M / 2:
+      return self._taken(t, now)
+    if progress.lateral is None and past < KEEP_JUDGE_MAX_M:
+      return None
+    return self._not_taken(t, NOT_TAKEN, now)
+
+  def _taken(self, t: _Track, now: float) -> None:
+    """The route's maneuver taken without a pulse: done, with no chime, no clear and no over-rotation watch. The speed cap
+    holds to 10 m past the vertex as after a pulsed turn (_passing_ended)."""
+    t.phase, t.need = DONE, None
+    self.passing = t
+    t.cause = POSITION_JUMP if t.jumped else NO_PULSE if t.lat_seen else DRIVER
+    self.done_now = True
+    self._log(now, 'done', t, turned=round(self._turned(t), 1), cause=t.cause, pulsed=False)
+
+  def _not_taken(self, t: _Track, cause: str, now: float) -> Reroute:
+    """The route's maneuver not taken without a pulse: after a tracker jump a skip with the position cause, as no pulse
+    went out because of it; otherwise the missed path. A wrong exit short of 10 m past the vertex keeps the cap to there."""
+    self.passing = t
+    return self._skip(t, POSITION_JUMP, now) if t.jumped else self._miss(t, cause, now)
 
   def _too_fast(self, t: _Track, sm, v: float, d: float) -> bool:
     """The skip test (plan 5.8): the predicted speed at turn-in is over v_turn plus the tolerance for skip_frames frames.
@@ -635,22 +780,30 @@ class Executor:
 
   def _edge_ok(self, t: _Track, sm, first: bool) -> bool:
     """No edge while stopping (standstill included), without latActive or before the start heading is verified. For
-    turns, none after 15 deg turned, and none but a first pulse while the plan already curves toward the side."""
+    turns, none after 15 deg turned, and none but a first pulse while the plan already curves toward the side.
+
+    The maneuver's first pulse before commit goes out whatever the car has turned on its own (as when the angle ran from
+    the first edge): a driver or model already in the corner is only helped, and done and the clear bound it. After a
+    tracker jump it does not: the odometry d stands on a reading taken before the swing, and a car 15 deg into the corner
+    is past where that reading can place a pulse (ladder K4). Re-entry and model pulses after commit obey the rule too."""
     if self.stopping or not sm['carControl'].latActive or not self.heading_ok:
       return False
     if not t.turn:
       return True
     pulse = self.profile.pulse
-    if self._turned(t) >= pulse.no_edge_turned_deg:
+    exempt = first and t.latch is None and not t.jumped
+    if not exempt and self._turned(t) >= pulse.no_edge_turned_deg:
       return False
     return first or plan_curvature(sm['modelV2'], t.sign) <= pulse.no_edge_curvature_per_m
 
   def _edge(self, t: _Track, trigger: str, now: float, first: bool = False, check: bool = False) -> None:
-    """One fresh rising edge: pulseSeq + 1. first restarts the turned angle; check opens a response window."""
+    """One fresh rising edge: pulseSeq + 1. first is a new first pulse (ends a stop's clear); check opens a response
+    window. The turned angle keeps its incoming-leg reference: a re-entry after a stop counts what was turned before it."""
     self.pulse_seq += 1
     t.last_edge = now
+    if t.yaw_ref is None:
+      t.yaw_ref = self.yaw
     if first:
-      t.yaw0 = self.yaw
       t.cleared = False
     if check and t.turn:
       t.check_until = now + self.profile.response.window_s
@@ -848,20 +1001,35 @@ class Executor:
     if self.odometer >= t.watch_until:
       self.watch = None
 
+  def _passing_ended(self) -> None:
+    """A maneuver that ended without a pulse keeps its d by odometry from the hold _unpulsed set, until the cap releases."""
+    t = self.passing
+    if t is None:
+      return
+    assert t.hold is not None
+    t.d = t.hold[0] - (self.odometer - t.hold[1])
+    if t.d <= -self.profile.approach.release_past_vertex_m:
+      self.passing = None
+
   # output
 
   def _v_target(self, progress: Progress) -> float:
     """NavSpeed's command (plan 5.8): the lowest v_cmd(d) of the committed turn, of the last committed turn until 10 m past
-    its vertex, and of the turns ahead up to the first skipped or missed one, where the car leaves the route."""
+    its vertex, and of the turns ahead up to the first skipped or missed one, where the car leaves the route. A turn whose d
+    the executor holds by odometry (a tracker jump, a vertex passed without a pulse) is capped on that d, so a jump does not
+    release the cap early (ladder K1), and it too releases 10 m past the vertex, also when it ended there unpulsed."""
     approach, d_ti = self.profile.approach, self.profile.turn.d_ti_m
-    caps = [command(t.d, t.speed.v_turn, approach, d_ti) for t in (self.active, self.watch)
-            if t is not None and t.speed is not None and t.d > -approach.release_past_vertex_m]
+    release = -approach.release_past_vertex_m
+    caps = [command(t.d, t.speed.v_turn, approach, d_ti) for t in (self.active, self.watch, self.passing)
+            if t is not None and t.speed is not None and t.d > release]
     if progress.off_route is None:
       for t in self.tracks[self.idx:]:
         if t.phase in (SKIPPED, MISSED):
           break
-        if t.latch is None and t.speed is not None and not t.passed:
-          caps.append(command(t.m.s - progress.s, t.speed.v_turn, approach, d_ti))
+        if t.latch is None and t.speed is not None and not t.passed and t.phase != DONE:
+          d = t.d if t.hold is not None else t.m.s - progress.s
+          if d > release:
+            caps.append(command(d, t.speed.v_turn, approach, d_ti))
     return min(caps) if caps else NO_CAP
 
   def _held(self) -> _Track | None:

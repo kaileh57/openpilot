@@ -1,10 +1,16 @@
 """NavSpeed and the planner seam (plan 5.8, 5.9, WP10: U13, U14).
 
 Most tests inject intent straight into NavSpeed's own reader (`SubMaster.update_msgs`) on a fake clock, so freshness and
-dead reckoning are exact. Two tests publish through msgq to check the wiring. The planner tests drive the real
+dead reckoning are exact. Three tests publish through msgq to check the wiring. The planner tests drive the real
 LongitudinalPlanner with the hunks applied, fed plain dicts as the longitudinal maneuver suite does.
+
+NavSpeed catches every exception (a plannerd crash disengages openpilot), so the tripwires below (NoSm, CarStateOnly)
+cannot fail a test by raising: every test that uses one also asserts that NavSpeed recorded no fault.
 """
+import math
 import time
+from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -23,6 +29,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPl
 from openpilot.selfdrive.controls.radard import KalmanParams, Track
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.test.longitudinal_maneuvers.maneuver import Maneuver
+from openpilot.turnpilot import nav_speed
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import ET
@@ -30,11 +37,16 @@ from openpilot.turnpilot.events import NAVD_STOPPED, STOPPED_MID_TURN, TP_ALERTS
 from openpilot.turnpilot.intent import INTENT_VERSION, NO_CAP, TP_INTENT
 from openpilot.turnpilot.nav import tuning
 from openpilot.turnpilot.nav.speed_model import command
-from openpilot.turnpilot.nav_speed import HANDBACK_FRAMES, NavSpeed
+from openpilot.turnpilot.nav_speed import (ANNOUNCE_MAX_S, HANDBACK_FRAMES, MANAGER_FRESH_S, NOT_RUNNING_S, RECOVER_FRAMES, SHOWN_S,
+                                           SILENT_S, NavdWatch, NavSpeed)
+from openpilot.turnpilot.tests.test_events import Selfdrive
 
 LPS = custom.LongitudinalPlanSP.LongitudinalPlanSource
 MpcSource = log.LongitudinalPlan.LongitudinalPlanSource
 EventNameSP = custom.OnroadEventSP.EventName
+EventName = log.OnroadEvent.EventName
+AudibleAlertSP = custom.SelfdriveStateSP.AudibleAlert
+SHOWN = {EventNameSP.tpNavHandback: 'tpNavHandback/permanent', EventNameSP.tpNavTakeControl: 'tpNavTakeControl/warning'}
 HANDBACK, TAKE_CONTROL = EventNameSP.tpNavHandback, EventNameSP.tpNavTakeControl
 PROFILE = tuning.load(tuning.PROVISIONAL)
 APPROACH, D_TI = PROFILE.approach, PROFILE.turn.d_ti_m
@@ -72,6 +84,23 @@ def inject(nav: NavSpeed, msg, t: float) -> None:
   nav.reader.sm.update_msgs(t, [msg])
 
 
+def selfdrive_state(alert_type: str = ''):
+  """A received selfdriveState whose current alert is `alert_type` ('' for none)."""
+  msg = messaging.new_message('selfdriveState', valid=True)
+  msg.selfdriveState.alertType = alert_type
+  return messaging.log_from_bytes(msg.to_bytes())
+
+
+def manager_state(navd: tuple[bool, bool] | None, exit_code: int = 0):
+  """A received managerState listing plannerd and modeld running, and navd as (shouldBeRunning, running) unless None."""
+  procs = [('plannerd', True, True), ('modeld', True, True)] + ([('navd', *navd)] if navd is not None else [])
+  msg = messaging.new_message('managerState', valid=True)
+  for proc, (name, should, running) in zip(msg.managerState.init('processes', len(procs)), procs, strict=True):
+    proc.name, proc.shouldBeRunning, proc.running = name, should, running
+    proc.exitCode = exit_code if name == 'navd' and not running else 0
+  return messaging.log_from_bytes(msg.to_bytes())
+
+
 class NoSm:
   """The planner's sm when NavSpeed must read nothing from it."""
   def __getitem__(self, service):
@@ -79,8 +108,11 @@ class NoSm:
 
 
 def reading_nothing(nav: NavSpeed):
-  """Hand nav.update a NoSm in place of the planner's sm."""
-  return mock.patch.object(nav, 'update', side_effect=lambda _, events: NavSpeed.update(nav, NoSm(), events))
+  """Hand nav.update a NoSm in place of the planner's sm, and fail at once if NavSpeed caught a fault (a NoSm read)."""
+  def update(_, events):
+    NavSpeed.update(nav, NoSm(), events)
+    assert nav.faults == 0, "NavSpeed faulted (it read the planner's sm?)"
+  return mock.patch.object(nav, 'update', side_effect=update)
 
 
 class CarStateOnly:
@@ -103,17 +135,26 @@ class CarStateOnly:
 
 
 class Bench:
-  """NavSpeed on a fake clock at the planner's 20 Hz, with intent injected into its own reader."""
-  def __init__(self, long_control: bool = True) -> None:
+  """NavSpeed on a fake clock at the planner's 20 Hz, with intent and managerState injected into its own readers. Every
+  step asserts that NavSpeed recorded no fault, unless the test expects one."""
+  def __init__(self, long_control: bool = True, faults: int = 0) -> None:
     self.nav = NavSpeed(toyota_params(long_control)[0])
     self.t = 1000.
+    self.faults = faults
 
   def send(self, msg) -> None:
     inject(self.nav, msg, self.t - RECV_OFFSET)
 
+  def send_manager(self, msg) -> None:
+    self.nav.watch.sm.update_msgs(self.t - RECV_OFFSET, [msg])
+
+  def send_selfdrive(self, alert_type: str = '') -> None:
+    self.nav.echo.sm.update_msgs(self.t - RECV_OFFSET, [selfdrive_state(alert_type)])
+
   def step(self, v: float = 0., sm=None) -> list[int]:
     events = EventsSP()
     self.nav.update({'carState': car.CarState(vEgo=v)} if sm is None else sm, events, self.t)
+    assert self.nav.faults == self.faults, f"NavSpeed recorded {self.nav.faults} faults"
     self.t += DT_MDL
     return list(events.names)
 
@@ -232,6 +273,7 @@ class TestPlannerSeam(OpenpilotTestCase):
     self.assertEqual(planner.source, LPS.turnPilot)
     self.assertEqual((v, a), (3.25, -0.37))
     self.assertEqual(planner.tp_a_cruise_min, CLIP)
+    self.assertEqual(planner.nav_speed.faults, 0)
 
   def test_no_intent_identical_to_stock(self):
     """No intent, and idle navd (fresh intent with no cap), leave every planner output as stock computes it.
@@ -240,10 +282,14 @@ class TestPlannerSeam(OpenpilotTestCase):
     clip at 0 (stock's clip is negative, so min() leaves it), raises no event and reads nothing from sm. A planner fed
     idle intent must then match it frame for frame."""
     for seed in range(3):
-      bare, idle, uncapped = self.planner(10.), self.planner(10.), self.planner(10.)
+      bare, idle, uncapped, navd_off = self.planner(10.), self.planner(10.), self.planner(10.), self.planner(10.)
       with reading_nothing(bare.nav_speed):
-        for sm in random_frames(seed, 600):
+        for k, sm in enumerate(random_frames(seed, 600)):
           bare.update(sm)
+          if k % 10 == 0:  # NavigationEnabled off: the manager lists navd as not meant to run
+            navd_off.nav_speed.watch.sm.update_msgs(time.monotonic(), [manager_state((False, False))])
+          navd_off.update(sm)
+          self.assertEqual(planner_state(navd_off), planner_state(bare))
           feed(idle, intent(state='idle'))
           idle.update(sm)
           feed(uncapped, intent(state='active', phase='armed', maneuverDistance=400., vTarget=60.))
@@ -253,6 +299,7 @@ class TestPlannerSeam(OpenpilotTestCase):
           self.assertFalse(set(bare.events_sp.names) & TP_ALERTS.keys())
           self.assertEqual(planner_state(idle), planner_state(bare))
           self.assertEqual(planner_state(uncapped), planner_state(bare))
+      self.assertEqual([p.nav_speed.faults for p in (bare, idle, uncapped, navd_off)], [0, 0, 0, 0])
 
   def test_partial_sm_dict(self):
     bench = Bench()
@@ -275,6 +322,7 @@ class TestPlannerSeam(OpenpilotTestCase):
       feed(planner, committed(20.))
       planner.update(maneuver._make_messages(i))
     self.assertEqual(planner.source, LPS.turnPilot)
+    self.assertEqual(planner.nav_speed.faults, 0)
 
 
 class TestNavSpeed(OpenpilotTestCase):
@@ -294,6 +342,7 @@ class TestNavSpeed(OpenpilotTestCase):
         time.sleep(0.002)
       events = EventsSP()
       nav.update(NoSm(), events)
+      self.assertEqual(nav.faults, 0)
       self.assertEqual(sorted(events.names), sorted(texts))
       alerts = events.create_alerts([ET.PERMANENT, ET.WARNING], [None, None, NoSm(), False, 0, 'standard'])
       self.assertEqual({a.alert_type.split('/')[0]: (a.alert_text_1, a.alert_text_2) for a in alerts},
@@ -451,6 +500,436 @@ class TestNavSpeed(OpenpilotTestCase):
     self.assertEqual(bench.nav.v_target, NO_CAP)
 
 
+class Boom(Exception):
+  """The injected fault."""
+
+
+class Raising:
+  """A value whose truth, float value and equality each call `boom`, which raises."""
+  def __init__(self, boom) -> None:
+    self.boom = boom
+
+  def __bool__(self):
+    return self.boom()
+
+  def __float__(self):
+    return self.boom()
+
+  def __eq__(self, other):
+    return self.boom()
+
+  __hash__ = None  # type: ignore[assignment]
+
+
+def raising_after(original, boom, calls: set[int]):
+  """`original`, except that the calls numbered in `calls` (from 1) go to `boom`, which raises."""
+  count = [0]
+  def call(*args, **kwargs):
+    count[0] += 1
+    return boom(*args, **kwargs) if count[0] in calls else original(*args, **kwargs)
+  return call
+
+
+# Faults that start at construction (patched while the planner is built), and ones patched on a built planner's NavSpeed.
+# Each value: (patch, first frame that lists the handback, a maneuver committed when the fault starts).
+INIT_FAULTS = {
+  'init: turn timing profile': (lambda boom: mock.patch.object(nav_speed.tuning, 'load', boom), 0, False),
+  'init: intent reader': (lambda boom: mock.patch.object(nav_speed, 'IntentReader', boom), 0, False),
+  'init: managerState reader': (lambda boom: mock.patch.object(nav_speed, 'NavdWatch', boom), 0, False),
+}
+RUNTIME_FAULTS = {
+  'update: intent reader': (lambda nav, boom: mock.patch.object(nav.reader, 'update', boom), 0, False),
+  'update: intent age': (lambda nav, boom: mock.patch.object(nav.reader, 'get', boom), 0, False),
+  'update: managerState reader': (lambda nav, boom: mock.patch.object(nav.watch, 'update', boom), 0, False),
+  # _follow has committed the maneuver when the relay raises
+  'update: event relay': (lambda nav, boom: mock.patch.object(nav_speed, 'TP_ALERTS', SimpleNamespace(keys=boom)), 0, True),
+  # update ran clean; the accessors raise after it, so the handback is listed from the next frame
+  'v_target: long control flag': (lambda nav, boom: mock.patch.object(nav, 'long_control', Raising(boom)), 1, True),
+  'v_target: turn timing profile': (lambda nav, boom: mock.patch.object(nav, 'profile', SimpleNamespace(
+    intent=PROFILE.intent, approach=SimpleNamespace(a_cruise_min_mps2=Raising(boom)))), 1, True),
+}
+
+
+class TestFaults(OpenpilotTestCase):
+  """No exception in NavSpeed reaches plannerd (a plannerd crash disengages openpilot). Each entry point falls back to stock
+  outputs (v_target NO_CAP, a_cruise_min 0) and is loud: one cloudlog.exception and one tpNavHandback per episode."""
+
+  def setup_method(self):
+    patcher = mock.patch.object(nav_speed, 'cloudlog')
+    self.log = patcher.start()
+    self.addCleanup(patcher.stop)
+
+  def planner(self, v0: float = 10.) -> LongitudinalPlanner:
+    return LongitudinalPlanner(*toyota_params(), init_v=v0)
+
+  def assert_stock_from_start(self, name: str, build, first: int, take_control: bool) -> None:
+    """The faulting planner, fed a committed turn whose cap binds on most frames, gives exactly what a planner without
+    intent gives on every frame, apart from the handback (and take-control alert) on HANDBACK_FRAMES frames."""
+    boom = mock.Mock(side_effect=Boom(name))
+    self.log.reset_mock()
+    with ExitStack() as stack:
+      faulty = build(stack, boom)
+      bare = self.planner()
+      for k, sm in enumerate(random_frames(7, 300)):
+        if faulty.nav_speed.reader is not None:  # an init fault can leave NavSpeed without one
+          feed(faulty, committed(20.))
+        faulty.update(sm)  # never raises
+        bare.update(sm)
+        self.assertEqual(planner_state(faulty)[:-1], planner_state(bare)[:-1], (name, k))
+        self.assertEqual(faulty.nav_speed.v_target, NO_CAP)
+        self.assertNotEqual(faulty.source, LPS.turnPilot)
+        self.assertEqual(faulty.tp_a_cruise_min, 0.)
+        listed = first <= k < first + HANDBACK_FRAMES
+        expected = ([HANDBACK] if listed else []) + ([TAKE_CONTROL] if listed and take_control else [])
+        self.assertEqual(list(faulty.events_sp.names), sorted(expected), (name, k))
+        self.assertEqual(list(bare.events_sp.names), [])
+    self.assertTrue(boom.called, name)
+    self.assertEqual(faulty.nav_speed.faults, 1, name)  # the fault recurs every frame: one episode
+    self.assertTrue(faulty.nav_speed.faulted)
+    self.assertEqual(self.log.exception.call_count, 1, name)
+
+  def test_fault_at_every_entry_point_gives_stock_outputs(self):
+    for name, (patch, first, take_control) in INIT_FAULTS.items():
+      with self.subTest(name):
+        def build(stack, boom, patch=patch):
+          with patch(boom):
+            return self.planner()
+        self.assert_stock_from_start(name, build, first, take_control)
+    for name, (patch, first, take_control) in RUNTIME_FAULTS.items():
+      with self.subTest(name):
+        def build(stack, boom, patch=patch):
+          planner = self.planner()
+          stack.enter_context(patch(planner.nav_speed, boom))
+          return planner
+        self.assert_stock_from_start(name, build, first, take_control)
+
+  def test_a_cruise_min_fault(self):
+    """a_cruise_min runs after the cap has reached this frame's plan: that frame keeps stock's clip, later ones are stock."""
+    planner = self.planner(15.)
+    boom = mock.Mock(side_effect=Boom('a_cruise_min'))
+    sources = []
+    with mock.patch.object(nav_speed, 'LongitudinalPlanSource', SimpleNamespace(turnPilot=Raising(boom))):
+      for _ in range(40):
+        feed(planner, committed(20.))
+        planner.update(planner_sm(15., 15.))
+        sources.append((planner.source, planner.tp_a_cruise_min, HANDBACK in planner.events_sp.names))
+    self.assertTrue(boom.called)
+    self.assertEqual(sources[0], (LPS.turnPilot, 0., False))  # the cap bound before the clip was read; the clip failed closed
+    self.assertTrue(all(src != LPS.turnPilot and clip == 0. for src, clip, _ in sources[1:]))
+    self.assertEqual([k for k, (_, _, handback) in enumerate(sources) if handback], [1, 2, 3])
+    self.assertEqual((planner.nav_speed.faults, self.log.exception.call_count), (1, 1))
+
+  def test_transient_fault_hands_back_once_and_recovers(self):
+    planner = self.planner(15.)
+    nav = planner.nav_speed
+    boom = mock.Mock(side_effect=Boom('one frame'))
+    rows = []
+    with mock.patch.object(nav.reader, 'get', raising_after(nav.reader.get, boom, {30})):
+      for _ in range(100):
+        feed(planner, committed(20.))
+        planner.update(planner_sm(15., 15.))
+        rows.append((planner.source, planner.tp_a_cruise_min, tuple(planner.events_sp.names)))
+    self.assertEqual(boom.call_count, 1)
+    bound = [k for k, (src, _, _) in enumerate(rows) if src == LPS.turnPilot]
+    stock = [k for k in range(len(rows)) if k not in bound]
+    self.assertEqual(stock, list(range(29, 29 + RECOVER_FRAMES)))  # the 30th update raised; RECOVER_FRAMES clean ones end it
+    self.assertTrue(all(rows[k][1] == 0. for k in stock) and all(rows[k][1] == CLIP for k in bound))
+    self.assertEqual([k for k, r in enumerate(rows) if HANDBACK in r[2]], [29, 30, 31])
+    self.assertEqual([k for k, r in enumerate(rows) if TAKE_CONTROL in r[2]], [29, 30, 31])  # the committed turn lost its cap
+    self.assertEqual((nav.faults, nav.faulted, self.log.exception.call_count), (1, False, 1))
+    self.log.event.assert_any_call('turnpilot.nav_speed_recovered', faults=1)
+
+  def test_recurring_fault_is_one_episode(self):
+    planner = self.planner(15.)
+    nav = planner.nav_speed
+    boom = mock.Mock(side_effect=Boom('every other frame'))
+    rows = []
+    with mock.patch.object(nav.reader, 'get', raising_after(nav.reader.get, boom, set(range(11, 111, 2)))):
+      for _ in range(160):
+        feed(planner, committed(20.))
+        planner.update(planner_sm(15., 15.))
+        rows.append((planner.source, HANDBACK in planner.events_sp.names))
+    self.assertEqual(boom.call_count, 50)
+    self.assertEqual([k for k, (_, h) in enumerate(rows) if h], [10, 11, 12])
+    last_fault = 108  # the update of frame k makes call k + 1
+    self.assertTrue(all(src == LPS.turnPilot for src, _ in rows[:10]))
+    self.assertTrue(all(src != LPS.turnPilot for src, _ in rows[10:last_fault + RECOVER_FRAMES]))
+    self.assertTrue(all(src == LPS.turnPilot for src, _ in rows[last_fault + RECOVER_FRAMES:]))
+    self.assertEqual((nav.faults, self.log.exception.call_count), (1, 1))
+
+  def test_fault_after_a_stop_hands_back_once(self):
+    """navd stopped mid-turn, then dead reckoning raises: the stop's handback is the only one, the take-control alert
+    stays up, and the cap is gone."""
+    bench = Bench()
+    boom = mock.Mock(side_effect=Boom('dead reckoning'))
+    bench.send(committed(12.))
+    bench.step(4.)
+    bench.send(committed(11.8, fault=True))
+    bench.faults = 1
+    with mock.patch.object(nav_speed, 'command', boom):
+      frames = [bench.step(4.) for _ in range(10)]
+    self.assertTrue(boom.called)
+    self.assertEqual(sum(HANDBACK in f for f in frames), HANDBACK_FRAMES)
+    self.assertTrue(all(TAKE_CONTROL in f for f in frames))
+    self.assertEqual(bench.nav.v_target, NO_CAP)
+    self.assertEqual(self.log.exception.call_count, 1)
+
+  def test_failure_inside_the_fault_handler_is_contained(self):
+    planner = self.planner()
+    self.log.exception.side_effect = Boom('log')
+    with mock.patch.object(planner.nav_speed.reader, 'get', mock.Mock(side_effect=Boom('get'))):
+      for _ in range(5):
+        feed(planner, committed(20.))
+        planner.update(planner_sm(10., 15.))
+    self.assertNotEqual(planner.source, LPS.turnPilot)
+    events = mock.Mock(names=[], add=mock.Mock(side_effect=Boom('add')))
+    planner.nav_speed.update({'carState': car.CarState(vEgo=5.)}, events)  # events_sp.add raising is contained too
+
+
+class TestNavdWatch(OpenpilotTestCase):
+  """K11: navd that never published since plannerd started is loud when managerState shows it crashed or hung, and
+  inert otherwise (no managerState, navd not listed, navd not meant to run, managerState stale)."""
+
+  def setup_method(self):
+    patcher = mock.patch.object(nav_speed, 'cloudlog')
+    self.log = patcher.start()
+    self.addCleanup(patcher.stop)
+
+  def run_manager(self, bench: Bench, seconds: float, navd: tuple[bool, bool] | None, exit_code: int = 0,
+                  intent_msg=None, manager_until: float = math.inf) -> list[tuple[float, list[int]]]:
+    """Steps at 20 Hz for `seconds`, with managerState at 2 Hz (until `manager_until` s) and, if given, intent every frame."""
+    out = []
+    t0 = bench.t
+    for k in range(round(seconds / DT_MDL)):
+      if k % 10 == 0 and bench.t - t0 < manager_until:
+        bench.send_manager(manager_state(navd, exit_code))
+      if intent_msg is not None:
+        bench.send(intent_msg)
+      out.append((bench.t - t0, bench.step()))
+    return out
+
+  def handbacks(self, frames) -> list[float]:
+    return [t for t, events in frames if HANDBACK in events]
+
+  def test_crashed_navd_hands_back_once(self):
+    bench = Bench()
+    frames = self.run_manager(bench, 10., (True, False), exit_code=1)
+    times = self.handbacks(frames)
+    self.assertEqual(len(times), HANDBACK_FRAMES)
+    self.assertGreaterEqual(times[0], NOT_RUNNING_S - 1e-6)
+    self.assertLess(times[0], NOT_RUNNING_S + DT_MDL)
+    self.assertEqual(bench.nav.v_target, NO_CAP)
+    self.assertFalse(any(TAKE_CONTROL in events for _, events in frames))
+    self.log.event.assert_any_call('turnpilot.navd_stopped', cause='notRunning', fault_cause='', exit_code=1, committed=None)
+
+  def test_navd_that_never_publishes_hands_back_once(self):
+    bench = Bench()
+    times = self.handbacks(self.run_manager(bench, SILENT_S + 5., (True, True)))
+    self.assertEqual(len(times), HANDBACK_FRAMES)
+    self.assertGreaterEqual(times[0], SILENT_S - 1e-6)
+    self.assertLess(times[0], SILENT_S + DT_MDL)
+    self.log.event.assert_any_call('turnpilot.navd_stopped', cause='silent', fault_cause='', exit_code=0, committed=None)
+
+  def test_inert_cases(self):
+    cases = {
+      'no managerState': {'navd': None, 'manager_until': 0.},
+      'navd not listed': {'navd': None},
+      'navd not meant to run (NavigationEnabled off)': {'navd': (False, False)},
+      'one stale managerState': {'navd': (True, False), 'manager_until': DT_MDL},
+      'navd running and publishing': {'navd': (True, True), 'intent_msg': intent(state='idle')},
+    }
+    for name, kwargs in cases.items():
+      with self.subTest(name):
+        bench = Bench()
+        frames = self.run_manager(bench, SILENT_S + 5., **kwargs)
+        self.assertEqual([events for _, events in frames if events], [], name)
+        self.assertEqual(bench.nav.v_target, NO_CAP)
+
+  def test_crash_after_publishing_hands_back_once(self):
+    """Intent goes stale first (the existing stop), then managerState shows navd dead: still one handback."""
+    bench = Bench()
+    frames = self.run_manager(bench, 2., (True, True), intent_msg=intent(state='idle'))
+    frames += self.run_manager(bench, 10., (True, False), exit_code=1)
+    self.assertEqual(len(self.handbacks(frames)), HANDBACK_FRAMES)
+
+  def test_watch_alone(self):
+    watch = NavdWatch()
+    t = 50.
+    self.assertIsNone(watch.update(t))
+    watch.sm.update_msgs(t, [manager_state((True, False), exit_code=-11)])
+    self.assertIsNone(watch.update(t))
+    for k in range(1, 5):
+      watch.sm.update_msgs(t + 0.5 * k, [manager_state((True, False), exit_code=-11)])
+      self.assertEqual(watch.update(t + 0.5 * k), 'notRunning' if 0.5 * k >= NOT_RUNNING_S else None)
+    self.assertEqual(watch.exit_code, -11)
+    self.assertIsNone(watch.update(t + 2. + MANAGER_FRESH_S + 0.1))  # stale: says nothing
+
+  def test_planner_reads_manager_state_over_msgq(self):
+    pm = messaging.PubMaster(['managerState'])  # before the planner's reader
+    planner = LongitudinalPlanner(*toyota_params(), init_v=12.)
+    data = manager_state((True, False), exit_code=1).as_builder().to_bytes()
+    deadline = time.monotonic() + 3.
+    with mock.patch.object(nav_speed, 'NOT_RUNNING_S', 0.2):
+      while HANDBACK not in planner.events_sp.names:
+        pm.send('managerState', data)
+        planner.update(planner_sm(12., 15.))
+        self.assertNotEqual(planner.source, LPS.turnPilot)
+        self.assertEqual(planner.tp_a_cruise_min, 0.)
+        self.assertLess(time.monotonic(), deadline, "the planner never handed back")
+        time.sleep(0.01)
+    self.assertEqual(planner.nav_speed.faults, 0)
+
+
+class TestAnnouncements(OpenpilotTestCase):
+  """NavSpeed's own alerts are listed until selfdrived has shown them for SHOWN_S, waiting at most ANNOUNCE_MAX_S to be
+  shown: selfdrived drops plannerd's events until it initializes, and its startup alert outranks every TurnPilot alert."""
+
+  def setup_method(self):
+    patcher = mock.patch.object(nav_speed, 'cloudlog')
+    self.log = patcher.start()
+    self.addCleanup(patcher.stop)
+
+  def assert_held(self, listed: list[int], shown_at: int) -> None:
+    """Listed on every frame from the first, until SHOWN_S after selfdrived first showed it (frame shown_at)."""
+    self.assertEqual(listed, list(range(len(listed))))
+    self.assertAlmostEqual((len(listed) - shown_at) * DT_MDL, SHOWN_S, delta=1.01 * DT_MDL)
+
+  def listed(self, bench: Bench, frames: int, shown_at: int | None = None, intent_at: int | None = None) -> list[int]:
+    """Frames listing the handback; selfdriveState shows nothing, then (from shown_at) the handback."""
+    out = []
+    for k in range(frames):
+      bench.send_selfdrive(SHOWN[HANDBACK] if shown_at is not None and k >= shown_at else '')
+      if intent_at is not None and k >= intent_at:
+        bench.send(intent(state='idle'))
+      if HANDBACK in bench.step():
+        out.append(k)
+    return out
+
+  def test_held_until_shown(self):
+    bench = Bench()
+    bench.send(intent(state='idle'))
+    bench.step()
+    bench.t += 1.  # navd stops
+    self.assert_held(self.listed(bench, 200, shown_at=60), 60)
+    self.assertFalse(any(c.args[0] == 'turnpilot.announcement_not_shown' for c in self.log.event.call_args_list))
+
+  def test_never_shown_stops_after_the_bound(self):
+    bench = Bench()
+    bench.send(intent(state='idle'))
+    bench.step()
+    bench.t += 1.
+    listed = self.listed(bench, round((ANNOUNCE_MAX_S + 5.) / DT_MDL))
+    self.assertEqual(listed, list(range(len(listed))))
+    self.assertAlmostEqual(len(listed) * DT_MDL, ANNOUNCE_MAX_S, delta=2 * DT_MDL)
+    self.log.event.assert_any_call('turnpilot.announcement_not_shown', event='tpNavHandback', frames=len(listed), error=True)
+
+  def test_fresh_intent_withdraws_an_unshown_stop(self):
+    bench = Bench()
+    bench.send(intent(state='idle'))
+    bench.step()
+    bench.t += 1.
+    self.assertEqual(self.listed(bench, 100, intent_at=40), list(range(40)))
+
+  def test_fault_alerts_are_held_too(self):
+    bench = Bench()
+    bench.send(committed(30.))
+    bench.send_selfdrive()
+    bench.step(8.)
+    bench.faults = 1
+    frames = []
+    with mock.patch.object(bench.nav.reader, 'get', mock.Mock(side_effect=Boom('get'))):
+      for k in range(200):
+        bench.send_selfdrive(SHOWN[TAKE_CONTROL] if k >= 50 else SHOWN[HANDBACK] if k >= 30 else '')
+        frames.append(bench.step(8.))
+    self.assert_held([k for k, f in enumerate(frames) if HANDBACK in f], 30)
+    self.assert_held([k for k, f in enumerate(frames) if TAKE_CONTROL in f], 50)
+
+  def test_echo_failures_degrade_to_three_frames(self):
+    """A failing echo is dropped and logged, never a fault: NavSpeed's alerts are then listed for HANDBACK_FRAMES frames,
+    and its outputs are untouched."""
+    cases = {
+      'init': lambda: mock.patch.object(nav_speed, 'AlertEcho', mock.Mock(side_effect=Boom('echo'))),
+      'update': lambda: mock.patch.object(nav_speed.AlertEcho, 'update', mock.Mock(side_effect=Boom('echo'))),
+      'seen': lambda: mock.patch.object(nav_speed.AlertEcho, 'seen', property(lambda _: Raising(mock.Mock(side_effect=Boom('echo'))))),
+      'showing': lambda: mock.patch.object(nav_speed.AlertEcho, 'showing', mock.Mock(side_effect=Boom('echo'))),
+      'showing returns junk': lambda: mock.patch.object(nav_speed.AlertEcho, 'showing', mock.Mock(return_value=Raising(mock.Mock(side_effect=Boom('echo'))))),
+    }
+    for name, patch in cases.items():
+      with self.subTest(name), patch():
+        self.log.reset_mock()
+        bench = Bench()
+        bench.send(committed(30.))
+        if bench.nav.echo is not None:
+          bench.send_selfdrive()
+        bench.step(8.)
+        bench.t += 1.  # navd stops mid-maneuver: the cap is kept, the handback listed
+        frames, caps = [], []
+        for _ in range(100):
+          frames.append(bench.step(8.))
+          caps.append(bench.nav.v_target)
+        self.assertEqual([k for k, f in enumerate(frames) if HANDBACK in f], list(range(HANDBACK_FRAMES)))
+        self.assertIsNone(bench.nav.echo)
+        self.assertLess(max(caps[:20]), NO_CAP)  # the committed cap is kept until 10 m past the vertex
+        self.assertEqual(bench.nav.faults, 0)
+        self.assertEqual(self.log.exception.call_count, 1, name)
+        self.assertIn('alert echo', self.log.exception.call_args.args[0])
+
+  def drive_start(self, bench: Bench, manager: tuple[bool, bool] | None, echo: bool = True) -> dict:
+    """Plannerd's NavSpeed (20 Hz) and the real selfdrived (100 Hz) for the first 15 s of a drive: selfdrived initializes
+    3 s in, and its 5 s startup alert is up from the start. NavSpeed's events reach selfdrived through
+    longitudinalPlanSP, and selfdrived's current alert reaches NavSpeed through selfdriveState (unless echo is False)."""
+    if not echo:
+      bench.nav.echo = None
+    with mock.patch.object(tp_events, '_view', None):
+      car_ = Selfdrive(self)
+      car_.sd.initialized = False
+      car_.sd.startup_event = EventName.startup
+      alert_type, current, sounds, listed = '', [], [], []
+      for k in range(1500):
+        if k == 300:
+          car_.sd.initialized = True
+        if k % 5 == 0:  # a plannerd frame
+          if manager is not None and k % 50 == 0:
+            bench.send_manager(manager_state(manager, exit_code=1))
+          if echo:
+            bench.send_selfdrive(alert_type)
+          events = bench.step()
+          listed.append(HANDBACK in events)
+          car_.raise_tp(tuple(events))
+        ss = car_.step()
+        alert_type = ss.alertType
+        current.append(alert_type)
+        sounds.append(ss.alertSound.raw == AudibleAlertSP.tpHandback)
+    chimes = sum(now and not before for before, now in zip([False, *sounds], sounds, strict=False))
+    shown = [k for k, a in enumerate(current) if a == SHOWN[HANDBACK]]
+    return {'shown': shown, 'chimes': chimes, 'listed': [k for k, x in enumerate(listed) if x], 'startup': current[0]}
+
+  def test_handback_at_drive_start_reaches_the_driver(self):
+    cases = {
+      'navd crashed before plannerd started (K11)': lambda: (Bench(), (True, False)),
+      'fault building NavSpeed': lambda: (self.faulty_bench(), None),
+    }
+    for name, build in cases.items():
+      with self.subTest(name):
+        bench, manager = build()
+        r = self.drive_start(bench, manager)
+        self.assertEqual(r['startup'], 'startup/permanent')
+        self.assertTrue(r['shown'], name)
+        self.assertGreater(r['shown'][0], 500)  # after the startup alert
+        self.assertEqual(r['chimes'], 1, name)
+        self.assertGreaterEqual(len(r['shown']) * 0.01, SHOWN_S - 0.1)  # on screen for its full duration
+        self.assertLess(r['listed'][-1] * 5, r['shown'][0] + (SHOWN_S + 0.1) * 100)
+
+    with self.subTest('control: listed for HANDBACK_FRAMES frames only, as without selfdriveState'):
+      r = self.drive_start(Bench(), (True, False), echo=False)
+      self.assertEqual(len(r['listed']), HANDBACK_FRAMES)
+      self.assertEqual((r['shown'], r['chimes']), ([], 0))  # under the startup alert: never shown
+
+  def faulty_bench(self) -> Bench:
+    with mock.patch.object(nav_speed.tuning, 'load', mock.Mock(side_effect=Boom('profile'))):
+      return Bench(faults=1)
+
+
 class TestApproach(OpenpilotTestCase):
   def run_approach(self, v0: float, v_turn: float, lag: float = 0.3) -> dict:
     """The real planner (U13, U14) on a point-mass car with a first-order actuator lag, no lead and a non-binding e2e
@@ -471,7 +950,7 @@ class TestApproach(OpenpilotTestCase):
       d -= (v + v_next) / 2 * DT_MDL
       v = v_next
     onset = next(row[0] for row in rows if row[2] < -0.05)
-    return {'v_turn_in': v, 'onset': onset, 'rows': rows,
+    return {'v_turn_in': v, 'onset': onset, 'rows': rows, 'faults': planner.nav_speed.faults,
             'peak_decel': -min(row[2] for row in rows if row[0] <= onset)}
 
   def test_approach_achieved_speed(self):
@@ -483,6 +962,7 @@ class TestApproach(OpenpilotTestCase):
           self.assertGreater(r['v_turn_in'], v_turn - APPROACH.command_floor_mps)
           self.assertGreaterEqual(min(row[3] for row in r['rows']), CLIP)  # planner accel on every frame
           self.assertGreaterEqual(min(row[2] for row in r['rows']), CLIP)  # achieved accel
+          self.assertEqual(r['faults'], 0)
           self.assertLessEqual(r['peak_decel'], 1.1)
           if v0 == 15.6:
             self.assertLessEqual(r['onset'], 145.)
@@ -503,3 +983,4 @@ class TestApproach(OpenpilotTestCase):
       self.assertLess(time.monotonic(), deadline, "the planner never took the intent")
       time.sleep(0.002)
     self.assertEqual(planner.output_v_target, 6.5)
+    self.assertEqual(planner.nav_speed.faults, 0)

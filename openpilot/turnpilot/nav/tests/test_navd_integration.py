@@ -10,6 +10,7 @@ test_executor's simulated model and car answer navd's pulses and clears and foll
 """
 import copy
 import functools
+import itertools
 import json
 import math
 import os
@@ -31,7 +32,8 @@ from openpilot.sunnypilot.selfdrive.locationd.gps_fuser import GpsFuser
 from openpilot.tools.turnpilot.track_to_doc import build as track_doc
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.turnpilot import desire, modeld_hooks
-from openpilot.turnpilot.intent import INTENT_VERSION, NO_CAP, TP_INTENT
+from openpilot.turnpilot.events import ALERT_DURATION
+from openpilot.turnpilot.intent import INTENT_VERSION, NO_CAP, TP_INTENT, IntentReader
 from openpilot.turnpilot.nav import navd as navd_module
 from openpilot.turnpilot.nav.executor import CHIME_GAP_S, DEFAULT_Q, PRIUS, Executor
 from openpilot.turnpilot.nav.link import ROUTE_KEY
@@ -39,7 +41,7 @@ from openpilot.turnpilot.nav.navd import (CAR_PARAMS_KEY, CAR_PARAMS_WAIT_S, CLE
                                           LANE_TIMER_KEY, MAP_STOPPED, MAPSD, MODEL_CHANGED, MODEL_STATUS_KEY, NO_SPEED_CONTROL,
                                           RHD_KEY, START_WAIT_S, WIND_HOLD_S, SUBSCRIBES, UNCALIBRATED, UNKNOWN_LAYOUT, Car,
                                           NavD, degraded)
-from openpilot.turnpilot.nav.outputs import EVENT_IDS, Counters, Guidance
+from openpilot.turnpilot.nav.outputs import CHIME_MARGIN_S, EVENT_IDS, Counters, Guidance
 from openpilot.turnpilot.nav.position import Progress
 from openpilot.turnpilot.nav.resume import RES_TEXT
 from openpilot.turnpilot.nav.tests.test_executor import Sim, make_model, services
@@ -69,8 +71,10 @@ def car_params(long_control: bool = True, max_lateral_accel: float = PRIUS.max_l
   return cp.to_bytes()
 
 
-def model_status(layout: str = 'stock', q: int = DEFAULT_Q, applied: int | None = None, ok: bool | None = None) -> dict:
-  return {'layout': layout, 'q': q, 'big': False, 'clear_seq_applied': applied, 'clear_ok': ok, 'local_finish': False}
+def model_status(layout: str = 'stock', q: int = DEFAULT_Q, applied: int | None = None, ok: bool | None = None,
+                 baseline: int | None = None) -> dict:
+  return {'layout': layout, 'q': q, 'big': False, 'clear_seq_applied': applied, 'clear_ok': ok, 'local_finish': False,
+          'clear_seq_baseline': baseline}
 
 
 def event(name: str, t: float, body=None):
@@ -93,6 +97,29 @@ def manager_state(t: float, running: bool = True, should_run: bool = True):
 def inputs(t: float, v: float = 10., **kw) -> list:
   """Every executor input for one tick, from test_executor's services()."""
   return [event(name, t, body) for name, body in services(kw.pop('model', None) or make_model(v=max(v, 0.1)), v=v, **kw).items()]
+
+
+def listings(intents: list) -> dict[int, list[tuple[str, int, int]]]:
+  """Per event, (text1, first, last tick) of each run of one listing, in order. One intent per tick."""
+  out: dict[int, list[tuple[str, int, int]]] = {}
+  for k, intent in enumerate(intents):
+    for alert in intent.alerts:
+      runs = out.setdefault(alert.event, [])
+      if runs and runs[-1][0] == alert.text1 and runs[-1][2] == k - 1:
+        runs[-1] = (alert.text1, runs[-1][1], k)
+      else:
+        runs.append((alert.text1, k, k))
+  return out
+
+
+def assert_each_chimes(test: unittest.TestCase, intents: list) -> None:
+  """K9: selfdrived keeps one alert per event, on screen ALERT_DURATION from its start or while listed if longer, and
+  chimes only when alertSound changes. So each listing of an event starts CHIME_MARGIN_S after the one before has left the
+  screen, and none is cut by the next. Intents one tick (DT) apart."""
+  for event, runs in listings(intents).items():
+    for (_, first, last), (text, nxt, _) in itertools.pairwise(runs):
+      test.assertGreaterEqual(nxt * DT + 1e-6, max(first * DT + ALERT_DURATION, last * DT) + CHIME_MARGIN_S,
+                              f'{EVENT_NAMES[event]} {text!r} at tick {nxt} cuts the one listed at {first}-{last}')
 
 
 def rising(intents: list, text1: str) -> int:
@@ -362,6 +389,13 @@ class TestDemoDrive(unittest.TestCase):
         runs[key] = runs.get(key, 0) + 1
     self.assertGreaterEqual(shortest, 3)
 
+  def test_each_alert_chimes(self):
+    """K9: every skip, reroute, new route and prompt of the demo drive goes out on its own, after the one before it on its
+    event has left the screen."""
+    onroad = [intent for intent in self.intents if intent.state != 'idle' or intent.alerts][2:]
+    self.assertGreater(sum(len(runs) for runs in listings(onroad).values()), 10)
+    assert_each_chimes(self, self.intents[2:])  # the first two intents are the parked ticks, 0.5 s apart, with nothing listed
+
   def test_maneuver_events_logged(self):
     events = [kw for name, kw in self.run_['logged'] if name == 'turnpilot.maneuver']
     self.assertTrue({'pulse', 'done', 'skipped'} <= {e['what'] for e in events})
@@ -512,14 +546,15 @@ class TestClosedLoop(Case):
     seat.big = True
     sim.tick(2)
     rig.selfdrive = True
-    sim.tick(round(2 * CHIME_GAP_S / DT))
+    sim.tick(round(4 * CHIME_GAP_S / DT))  # navd's notice goes out after the executor's prompts, which go ahead of it (K9)
     self.assertIsNot(rig.navd.executor, built)
     self.assertEqual(rig.navd.executor.profile, rig.navd.profiles.profile)
     self.assertEqual(rising(rig.intents(), MODEL_CHANGED.text1), 1)
 
   def test_without_long_control(self):
     rig, _, sim = self.drive(long_control=False)
-    sim.tick(round((READY_S + 1.) / DT))
+    # a notice: after "Resuming route to ...", and after the executor's own prompts, which go ahead of it (K9)
+    sim.tick(round((READY_S + 10.) / DT))
     self.assertFalse(rig.navd.executor.long_control)
     self.assertEqual(rising(rig.intents(), NO_SPEED_CONTROL.text1), 1)
 
@@ -633,7 +668,7 @@ class TestCarFacts(Case):
     rig = self.rig()
     self.onroad_route(rig)
     self.assertTrue(rig.navd.stepped)
-    rig.run(3., lambda t: [m for m in inputs(t) if m.which() != 'modelV2'])
+    rig.run(6., lambda t: [m for m in inputs(t) if m.which() != 'modelV2'])  # the prompt event is busy for a while at the start
     self.assertTrue(rig.navd.stepped)  # the executor keeps stepping: a turn is never dropped
     self.assertEqual(rising(rig.intents(), degraded('modelV2').text1), 1)
 
@@ -651,15 +686,23 @@ class TestCarFacts(Case):
 
 class TestStartPrompts(Case):
   def test_simultaneous_prompts_all_listed(self):
-    """Prompts raised together at the start of a drive all go out, one after another, each once."""
+    """Prompts raised together at the start of a drive all go out, one after another, each once, and each chimes: each
+    prompt on one event takes about ALERT_DURATION + CHIME_MARGIN_S (K9). The executor's turn prompt, raised after navd's
+    notices, goes ahead of them, right after "Resuming route to destination"."""
     rig = self.rig(long_control=False, status=model_status(layout='unknown'))
     rig.t = CLOCK - 5.
     rig.send(route_doc('start'))
     rig.navd.tracker_factory = lambda doc, start_s: Seat(rig)
-    rig.run(10., lambda t: inputs(t) + [manager_state(t, running=False)])
-    intents = rig.intents()
+    start = len(rig.intents())
+    rig.run(16., lambda t: inputs(t) + [manager_state(t, running=False)])
+    intents = rig.intents()[start:]
     for alert in (NO_SPEED_CONTROL, CLEAR_UNSUPPORTED, MAP_STOPPED, UNCALIBRATED):
       self.assertEqual(rising(intents, alert.text1), 1, alert.text1)
+    prompts = [text for text, _, _ in listings(intents)[EVENT_IDS['tpNavPrompt']]]
+    self.assertEqual(prompts[0], 'Resuming route to destination')
+    self.assertTrue(prompts[1].endswith('turn ahead'), prompts)  # the executor's, raised last
+    self.assertEqual(len(prompts), 6)
+    assert_each_chimes(self, intents)
 
 
 # The model status poll
@@ -739,6 +782,32 @@ class TestModelStatus(Case):
     rig.params.put(MODEL_STATUS_KEY, model_status(applied=1, ok=True), block=True)
     rig.run(CLEAR_CONFIRM_S + 1.)
     self.assertEqual(rising(rig.intents(), CLEAR_UNSUPPORTED.text1), 0)
+
+  def test_clear_taken_as_baseline_is_quiet(self):
+    """K10: modeld restarted just after navd bumped clearSeq. The new desire helper took that clearSeq as its baseline, since
+    its fresh model holds no pulse of navd's, and reports it: no "Turn memory clear unsupported", and the baseline is logged."""
+    rig = self.stub_rig()
+    rig.run(1.)
+    rig.params.put(MODEL_STATUS_KEY, model_status(baseline=1), block=True)
+    rig.run(CLEAR_CONFIRM_S + 1.)
+    self.assertEqual(rig.intents()[-1].clearSeq, 1)
+    self.assertEqual(rising(rig.intents(), CLEAR_UNSUPPORTED.text1), 0)
+    self.assertEqual([kw['clear_seq'] for name, kw in rig.logged if name == 'turnpilot.clear_baseline'], [1])
+
+  def test_older_baseline_is_not_applied(self):
+    """A helper whose baseline predates the clear saw it published and did not apply it: that still prompts."""
+    rig = self.stub_rig()
+    rig.params.put(MODEL_STATUS_KEY, model_status(baseline=0), block=True)
+    rig.run(1. + CLEAR_CONFIRM_S + 1.)
+    self.assertEqual(rising(rig.intents(), CLEAR_UNSUPPORTED.text1), 1)
+
+  def test_report_after_the_deadline_prompts_once(self):
+    """The deadline stands: a report that lands after it does not take the prompt back, and adds no second one."""
+    rig = self.stub_rig()
+    rig.run(1. + CLEAR_CONFIRM_S + 1.)
+    rig.params.put(MODEL_STATUS_KEY, model_status(applied=1, ok=True, baseline=0), block=True)
+    rig.run(3.)
+    self.assertEqual(rising(rig.intents(), CLEAR_UNSUPPORTED.text1), 1)
 
 
 # mapsd
@@ -857,6 +926,73 @@ class TestCpu(unittest.TestCase):
         sent_plano = True
       frame += 1
       time.sleep(max(t0 + frame * DT - time.monotonic(), 0.))
+
+
+# Intent cadence (K7)
+
+AGE_CHILD = """
+import sys
+import openpilot.cereal.messaging as messaging
+from openpilot.common.params import Params
+from openpilot.turnpilot.nav import navd
+sm = messaging.SubMaster(list(navd.SUBSCRIBES))
+n = navd.NavD(sm, messaging.PubMaster(list(navd.PUBLISHES)), Params(), car=navd.Car())
+navd.run(n, sm, float(sys.argv[1]))
+print(n.onroad, n.link.state)
+n.close()
+"""
+AGE_MAX_S = 0.1
+AGE_SAMPLE_S = 0.005
+DEVICE_STATE_PERIOD = 0.5  # hardwared publishes deviceState at 2 Hz
+
+
+class TestIntentCadence(unittest.TestCase):
+  def test_intent_fresh_across_drive_start_and_shutdown(self):
+    """K7: plannerd's NavSpeed counts intent older than intent.stale_s (0.5 s) as navd stopped and raises tpNavHandback,
+    and plannerd runs while navd is still offroad at drive start (before it sees deviceState.started) and already offroad
+    at shutdown. The real loop in its own process, with deviceState at hardwared's 2 Hz going offroad, onroad and offroad
+    again: the intent's age at a reader, sampled every 5 ms from the first message it sees, never exceeds 0.1 s. No route
+    document is parsed meanwhile, so the bound measures the loop's cadence alone."""
+    phases = ((False, 3.), (True, 4.), (False, 3.))  # parked, a drive, shutdown
+    with OpenpilotPrefix():
+      pm = messaging.PubMaster(['deviceState'])
+      start = time.monotonic() + CPU_WARMUP_S
+      end = start + sum(seconds for _, seconds in phases)
+      child = subprocess.Popen([sys.executable, '-c', AGE_CHILD, str(end + 0.5)], cwd=REPO, env=os.environ.copy(),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+      try:
+        reader = None
+        ages: list[tuple[float, bool, float]] = []
+        next_state = time.monotonic()
+        while (now := time.monotonic()) < end:
+          started = now >= start and next((on for on, until in self.bounds(start, phases) if now < until), False)
+          if now >= next_state:
+            pm.send('deviceState', device_state(now, started).as_builder())
+            next_state += DEVICE_STATE_PERIOD
+          if reader is None and now >= start - 1.:
+            reader = IntentReader()  # after the child's publisher exists: a new publisher resets msgq's readers
+          if reader is not None:
+            reader.update()
+            if now >= start and reader.seen:
+              ages.append((now, started, reader.age(now)))
+          time.sleep(AGE_SAMPLE_S)
+        out, err = child.communicate(timeout=30.)
+      finally:
+        child.kill()
+      self.assertEqual(child.returncode, 0, err.decode()[-2000:])
+      self.assertEqual(out.decode().strip().splitlines()[-1].split(), ['False', 'idle'])  # navd went offroad again
+      self.assertEqual([on for on, _ in phases], [k for k, _ in itertools.groupby(started for _, started, _ in ages)])
+      worst = max(ages, key=lambda sample: sample[2])
+      print(f'intent age: max {worst[2]:.3f} s at {worst[0] - start:.2f} s (started {worst[1]}), {len(ages)} samples', file=sys.stderr)
+      self.assertLessEqual(worst[2], AGE_MAX_S, worst)
+
+  @staticmethod
+  def bounds(start: float, phases) -> list[tuple[bool, float]]:
+    out, t = [], start
+    for on, seconds in phases:
+      t += seconds
+      out.append((on, t))
+    return out
 
 
 if __name__ == '__main__':

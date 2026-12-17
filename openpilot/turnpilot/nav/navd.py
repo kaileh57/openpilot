@@ -1,7 +1,9 @@
 """TurnPilot navd (plan 2, 3, 5.9; WP5, WP17): follows the route the phone writes to `TurnPilotRoute`, and replaces stock navd
 (U1).
 
-Each tick, after the caller has updated the SubMaster:
+The loop runs at 20 Hz onroad and offroad, so the intent is never older than one period wherever plannerd reads it: at
+drive start before navd sees deviceState.started, and at shutdown after it stops (K7). Each tick, after the caller has
+updated the SubMaster:
 1. notes the onroad and offroad transitions;
 2. at 2 Hz, compares the bytes of the route param's file, hands a changed document to a worker thread to parse, and reads
    the other params it follows (phone, NavDestination, TurnPilotModelStatus, the car's facts);
@@ -24,11 +26,14 @@ Without one (the WP5 seam tests), executor_factory=None publishes idle guidance.
 
 navd also watches TurnPilotModelStatus (an unknown runner layout, a failed clear, or a published clearSeq the desire helper
 never applied: "Turn memory clear unsupported on this model", once per drive) and managerState ("Map display stopped" when
-mapsd should run and does not, once per drive). Its own one-shot prompts wait in a queue so one never replaces another.
+mapsd should run and does not, once per drive). Every alert, the executor's, the link's and navd's own, goes through one
+AlertList, which takes each event's alerts one at a time and never replaces one waiting (K9); the executor's go ahead of
+navd's and the link's notices.
 
 A tick that raises, or a message `safe_send` refuses, is logged; three in a row set the intent's `fault` with the cause, which
 every consumer treats as navd stopped. navd itself keeps running, and it never disengages openpilot (D15).
 """
+import json
 import math
 import time
 import uuid
@@ -47,15 +52,17 @@ from openpilot.turnpilot.nav import lanes, position, tuning
 from openpilot.turnpilot.nav.executor import DEFAULT_Q, Executor
 from openpilot.turnpilot.nav.link import (BLE_STATUS_KEY, DESTINATION_KEY, EXECUTING, PHONE_KEY, ROUTE_KEY, Context, Link, Route,
                                           prepare)
-from openpilot.turnpilot.nav.outputs import (ALERT_PENDING_MAX_S, RAW_SERVICE, Alert, AlertList, Counters, Guidance, Listing,
-                                             Outputs, idle_guidance, intent_msg, nav_instruction_msg, next_maneuver)
+from openpilot.turnpilot.nav.outputs import (RAW_SERVICE, Alert, AlertList, Counters, Guidance, Listing, Outputs, idle_guidance,
+                                             intent_msg, nav_instruction_msg, next_maneuver)
 from openpilot.turnpilot.nav.position import Position, Progress, newest_fix
 from openpilot.turnpilot.nav.providers import WITHHOLD_NOTHING
 from openpilot.turnpilot.nav.resume import RES_TEXT, ResumePrompt
 from openpilot.turnpilot.nav.route_doc import Pose, RouteDoc
 
-ONROAD_PERIOD = 0.05  # 20 Hz
-OFFROAD_PERIOD = 0.5  # 2 Hz, so the route param is still polled at 2 Hz offroad
+# 20 Hz onroad and offroad. plannerd's NavSpeed counts intent older than intent.stale_s (0.5 s) as navd stopped and raises
+# tpNavHandback, and plannerd runs while navd is still offroad at drive start and already offroad at shutdown, so a 2 Hz
+# offroad intent read as navd not responding (K7). The params are still read at 2 Hz (PARAM_POLL_S).
+PERIOD = 0.05
 PARAM_POLL_S = 0.5
 FAULT_TICKS = 3  # consecutive failed ticks before the intent reports fault
 SELFDRIVE_FRESH_S = 1.  # selfdriveState this recent means selfdrived relays the alerts navd lists
@@ -156,44 +163,6 @@ class Car:
                     lane_changes=self.lane_changes, max_lateral_accel=self.params.maxLateralAccel, resume=self.resume)
 
 
-@dataclass
-class Notice:
-  alert: Alert
-  since: float
-  listing: Listing | None = None
-
-
-class Notices:
-  """navd's own one-shot alerts and the link's, raised one at a time per event. AlertList keeps one listed and one waiting
-  alert per event, and a newer raise replaces the waiting one, so each notice is raised only when no other alert waits for
-  its event, and raised again if it was replaced before it was listed. Like AlertList, a notice selfdrived never relays is
-  dropped after ALERT_PENDING_MAX_S."""
-
-  def __init__(self) -> None:
-    self.queue: list[Notice] = []
-
-  def add(self, alert: Alert, now: float) -> None:
-    self.queue.append(Notice(alert, now))
-
-  def raise_due(self, alerts: AlertList, now: float) -> None:
-    heads: set[str] = set()
-    for notice in list(self.queue):
-      event = notice.alert.event
-      if event in heads:
-        continue
-      heads.add(event)
-      listing = notice.listing
-      if listing is not None and listing.until is not None:
-        self.queue.remove(notice)  # listed
-        heads.discard(event)
-      elif now - notice.since > ALERT_PENDING_MAX_S:
-        cloudlog.warning(f'navd: dropped unrelayed alert {notice.alert}')
-        self.queue.remove(notice)
-        heads.discard(event)
-      elif (listing is None or alerts.finished(listing, now)) and event not in alerts.waiting:
-        notice.listing = alerts.raise_alert(notice.alert, now)
-
-
 class NavD:
   def __init__(self, sm, pm, params, executor_factory: ExecutorFactory | None = None,
                tracker_factory: TrackerFactory = Position, car: Car | None = None) -> None:
@@ -203,13 +172,13 @@ class NavD:
     self.link = Link(params, uuid.uuid4().hex)
     self.outputs = Outputs(pm)
     self.alerts = AlertList()
-    self.notices = Notices()
     self.car = car
     self.executor_factory = car.executor if car is not None else executor_factory
     self.tracker_factory = tracker_factory
     self.profiles, self.profile_error = self._profiles(params)
     self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='navd-parse')
     self.job: Future | None = None
+    self.job_raw = b''  # the param bytes the job parses
     self.queued: tuple[bytes, Pose | None] | None = None  # the newest document waiting for the worker
     self.last_raw: bytes | None = None
     self.next_poll = -math.inf
@@ -247,7 +216,7 @@ class NavD:
 
   @property
   def period(self) -> float:
-    return ONROAD_PERIOD if self.onroad else OFFROAD_PERIOD
+    return PERIOD
 
   @property
   def fault(self) -> bool:
@@ -305,11 +274,10 @@ class NavD:
     # a committed turn, and an ended one while it winds down, hold replacements and cancels (link._wait_free)
     self.winding = self._winding(now)
     self.link.update(ctx, replace(self.guidance, committed=self.guidance.committed or self.winding))
-    for alert in self.guidance.alerts:
-      self.alerts.raise_alert(alert, now)
+    for alert in self.guidance.alerts:  # the executor's, and the RES prompt: time-critical
+      self.alerts.raise_alert(alert, now, urgent=True)
     for alert in self.link.take_alerts():
-      self.notices.add(alert, now)
-    self.notices.raise_due(self.alerts, now)
+      self.alerts.raise_alert(alert, now)
     self.link.write_status(ctx, self.guidance)
     self._publish(ctx)
 
@@ -326,7 +294,6 @@ class NavD:
     self._drop_tracker()
     self.gate = None
     self.alerts = AlertList()  # an alert raised on the other side of the transition is no longer news
-    self.notices = Notices()
     self.told = set()
     self.drive_status = None
     self.clear_check = None
@@ -335,7 +302,7 @@ class NavD:
     if self.onroad:
       self.onroad_since = ctx.now
       if (alert := self.link.on_onroad(ctx)) is not None:
-        self.gate = self.alerts.raise_alert(alert, ctx.now)
+        self.gate = self.alerts.raise_alert(alert, ctx.now, urgent=True)
     else:
       self.link.on_offroad()
 
@@ -343,7 +310,7 @@ class NavD:
     """A prompt the driver hears at most once per drive, logged with its cause when raised."""
     if alert not in self.told:
       self.told.add(alert)
-      self.notices.add(alert, now)
+      self.alerts.raise_alert(alert, now)
       if cause:
         cloudlog.error(f'navd: {alert.text1}: {cause}')
 
@@ -377,7 +344,9 @@ class NavD:
   def _poll_model_status(self, now: float, status: object) -> None:
     """The desire helper's report from modeld (plan 5.6): Q, the runner layout and each clear's result. A clear that cannot
     work, or a published clearSeq not applied within CLEAR_CONFIRM_S, gets one prompt per drive; the turn still runs and the
-    over-rotation watch is the backstop. No status at all is a clear nobody applied. The param is cleared only at manager
+    over-rotation watch is the backstop. No status at all is a clear nobody applied. A desire helper that started after the
+    clear was published reports that clearSeq as its baseline, which is not a failure: a fresh model holds no pulse to
+    clear. A report that lands after the deadline does not take back the prompt. The param is cleared only at manager
     start, so a failed clear counts only once the status has changed this drive."""
     status = status if isinstance(status, dict) else {}
     if status != self.model_status:
@@ -394,9 +363,14 @@ class NavD:
       self._once(CLEAR_UNSUPPORTED, now, str(status))
     if self.clear_check is not None:
       seq, deadline = self.clear_check
-      applied = status.get('clear_seq_applied')
+      applied, baseline = status.get('clear_seq_applied'), status.get('clear_seq_baseline')
       if isinstance(applied, int) and applied >= seq:
         self.clear_check = None
+      elif isinstance(baseline, int) and baseline >= seq:
+        # modeld started or restarted after this clear was published: its desire helper took the clearSeq as its baseline,
+        # and its fresh model holds no pulse of navd's to clear (K10)
+        self.clear_check = None
+        cloudlog.event('turnpilot.clear_baseline', clear_seq=seq, status=status)
       elif now > deadline:
         self.clear_check = None
         self._once(CLEAR_UNSUPPORTED, now, f'clearSeq {seq} not applied within {CLEAR_CONFIRM_S} s: {status}')
@@ -405,12 +379,12 @@ class NavD:
     if self.job is not None:
       self.queued = (raw, pose)
     else:
-      self.job = self.pool.submit(prepare, raw, pose)
+      self.job, self.job_raw = self.pool.submit(prepare, raw, pose), raw
 
   def _collect(self, ctx: Context) -> None:
     if self.job is None or not self.job.done():
       return
-    job, self.job = self.job, None
+    job, raw, self.job = self.job, self.job_raw, None
     if self.queued is not None:
       self._submit(*self.queued)
       self.queued = None
@@ -418,8 +392,23 @@ class NavD:
       prepared = job.result()
     except Exception:
       self.link.unusable(ctx.now)  # status and tpNavSkip say so; the exception fails this tick
+      self._put_back(raw, ctx.now)
       raise
-    self.link.offer(prepared, ctx)
+    if not self.link.offer(prepared, ctx):
+      self._put_back(raw, ctx.now)
+
+  def _put_back(self, refused: bytes, now: float) -> None:
+    """Item 6: a document the link rejected or ignored must not stay in the route param, or a navd restart within the boot
+    (navigation switched off and on) would load it in place of the route the link keeps, and lose that route. navd writes
+    the kept document back, unless the param has moved on since: a newer document gets its own turn. Status already reports
+    the refused document. A write blocks the tick for one disk write, and only after a refusal."""
+    kept = self.link.kept
+    if kept is None or kept.raw is None or read_bytes(self.route_path) != refused:
+      return
+    doc = json.loads(kept.raw)
+    self.params.put(ROUTE_KEY, doc, block=True)
+    self.last_raw = json.dumps(doc).encode()  # the bytes Params writes for a JSON param: navd does not parse its own write
+    cloudlog.event('turnpilot.route_put_back', route_id=kept.doc_id, refused_bytes=len(refused), mono=now)
 
   # Following the route
 
@@ -468,7 +457,7 @@ class NavD:
       else:
         if isinstance(self.executor, Executor):
           self.executor = None
-        self.notices.add(MODEL_CHANGED, now)
+        self.alerts.raise_alert(MODEL_CHANGED, now)
     if not self.profiles.profile.calibrated and self.tracking is not None:
       self._once(UNCALIBRATED, now)
 
@@ -580,7 +569,7 @@ class NavD:
 
 
 def run(navd: NavD, sm, until: float = math.inf) -> None:
-  """The loop: 20 Hz onroad, 2 Hz offroad, until time.monotonic() passes `until`. Ticks keep to a schedule, so sleep
+  """The loop: 20 Hz onroad and offroad, until time.monotonic() passes `until`. Ticks keep to a schedule, so sleep
   overshoot does not slow the rate. A tick that ends past the next slot restarts the schedule from its end, rather than
   running the missed ticks back to back."""
   slot = time.monotonic()

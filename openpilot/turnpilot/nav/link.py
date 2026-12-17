@@ -79,6 +79,7 @@ class Prepared:
   withholding: providers.Withholding
   doc_id: str | None = None  # the document's top-level id, so status can name a rejected document
   posed: bool = False  # parsed with the car's pose, so doc.start_s is the car's projection
+  raw: bytes | None = None  # the route param's bytes it was parsed from, so navd can put the document back (item 6)
 
 
 def _scrub(doc: RouteDoc) -> None:
@@ -99,13 +100,14 @@ def _top_id(raw: bytes | str | dict) -> str | None:
 def prepare(raw: bytes | str | dict, pose: Pose | None = None) -> Prepared:
   """Everything navd needs from one document. Pure Python and numpy, so it runs in navd's worker thread."""
   result = parse(raw, pose)
+  kept = raw if isinstance(raw, bytes) else None
   if not isinstance(result, RouteDoc):
-    return Prepared(result, [], None, [], providers.WITHHOLD_NOTHING, getattr(result, 'id', None) or _top_id(raw))
+    return Prepared(result, [], None, [], providers.WITHHOLD_NOTHING, getattr(result, 'id', None) or _top_id(raw), raw=kept)
   rules = providers.withhold(result)
   if rules.road_names:
     _scrub(result)
   return Prepared(result, derive(result), None if rules.nav_route else NavPath.of(result), [] if rules.raw_log else raw_parts(result),
-                  rules, result.id, pose is not None)
+                  rules, result.id, pose is not None, kept)
 
 
 @dataclass(frozen=True)
@@ -330,16 +332,29 @@ class Link:
   def executing(self) -> bool:
     return self.route is not None and self.route.executable and self.state in EXECUTING
 
+  @property
+  def kept(self) -> Prepared | None:
+    """The document the route param should hold after one the link did not take (item 6): the route waiting to replace
+    the current one, else the current route, unless the reroute handshake abandoned it (a navd restart would run it
+    again). None, with a cancel or a destination waiting, or no route: the param stays as it is."""
+    if self.deferred is not None:
+      kind, value = self.deferred
+      return value[0] if kind == 'route' else None
+    if self.route is None or self.route.doc.id in self.abandoned:
+      return None
+    return self.route.prepared
+
   def _set_state(self, state: str, reason: str | None = None) -> None:
     if (state, reason) != (self.state, self.reason):
       cloudlog.event('turnpilot.nav_state', state=state, reason=reason, route_id=self.current_id)
     self.state, self.reason = state, reason
 
-  def _reject(self, now: float, prepared: Prepared | None, reject: Reject, provider: str | None = None) -> None:
+  def _reject(self, now: float, prepared: Prepared | None, reject: Reject, provider: str | None = None) -> bool:
     doc_id = prepared.doc_id if prepared is not None else None
     cloudlog.event('turnpilot.route_rejected', route_id=doc_id, cause=reject.cause, detail=reject.detail, error=True)
     self.shown = Shown(doc_id, REJECTED, reject.cause, provider, now + REJECT_SHOW_S)
     self.raise_alert(Alert('tpNavSkip', reject.text))
+    return False
 
   def unusable(self, now: float) -> None:
     """navd failed to process a document (a bug, logged with its traceback): the phone and the driver hear about it."""
@@ -362,33 +377,36 @@ class Link:
 
   # Documents
 
-  def offer(self, prepared: Prepared, ctx: Context) -> None:
-    """A new document from the route param (or an athena destination)."""
+  def offer(self, prepared: Prepared, ctx: Context) -> bool:
+    """A new document from the route param (or an athena destination). Returns whether the link took it (applied, waiting
+    or held); False when it rejected or ignored it, and then navd puts `kept` back in the param (item 6)."""
     result = prepared.result
     if isinstance(result, Reject):
-      self._reject(ctx.now, prepared, result)
-    elif isinstance(result, Control) and result.kind == CANCEL:
-      self._cancel_doc(result, ctx)
-    elif isinstance(result, Control):
+      return self._reject(ctx.now, prepared, result)
+    if isinstance(result, Control) and result.kind == CANCEL:
+      return self._cancel_doc(result, ctx)
+    if isinstance(result, Control):
       self._wait_free(('destination', result), ctx)
-    else:
-      self._offer_route(prepared, result, ctx)
+      return True
+    return self._offer_route(prepared, result, ctx)
 
-  def _cancel_doc(self, cancel: Control, ctx: Context) -> None:
+  def _cancel_doc(self, cancel: Control, ctx: Context) -> bool:
     pending_id = self.destination.id if self.destination is not None else None
     if cancel.id is not None and cancel.id not in (self.current_id, pending_id):
       cloudlog.event('turnpilot.cancel_ignored', cancel_id=cancel.id, route_id=self.current_id)
-      return
+      return False
     self._wait_free(('cancel', 'cancelled'), ctx)
+    return True
 
-  def _offer_route(self, prepared: Prepared, doc: RouteDoc, ctx: Context) -> None:
+  def _offer_route(self, prepared: Prepared, doc: RouteDoc, ctx: Context) -> bool:
     if doc.id in self.abandoned:
       return self._reject(ctx.now, prepared, Reject(ABANDONED, doc.id), doc.provider)
     executable = providers.executable(doc.provider)
     if not executable:
       if ctx.onroad:
         return self._reject(ctx.now, prepared, Reject(PROVIDER, doc.provider), doc.provider)
-      return self._hold(prepared, ctx)
+      self._hold(prepared, ctx)
+      return True
     answered = False
     if doc.answers is not None and self.request is not None:
       if doc.answers != self.request.seq:
@@ -400,6 +418,7 @@ class Link:
       if doc.parent != self.route.doc.id:
         return self._reject(ctx.now, prepared, Reject(NOT_PARENT, f'parent {doc.parent}, current {self.route.doc.id}'), doc.provider)
     self._wait_free(('route', (prepared, answered)), ctx)
+    return True
 
   def _hold(self, prepared: Prepared, ctx: Context) -> None:
     """Offroad, a document D1 does not let the car drive: parsed, validated and reported, never executed."""
@@ -410,10 +429,13 @@ class Link:
     self._set_state(HELD, PROVIDER)
 
   def _wait_free(self, action: tuple[str, object], ctx: Context) -> None:
-    """Nothing replaces or cancels a committed maneuver: the action waits for its terminal phase (replace_pending)."""
+    """Nothing replaces or cancels a committed maneuver: the action waits for its terminal phase. A replacement of the
+    route that runs shows replace_pending. A reroute answer waiting behind the abandoned route's wind-down keeps the state
+    it found (rerouting, or suspended once timed out): replace_pending is an executing state, and the abandoned route must
+    not execute again, nor raise a further reroute that would discard the answer."""
     if ctx.onroad and self.committed and self.route is not None:
       self.deferred = action
-      if action[0] == 'route':
+      if action[0] == 'route' and self.state in EXECUTING:
         self._set_state(REPLACE_PENDING)
       return
     self._apply(action, ctx)
@@ -537,7 +559,11 @@ class Link:
     if self.state == ARRIVED and self.route is not None and self._past_destination(ctx):
       self._end(ARRIVED, None, None)
     request = self.request
-    if request is not None and not request.timed_out and now - request.since >= REROUTE_TIMEOUT_S:
+    # A route waiting behind a committed turn or the wind-down (deferred) closes the request when it applies: the phone has
+    # answered, so the 15 s clock stops (K8). The wait is bounded: while a request is open the executor steps only through
+    # the wind-down (navd's WIND_HOLD_S).
+    answered = self.deferred is not None and self.deferred[0] == 'route'
+    if request is not None and not request.timed_out and not answered and now - request.since >= REROUTE_TIMEOUT_S:
       request.timed_out = True
       if self.phone_state == 'lost':
         self._set_state(SUSPENDED, 'phoneLost')

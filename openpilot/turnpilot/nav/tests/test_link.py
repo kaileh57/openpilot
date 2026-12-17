@@ -1,5 +1,6 @@
 """WP6: the phone link (link.py) on a fake clock and a dict-backed Params (plan 3.4, 3.6, 2.3)."""
 import copy
+import json
 import unittest
 from unittest.mock import patch
 
@@ -159,6 +160,55 @@ class TestReroute(LinkCase):
     self.assertEqual((self.link.current_id, self.link.state), ('B', 'active'))
     self.assertEqual(self.texts(), ['Navigation resumed'])
 
+  def test_answer_deferred_behind_a_turn_never_times_out(self):
+    """K8: the phone answered within 15 s, but the answer waits behind a committed turn (or navd's wind-down) past the
+    request's 15 s: no "No new route" handback, the link stays rerouting rather than executing the abandoned route, and the
+    answer applies when the turn ends, as an answer, not as a late one."""
+    for phone_lost in (False, True):
+      with self.subTest(phone_lost=phone_lost):
+        self.setUp()
+        self.accept()
+        if phone_lost:
+          self.link.poll(self.ctx(), {'TurnPilotPhone': {'link': 'ble'}, 'SunnylinkLocalBluetoothStatus': {'connected': 0}})
+        self.link.request_reroute('skippedTurn', self.ctx())
+        self.alerts()
+        winding = Guidance(committed=True, phase='committed')
+        self.tick(winding, seconds=2.)
+        self.offer(route('B', answers=1, parent='A'))
+        for _ in range(round(2 * REROUTE_TIMEOUT_S)):
+          self.tick(winding, seconds=1.)
+          self.assertEqual((self.link.state, self.link.current_id, self.link.request.timed_out), ('rerouting', 'A', False))
+          self.assertEqual(self.status_route()['state'], 'rerouting')
+        self.assertEqual(self.alerts(), [])
+        self.tick()
+        self.assertEqual((self.link.current_id, self.link.state, self.link.request), ('B', 'active', None))
+        self.assertEqual(self.texts(), ['Route accepted'])
+
+  def test_abandoned_route_raises_nothing_while_an_answer_waits(self):
+    """K8: guidance computed on the abandoned route (its wind-down) can neither discard the waiting answer with a second
+    reroute nor time the request out."""
+    self.accept()
+    self.link.request_reroute('missedTurn', self.ctx())
+    self.tick(Guidance(committed=True, phase='committed'))
+    self.offer(route('B', answers=1, parent='A'))
+    self.tick(Guidance(committed=True, phase='committed', reroute=Reroute('missedTurn', avoid=2)))
+    self.assertEqual((self.link.request_seq, self.link.state, self.link.deferred[0]), (1, 'rerouting', 'route'))
+    self.tick()
+    self.assertEqual((self.link.current_id, self.link.state), ('B', 'active'))
+
+  def test_late_answer_deferred_then_resumes(self):
+    """An answer that arrives after the timeout and then waits behind a wind-down still resumes when it is released."""
+    self.accept()
+    self.link.request_reroute('missedTurn', self.ctx())
+    self.tick(seconds=REROUTE_TIMEOUT_S + 0.1)
+    self.assertEqual(self.texts(), ['Rerouting', 'No new route'])
+    self.tick(Guidance(committed=True, phase='committed'))
+    self.offer(route('B', answers=1))
+    self.tick(Guidance(committed=True, phase='committed'), seconds=5.)
+    self.assertEqual((self.link.state, self.link.reason), ('suspended', 'noNewRoute'))
+    self.tick()
+    self.assertEqual((self.link.current_id, self.link.state, self.texts()), ('B', 'active', ['Navigation resumed']))
+
   def test_timeout_with_phone_lost_ends_with_cause(self):
     self.accept()
     self.link.poll(self.ctx(), {'TurnPilotPhone': {'link': 'ble'}, 'SunnylinkLocalBluetoothStatus': {'connected': 0}})
@@ -258,6 +308,55 @@ class TestReplacement(LinkCase):
     self.assertEqual(self.texts(), ['Route cancelled'])
     self.assertNotIn(ROUTE_KEY, self.params.store)
     self.assertNotIn(DESTINATION_KEY, self.params.store)
+
+
+class TestKept(LinkCase):
+  """Item 6: offer() says whether the link took a document, and `kept` names the one the route param should hold after a
+  document it did not take."""
+
+  def offered(self, doc: dict) -> bool:
+    return self.link.offer(prepare(json.dumps(doc).encode()), self.ctx())
+
+  def offer(self, doc: dict) -> None:
+    self.offered(doc)  # as navd offers: the route param's bytes
+
+  def test_refused_documents_keep_the_route(self):
+    self.accept()
+    for doc in ({'v': 9, 'id': 'future'}, route('B'), route('C', answers=4), {'v': 1, 'cancel': True, 'id': 'other'}):
+      with self.subTest(doc=doc.get('id')):
+        self.assertFalse(self.offered(doc))
+        self.assertEqual(self.link.kept.doc_id, 'A')
+        self.assertEqual(json.loads(self.link.kept.raw), route('A'))
+
+  def test_taken_documents(self):
+    self.assertTrue(self.offered(route('A')))
+    self.assertTrue(self.offered(route('B', parent='A')))
+    self.assertTrue(self.offered({'v': 1, 'cancel': True, 'id': 'B'}))
+    self.assertIsNone(self.link.kept)  # ended: the param is gone
+    self.onroad = False
+    self.assertTrue(self.offered(route('G', provider='google_routes_v2')))  # held offroad
+    self.assertEqual(self.link.kept.doc_id, 'G')
+
+  def test_waiting_replacement_is_kept(self):
+    self.accept()
+    self.tick(Guidance(committed=True, phase='committed'))
+    self.assertTrue(self.offered(route('B', parent='A')))
+    self.assertFalse(self.offered(route('C', parent='A', answers=2)))
+    self.assertEqual((self.link.current_id, self.link.kept.doc_id), ('A', 'B'))
+    self.assertTrue(self.offered({'v': 1, 'cancel': True, 'id': 'A'}))
+    self.assertIsNone(self.link.kept)  # a cancel waits: nothing to put back
+
+  def test_abandoned_route_is_not_kept(self):
+    self.accept()
+    self.link.request_reroute('missedTurn', self.ctx())
+    self.assertFalse(self.offered(route('A', answers=1)))
+    self.assertIsNone(self.link.kept)
+
+  def test_prepare_keeps_only_param_bytes(self):
+    self.assertIsNone(prepare(route('A')).raw)
+    raw = json.dumps(route('A')).encode()
+    self.assertIs(prepare(raw).raw, raw)
+    self.assertEqual(prepare(b'not json').raw, b'not json')
 
 
 class TestDestination(LinkCase):

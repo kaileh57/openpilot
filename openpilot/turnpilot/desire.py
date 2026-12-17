@@ -84,8 +84,10 @@ class TurnPilotDesireHelper(DesireHelper):
     self.prev_right = False
 
     self.runners: tuple = ()
+    # clear_seq_baseline: the clearSeq of the first intent this helper followed. navd bumped it before this modeld could
+    # hold any pulse of navd's, so it is not a clear to apply, and navd reads it as taken, not as not applied (K10)
     self.status: dict = {'layout': None, 'q': self.q, 'big': None, 'clear_seq_applied': None, 'clear_ok': None,
-                         'local_finish': False}
+                         'local_finish': False, 'clear_seq_baseline': None}
 
   @property
   def turn_repulse(self) -> int:
@@ -143,7 +145,10 @@ class TurnPilotDesireHelper(DesireHelper):
     self.angle = abs(intent.maneuverAngle)
     self.committed = intent.phase.raw in COMMITTED
 
-    if self.clear_seq is not None and intent.clearSeq != self.clear_seq:
+    if self.clear_seq is None:  # the first intent followed: its clearSeq is the baseline, reported so navd can tell (K10)
+      self.status['clear_seq_baseline'] = intent.clearSeq
+      self._write_status()
+    elif intent.clearSeq != self.clear_seq:
       self.clear_pending = True
       self._drop()
     self.clear_seq = intent.clearSeq

@@ -25,7 +25,11 @@ It reports, against the plan's R5 pass criteria, per turn the intents describe (
 - the speed at turn-in (the first frame within turnInDistance of the vertex) against v_turn plus the skip tolerance of
   the limit that binds there (approach.skip_tol_rate_mps where the steering-rate limit binds, skip_tol_lateral_mps where
   the lateral one does, from the route document's radius and navd's maxLateralAccel);
-- the planner's aTarget and the achieved acceleration on every frame against approach.a_cruise_min_mps2 (-1.5);
+- turnPilot's own command against approach.a_cruise_min_mps2 (-1.5): the cruise law's accel (planner.a_cruise) on every
+  frame where turnPilot sets the cruise target, whether or not it wins the planner's min(). This is the accel criterion.
+  The planner's aTarget and the achieved acceleration on every frame, and the source and winning candidate of each frame
+  below -1.5, are reported as information only: the stock lead MPC brakes harder than -1.5 when a lead calls for it, and
+  the achieved accel lags that braking for a few frames after turnPilot's command wins again;
 - every planner event (longitudinalPlanSP events) and its types: TurnPilot's must never change engagement.
 """
 import argparse
@@ -186,6 +190,7 @@ class Row:
   d_ti: float | None
   events: tuple[int, ...]
   stalled: bool = False  # the log advanced in time while the car stood where the logged car had moved on
+  a_cruise: float = math.nan  # the cruise law's accel (planner.a_cruise): turnPilot's own command where source is turnPilot
 
 
 @dataclass
@@ -276,7 +281,8 @@ def simulate(log_: NavLog, closed_loop: bool, profile: tuning.Profile, e2e: bool
     planner.update(planner_inputs(frame, held[1], held[2], v, a))
     idx, kind, d, v_turn, d_ti = intent_at(frame, x - frame.odo)
     run.rows.append(Row(i, step * DT_MDL, x, v, a, float(planner.output_a_target), int(planner.source), int(planner.mpc.source),
-                        float(planner.nav_speed.cap), idx, kind, d, v_turn, d_ti, tuple(planner.events_sp.names), stalled))
+                        float(planner.nav_speed.cap), idx, kind, d, v_turn, d_ti, tuple(planner.events_sp.names), stalled,
+                        a_cruise=float(planner.a_cruise)))
     if closed_loop:
       v, a, dx = point_mass(v, a, float(planner.output_a_target), lag)
       x += dx
@@ -343,10 +349,17 @@ def turns(run: Run, speeds: Sequence[tuple[float, bool]], profile: tuning.Profil
       'turn_in_ok': turn_in is not None and tol is not None and not stalled and turn_in.v <= v_turn + tol,
       'min_a_target': round(min(r.a_target for r in approach_rows), 3),
       'min_a': round(min(r.a for r in approach_rows), 3),
+      'min_a_target_turnpilot': turnpilot_min(approach_rows),
       'sources': sorted({_source(r.source) for r in approach_rows}),
       'candidates': sorted({_candidate(r.candidate) for r in approach_rows}),
     })
   return out
+
+
+def turnpilot_min(rows: Sequence[Row]) -> float | None:
+  """turnPilot's own command: the lowest cruise-law accel on the frames where turnPilot set the cruise target (whatever
+  candidate won the planner's min()); None if it never did."""
+  return min((round(r.a_cruise, 3) for r in rows if r.source == LPS.turnPilot), default=None)
 
 
 def _source(raw: int) -> str:
@@ -371,15 +384,20 @@ def events(run: Run) -> dict:
 def verdicts(r: dict, accel_min: float) -> dict[str, dict]:
   t = [x for x in r['turns'] if x['judged']]  # a turn the run ends before reaching is not judged
   ev = r['events']
+  own = r['min_a_target_turnpilot']
   return {
     'turnPilot_binds_before_turn': {'pass': bool(t) and all(x['bind'] is not None for x in t),
                                     'measured': [(x['idx'], x['bind']) for x in t]},
     'turn_in_speed': {'pass': bool(t) and all(x['turn_in_ok'] for x in t),
                       'measured': [(x['idx'], x['turn_in'], x['v_turn'], x['tolerance']) for x in t]},
-    # open loop the achieved accel is the logged driver's, not the planner's: only the planner output is judged
-    'accel_at_least_min': {'pass': r['min_a_target'] >= accel_min - 1e-6 and (not r['closed_loop'] or r['min_a'] >= accel_min - 1e-6),
-                           'measured': {'min_a_target': r['min_a_target'], 'min_a': r['min_a'],
-                                        'min_a_target_turnpilot': r['min_a_target_turnpilot'], 'below_frames': r['below_frames'],
+    # turnPilot's own command only (K12): stock's lead MPC may brake harder, and the achieved accel lags that braking. A run
+    # where turnPilot never set the target did not exercise the criterion, which is not a pass.
+    'accel_at_least_min': {'pass': own is not None and own >= accel_min - 1e-6,
+                           'measured': {'min_a_target_turnpilot': own, 'turnpilot_frames': r['turnpilot_frames'],
+                                        'turnpilot_below_frames': r['turnpilot_below_frames'],
+                                        # information: every frame's planner output and achieved accel, whatever won
+                                        'min_a_target': r['min_a_target'], 'min_a_target_at': r['min_a_target_at'],
+                                        'min_a': r['min_a'], 'below_frames': r['below_frames'],
                                         'below_by_candidate': r['below_by_candidate'], 'below': r['below']}},
     'no_tp_event_changes_engagement': {'pass': not any(v['turnpilot'] and v['engagement'] for v in ev.values()), 'measured': ev},
   }
@@ -392,15 +410,16 @@ def summarize(run: Run, log_: NavLog, doc: dict, closed_loop: bool, profile: tun
   below = [{'t': round(r.t, 2), 'a_target': round(r.a_target, 3), 'a': round(r.a, 3), 'source': _source(r.source),
             'candidate': _candidate(r.candidate), 'v': round(r.v, 2)} for r in under]
   by_candidate = Counter(f"{_source(r.source)}/{_candidate(r.candidate)}" for r in under)  # longitudinalPlanSP source / MPC candidate
+  lowest = min(rows, key=lambda r: r.a_target)
   result = {
     'closed_loop': closed_loop, 'e2e': e2e, 'frames': len(rows), 'log_frames': len(log_.frames), 'stalls': run.stalls,
     'max_lateral_accel': max_lat, 'x_m': round(rows[-1].x - rows[0].x, 1), 'v_end': round(rows[-1].v, 2),
     'turns': turns(run, doc_speeds(doc, max_lat, profile), profile),
-    'min_a_target': round(min(r.a_target for r in rows), 3), 'min_a': round(min(r.a for r in rows), 3),
+    'min_a_target': round(lowest.a_target, 3), 'min_a': round(min(r.a for r in rows), 3),
+    'min_a_target_at': {'t': round(lowest.t, 2), 'source': _source(lowest.source), 'candidate': _candidate(lowest.candidate)},
     'below': below[:20], 'below_frames': len(below), 'below_by_candidate': dict(by_candidate),
-    # turnPilot's own command: the frames where it set the cruise target and the cruise law won the planner's min()
-    'min_a_target_turnpilot': min((round(r.a_target, 3) for r in rows if r.source == LPS.turnPilot and r.candidate == MpcSource.cruise),
-                                  default=None),
+    'min_a_target_turnpilot': turnpilot_min(rows),
+    'turnpilot_below_frames': sum(r.source == LPS.turnPilot and r.a_cruise < accel_min - 1e-6 for r in rows),
     'turnpilot_frames': sum(r.source == LPS.turnPilot for r in rows),
     'events': events(run),
   }
@@ -415,11 +434,13 @@ def report(result: dict, out=None) -> None:
   print(f"R5 planner, {mode}: {span}, turnPilot bound {result['turnpilot_frames']} frames", file=out)
   for t in result['turns']:
     limit = f"v_turn {t['v_turn']} (+{t['tolerance']}, rate bound {t['rate_bound']})"
-    accel = f"min aTarget {t['min_a_target']}, min a {t['min_a']}, {t['sources']}"
+    accel = f"turnPilot's own min {t['min_a_target_turnpilot']}, min aTarget {t['min_a_target']}, min a {t['min_a']}, {t['sources']}"
     print(f"  turn {t['idx']}: {limit}, bind {t['bind']}, turn-in {t['turn_in']}, ok {t['turn_in_ok']}, {accel}", file=out)
-  own = f"turnPilot's own min aTarget {result['min_a_target_turnpilot']}"
-  under = f"{own}, frames below {result['below_frames']} by source/candidate {result['below_by_candidate']}"
-  print(f"  min aTarget {result['min_a_target']}, min a {result['min_a']}, {under}: {result['below'][:3]}", file=out)
+  own = f"turnPilot's own command: min {result['min_a_target_turnpilot']}, frames below {result['turnpilot_below_frames']}"
+  print(f"  {own} (judged)", file=out)
+  under = f"frames below {result['below_frames']} by source/candidate {result['below_by_candidate']}"
+  lowest = f"min aTarget {result['min_a_target']} at {result['min_a_target_at']}, min a {result['min_a']}"
+  print(f"  all frames (information): {lowest}, {under}: {result['below'][:3]}", file=out)
   for t in result['turns']:
     navd = f"turn-in by navd's d {t['navd_turn_in']}"
     print(f"  turn {t['idx']} judged {t['judged']}, stalled {t['stalled']}, {navd}, candidates {t['candidates']}", file=out)

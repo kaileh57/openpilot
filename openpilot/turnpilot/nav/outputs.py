@@ -9,6 +9,7 @@ This module also defines the executor seam: the executor (WP7, wired into navd b
 and navd fills the intent message from it in one place, `intent_msg`.
 """
 import json
+import math
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -19,6 +20,7 @@ from openpilot.cereal import custom
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.route import local_meters
 from openpilot.sunnypilot.navd.helpers import string_to_direction
+from openpilot.turnpilot.events import ALERT_DURATION
 from openpilot.turnpilot.intent import INTENT_VERSION, NO_CAP, TP_INTENT
 from openpilot.turnpilot.nav.adapters import mapbox_pair
 from openpilot.turnpilot.nav.maneuvers import Maneuver
@@ -40,6 +42,16 @@ ALL_MANEUVERS_MAX = 100
 PASSED_HOLD = 10.  # m past a vertex during which navInstruction still shows that maneuver (stock MANEUVER_TRANSITION_THRESHOLD)
 ALERT_LIST_S = 0.5  # each alert stays listed this long after its last raise: over 3 ticks, and short enough to re-chime
 ALERT_PENDING_MAX_S = 30.  # an alert raised while nothing relays it (selfdrived not up) waits this long, then is dropped
+# An event's next listing starts this long after selfdrived's alert for the one before has left the screen: the relay to
+# selfdrived lags navd by up to about 0.1 s (plannerd, then longitudinalPlanSP at 20 Hz), and soundd, polling at 20 Hz,
+# must see alertSound fall before the next alert so that it chimes again
+CHIME_MARGIN_S = 0.2
+SUSTAINED_GAP_S = 0.15  # an alert raised again within this of its last raise is still being raised ...
+SUSTAINED_RAISES = 3  # ... and one raised this many times in a row is sustained: raised every tick while its condition holds
+# An urgent alert queues as if raised this much earlier: one alert's turn on an event (on screen ALERT_DURATION, then the
+# margin). A turn prompt goes ahead of notices raised less than one turn before it, and behind older ones; a notice waits
+# behind the urgent alerts raised less than one turn after it
+URGENT_LEAD_S = ALERT_DURATION + CHIME_MARGIN_S
 EVENTS = ('tpNavInfo', 'tpNavPrompt', 'tpNavSkip', 'tpNavHandback', 'tpNavTakeControl')
 EVENT_IDS = {name: custom.OnroadEventSP.EventName.schema.enumerants[name] for name in EVENTS}
 
@@ -165,72 +177,155 @@ def intent_msg(guidance: Guidance, *, route_id: str, state: str, gps: str, posit
   return msg
 
 
-@dataclass
+@dataclass(eq=False)
 class Listing:
+  """One alert's turn on its event. Compared by identity: navd keeps the one it raised to ask whether it went out."""
   alert: Alert
-  raised: float
+  raised: float  # first raise
+  last: float = -math.inf  # latest raise
+  run: int = 0  # raises in a row, each within SUSTAINED_GAP_S of the one before
+  since: float | None = None  # first tick listed
   until: float | None = None  # listed through this time; None until its turn comes with selfdrived running
+  urgent: bool = False  # time-critical (the executor's): queues URGENT_LEAD_S ahead of its raise
+  yielded: bool = False  # a sustained alert that gave its turn to those waiting: it waits behind them
+
+  def __post_init__(self) -> None:
+    self.again(self.raised)
+
+  def again(self, now: float) -> None:
+    self.run = self.run + 1 if now - self.last <= SUSTAINED_GAP_S else 1
+    self.last = now
+
+  @property
+  def sustained(self) -> bool:
+    return self.run >= SUSTAINED_RAISES
+
+  @property
+  def key(self) -> float:
+    """Its place in the event's queue: its first raise, URGENT_LEAD_S earlier when urgent."""
+    return self.raised - (URGENT_LEAD_S if self.urgent else 0.)
+
+  def shown_until(self) -> float:
+    """When selfdrived's alert for this listing leaves the screen: ALERT_DURATION after it started, or when the listing
+    ends if that is later (alertmanager.py: end_frame = max(frame + 1, start_frame + duration))."""
+    assert self.since is not None and self.until is not None
+    return max(self.since + ALERT_DURATION, self.until)
 
 
 class AlertList:
-  """The intent alerts list: one entry per event, each listed for ALERT_LIST_S after its last raise (WP11: at least 3 ticks,
-  and short enough that a prompt repeating every 3 s chimes again).
+  """The intent alerts list: at most one entry per event, each listed from its turn until ALERT_LIST_S after its last raise
+  (WP11: at least 3 ticks, and short enough that a prompt repeating every 3 s chimes again).
 
-  Raised again while listed, an alert keeps listing without a new chime. A different alert for an event that is listed waits
-  for that listing to end (the newest one waiting wins), so a one-tick raise is never cut short, and the listed one stops
-  extending so the waiting one gets its turn. Alerts wait for selfdrived to run, up to ALERT_PENDING_MAX_S, so a prompt
-  raised at the onroad transition reaches the driver."""
+  selfdrived keeps one alert per event and chimes only when alertSound changes (alertmanager.py, soundd.py), so two
+  listings of one event back to back would show as one alert with one chime, the second text overwriting the first. Each
+  event therefore takes its alerts one at a time, in turn (K9):
+  - Raised again while listed, an alert keeps listing without a new chime, unless another alert waits for its event: then
+    it stops extending, though still raised, so the waiting one gets its turn. Still raised when its listing ends, it has
+    yielded: it waits behind every alert that was waiting, urgent or not, so a sustained alert cannot starve the others.
+  - Every other raise waits in the event's queue, and nothing in the queue is replaced, so no producer's alert is lost.
+    Raising an alert already waiting adds nothing. The queue is first in, first out, except that an urgent alert (the
+    executor's: a turn prompt, a skip, the arrival, the RES prompt) queues as if raised URGENT_LEAD_S earlier: it goes
+    ahead of notices (navd's and the link's) raised less than that before it, and waits one turn, about ALERT_DURATION +
+    CHIME_MARGIN_S, for the alert on screen and for each older alert still waiting. So the queue is not strictly first in,
+    first out, and every alert on an event delays the next by about one turn: a pile of notices at the start of a drive
+    delays the first turn prompts by seconds. Only a separate event for the notices removes that.
+  - The next alert's turn comes CHIME_MARGIN_S after the one before has left selfdrived's screen, so it chimes and does
+    not cut the one before. A waiting alert is listed from its turn, not from its raise.
+  - A sustained alert (raised on SUSTAINED_RAISES ticks in a row) whose producer stopped raising it while it waited is not
+    news any more, and is skipped when its turn comes. A one-tick raise always goes out.
+  Alerts wait for selfdrived to run, each up to ALERT_PENDING_MAX_S after its first raise, so a prompt raised at the onroad
+  transition reaches the driver."""
 
   def __init__(self) -> None:
-    self.entries: dict[str, Listing] = {}
-    self.waiting: dict[str, Listing] = {}
+    self.entries: dict[str, Listing] = {}  # the listing whose turn it is, per event
+    self.waiting: dict[str, deque[Listing]] = {}
+    self.free_at: dict[str, float] = {}  # the event's last alert has left the screen, with CHIME_MARGIN_S to spare
+    self.ended: dict[str, Listing] = {}  # the event's last listing that ended
 
   def _current(self, event: str, now: float) -> Listing | None:
-    """The event's listing at `now`: the waiting one takes over when the listed one ends."""
+    """The event's listing at `now`: when the listed one ends, the next waiting one takes over once the event is free."""
     entry = self.entries.get(event)
     if entry is not None and entry.until is not None and now > entry.until:
-      entry = self.waiting.pop(event, None)
-      if entry is None:
-        del self.entries[event]
+      del self.entries[event]
+      self.free_at[event] = entry.shown_until() + CHIME_MARGIN_S
+      self.ended[event] = entry
+      entry = None
+    queue = self.waiting.get(event)
+    while entry is None and queue and now >= self.free_at.get(event, -math.inf):
+      entry = queue.popleft()
+      if entry.sustained and now - entry.last > ALERT_LIST_S:
+        cloudlog.debug(f'navd: skipped {entry.alert}: no longer raised')
+        entry = None
       else:
         self.entries[event] = entry
+    if queue is not None and not queue:
+      del self.waiting[event]
     return entry
 
-  def raise_alert(self, alert: Alert, now: float) -> Listing:
-    current = self._current(alert.event, now)
-    if current is None:
-      self.entries[alert.event] = Listing(alert, now)
-      return self.entries[alert.event]
-    if current.alert == alert:
-      if current.until is not None and alert.event not in self.waiting:
+  def raise_alert(self, alert: Alert, now: float, urgent: bool = False) -> Listing:
+    event = alert.event
+    current = self._current(event, now)
+    if current is not None and current.alert == alert:
+      current.again(now)
+      if current.until is not None and event not in self.waiting:
         current.until = now + ALERT_LIST_S
       return current
-    waiting = self.waiting.get(alert.event)
-    if waiting is None or waiting.alert != alert:
-      self.waiting[alert.event] = Listing(alert, now)
-    return self.waiting[alert.event]
+    queue = self.waiting.get(event, deque())
+    for listing in queue:
+      if listing.alert == alert:
+        listing.again(now)
+        if urgent and not listing.urgent and not listing.yielded:  # raised again by the executor: it moves up
+          queue.remove(listing)
+          listing.urgent = True
+          self._enqueue(listing)
+        return listing
+    listing = Listing(alert, now, urgent=urgent)
+    ended = self.ended.get(event)
+    if ended is not None and ended.alert == alert and now - ended.last <= SUSTAINED_GAP_S:
+      # raised all along: its listing ended because others waited, and it waits behind them (its key is now)
+      listing.urgent, listing.yielded, listing.run = False, True, ended.run + 1
+    if current is None and not queue and now >= self.free_at.get(event, -math.inf):
+      self.entries[event] = listing
+    else:
+      self._enqueue(listing)
+    return listing
+
+  def _enqueue(self, listing: Listing) -> None:
+    queue = self.waiting.setdefault(listing.alert.event, deque())
+    queue.insert(next((k for k, waiting in enumerate(queue) if waiting.key > listing.key), len(queue)), listing)
 
   def finished(self, listing: Listing, now: float) -> bool:
-    """The listing went out for its full time, or was replaced or dropped."""
-    if self.entries.get(listing.alert.event) is not listing and self.waiting.get(listing.alert.event) is not listing:
+    """The listing went out for its full time, or was dropped or skipped."""
+    event = listing.alert.event
+    if self.entries.get(event) is not listing and not any(w is listing for w in self.waiting.get(event, ())):
       return True
     return listing.until is not None and now > listing.until
+
+  def _drop_unrelayed(self, event: str, now: float) -> None:
+    """Nothing relays the alerts (selfdrived not up): any still waiting ALERT_PENDING_MAX_S after its first raise goes."""
+    for listing in [self.entries.get(event), *self.waiting.get(event, ())]:
+      if listing is not None and listing.until is None and now - listing.raised > ALERT_PENDING_MAX_S:
+        cloudlog.warning(f'navd: dropped unrelayed alert {listing.alert}')
+        if self.entries.get(event) is listing:
+          del self.entries[event]
+        else:
+          self.waiting[event].remove(listing)
+    if event in self.waiting and not self.waiting[event]:
+      del self.waiting[event]
 
   def listed(self, now: float, relayed: bool) -> list[Alert]:
     """The alerts to put in this tick's intent. relayed: selfdrived is running, so a listed alert reaches the driver."""
     out = []
-    for event in list(self.entries):
+    for event in list(dict.fromkeys([*self.entries, *self.waiting])):
+      if not relayed:
+        self._drop_unrelayed(event, now)
       entry = self._current(event, now)
       if entry is None:
         continue
       if entry.until is None:
         if not relayed:
-          if now - entry.raised > ALERT_PENDING_MAX_S:
-            cloudlog.warning(f'navd: dropped unrelayed alert {entry.alert}')
-            del self.entries[event]
-            self.waiting.pop(event, None)
           continue
-        entry.until = now + ALERT_LIST_S
+        entry.since, entry.until = now, now + ALERT_LIST_S
       out.append(entry.alert)
     return out
 

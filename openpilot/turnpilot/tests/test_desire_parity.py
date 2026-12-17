@@ -172,6 +172,7 @@ class TestParity(OpenpilotTestCase):
       self.assertTrue(tp.reader.fresh(tp.profile.intent.fresh_s))
     np.testing.assert_array_equal(queue.numpy(), 1)  # no clear without a route
     self.assertEqual(tp.status['clear_ok'], None)
+    self.assertEqual(tp.status['clear_seq_baseline'], 0 if publish else None)  # K10: written only on the first followed intent
     wait_status(tp.status)
 
     # the randomized drive reached every state the comparison is meant to cover

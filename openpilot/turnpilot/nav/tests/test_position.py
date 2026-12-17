@@ -13,6 +13,7 @@ import itertools
 import json
 import math
 import unittest
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,8 +25,8 @@ from openpilot.selfdrive.navigation.route import local_meters, nearest_segment
 from openpilot.sunnypilot.selfdrive.locationd.gps_fuser import GPS_LATENCY, GPS_TIMEOUT, GpsFuser
 from openpilot.turnpilot.nav import tuning
 from openpilot.turnpilot.nav.maneuvers import derive
-from openpilot.turnpilot.nav.position import (DEAD_RECKONING, DR_MAX_DISTANCE, DR_MAX_TIME, FIX_TIMEOUT, LATERAL, LOST, NO_PROGRESS,
-                                              NO_PROGRESS_TRAVEL, OK, SERVICES, Position, Progress, route_turns)
+from openpilot.turnpilot.nav.position import (CORNER_DRIFT, DEAD_RECKONING, DR_MAX_DISTANCE, DR_MAX_TIME, FIX_TIMEOUT, LATERAL, LOST,
+                                              NO_PROGRESS, NO_PROGRESS_TRAVEL, OK, SERVICES, Position, Progress, route_turns)
 from openpilot.turnpilot.nav.route_doc import RouteDoc, parse
 from openpilot.turnpilot.nav.tests.test_route_doc import DEMO_OSM, app_doc, load, walk
 
@@ -224,14 +225,20 @@ class DemoDrive(unittest.TestCase):
     errors, stds = approach_errors(self.route, self.ticks)
     self.assertGreaterEqual(np.mean(np.abs(errors) <= 3 * stds), 0.95)
 
-  def test_corner_cut_corrected_by_next_fix(self):
+  def test_corner_by_odometry_then_caught_up(self):
     # Through a 90 deg corner the car's path is shorter than the route's line through the vertex (the La Jolla right runs
-    # about 12 m short), so the first fix past the vertex is ahead of the odometry. The gate allows for the bend in between,
-    # and the next fix agrees with the estimate.
+    # about 12 m short), and the fixes past the vertex project that far ahead of the car's own progress. s never jumps
+    # (K1: it once moved 13.5 m in one tick 6 m before the vertex): over 40 m either side of each sharp turn it moves at
+    # most 3 m beyond the odometry in a tick, and from 30 m past the vertex the fixes agree with it within 3 m again.
     for m in maneuver_points(self.route):
       if abs(m.theta) >= 45:
-        after = [tick for tick in self.ticks if tick.error is not None and tick.truth > m.s][:2]
-        self.assertLess(abs(after[1].error), 3., m)
+        near = [(a, b) for a, b in itertools.pairwise(self.ticks) if m.s - 40. <= a.progress.s <= m.s + 40.]
+        self.assertGreater(len(near), 40)
+        jump = max(abs(b.progress.s - a.progress.s - demo_speed(b.t) * DT) for a, b in near)
+        self.assertLess(jump, 3., m)
+        after = [tick for tick in self.ticks if tick.error is not None and m.s + 30. <= tick.truth <= m.s + 100.]
+        self.assertGreaterEqual(len(after), 2)
+        self.assertLess(max(abs(tick.error) for tick in after), 3., m)
 
   def test_no_false_off_route(self):
     self.assertTrue(all(tick.progress.off_route is None for tick in self.ticks if tick.t < ON_ROUTE_UNTIL))
@@ -571,6 +578,179 @@ class TestSynthetic(Synthetic):
     self.assertIsNotNone(raised)
     self.assertEqual(raised[1], NO_PROGRESS)
     self.assertAlmostEqual(raised[0], NO_PROGRESS_TRAVEL / 2., delta=1.)
+
+
+VERTEX_NORTH = 300.  # m: the corner routes head north this far from walk()'s origin, then turn
+
+
+def corner_route(heading: float = 90.) -> RouteDoc:
+  """North VERTEX_NORTH m, then 300 m on `heading` (90: a right angle right turn)."""
+  route = parse(app_doc([(0., VERTEX_NORTH), (heading, 300.)], precision=6))
+  assert isinstance(route, RouteDoc), route
+  return route
+
+
+def local_point(east: float, north: float) -> tuple[float, float]:
+  """(lat, lon) east and north m of walk()'s origin, where the corner routes start."""
+  return walk([(0., north), (90., east)])[-1][-1]
+
+
+@dataclass(frozen=True)
+class Pose:
+  east: float  # m
+  north: float  # m
+  heading: float  # deg
+
+
+def turning_car(offset: float, radius: float, start: float) -> Callable[[float], Pose]:
+  """The car's pose u m along its own path on corner_route(): north from `start`, `offset` m right of the route, then a
+  right turn of `radius` onto the east leg, `offset` m right of it (south)."""
+  turn_in = VERTEX_NORTH - offset - radius  # north where the arc begins
+  arc = math.pi / 2 * radius
+  def pose(u: float) -> Pose:
+    north = start + u
+    if north <= turn_in:
+      return Pose(offset, north, 0.)
+    a = north - turn_in  # m along the arc
+    if a <= arc:
+      phi = a / radius
+      return Pose(offset + radius * (1. - math.cos(phi)), turn_in + radius * math.sin(phi), math.degrees(phi))
+    return Pose(offset + radius + a - arc, VERTEX_NORTH - offset, 90.)
+  return pose
+
+
+class Corner(Synthetic):
+  """corner_route(): the car at V m/s with a fix every other frame (10 Hz), each describing the car LATENCY before its
+  receipt, as a receiver's fix does."""
+  V = 8.
+  START = 200.  # m north of the route's start where the car begins: s 200, odometry truth s = START + u
+
+  def setUp(self):
+    super().setUp()
+    self.route = corner_route()
+    self.vertex = route_s(self.route, *local_point(0., VERTEX_NORTH))
+
+  def drive(self, pose: Callable[[float], Pose], end: float, start: float = START, odometry: float = 1.,
+            gaps: tuple[tuple[float, float], ...] = (), phase: int = 0) -> list[tuple[float, Progress]]:
+    """(u, progress) every frame until the car has driven `end` m; fixes on the frames of this phase, none while u lies in
+    a gap; vEgo is odometry x V."""
+    self.sm, position = submaster(), Position(self.route, start_s=start)
+    rows, u = [], 0.
+    for k in itertools.count():
+      u += self.V * DT
+      if u > end:
+        return rows
+      msgs = []
+      if k % 2 == phase and not any(a <= u < b for a, b in gaps):
+        p = pose(u - self.V * LATENCY)
+        msgs.append(gps_message(EXTERNAL, self.t + DT, *local_point(p.east, p.north), speed=self.V, bearing=p.heading))
+      rows.append((u, self.tick(position, odometry * self.V, *msgs)))
+    return rows
+
+  def route_s(self, p: Pose) -> float:
+    return route_s(self.route, *local_point(p.east, p.north))
+
+
+class TestCorner(Corner):
+  def test_curb_right_continuous(self):
+    # K1: a curb-side right from the right lane (4 m right of the route, 6 m curb radius). The car crosses the corner's
+    # bisector 4 m before the vertex by its own progress, and its fixes then project about 10 m past the vertex. s stays
+    # the car's own progress up to the vertex (the 5 m deadline lands 5 m before it, with s_std under the deadline's 2 m),
+    # never moves more than 3 m beyond the odometry in a frame, and once past the vertex it catches up with the shorter
+    # route: by 30 m past it, s is the fixes' projection again. gps and trusted stay up throughout.
+    pose = turning_car(4., 6., self.START)
+    rows = self.drive(pose, 160.)
+    def odometry(u: float) -> float:
+      return self.START + u
+    near = [(a, b) for a, b in itertools.pairwise(rows) if self.vertex - 40. <= odometry(b[0]) <= self.vertex + 40.]
+    self.assertLess(max(abs(b.s - a.s - self.V * DT) for (_, a), (_, b) in near), 3.)
+    approach = [abs(p.s - odometry(u)) for u, p in rows if self.vertex - 40. <= odometry(u) <= self.vertex]
+    self.assertLess(max(approach), 1.)
+    deadline = next(p for u, p in rows if self.vertex - p.s <= 5.)
+    self.assertLessEqual(deadline.s_std, tuning.load(tuning.PROVISIONAL).pulse.curb_deadline_max_std_m)
+    self.assertTrue(all(p.gps_state == OK and p.trusted and p.off_route is None for _, p in rows))
+    caught_up = [abs(p.s - self.route_s(pose(u))) for u, p in rows if odometry(u) >= self.vertex + 30.]
+    self.assertGreater(len(caught_up), 20)
+    self.assertLess(max(caught_up), 1.)
+
+  def test_swing_does_not_hold_s_back(self):
+    # K3: a wide right (20 m radius). In the swing toward the corner the car heads phi off the incoming leg and its fixes'
+    # projection advances at v cos(phi): it lags the car by R (phi - sin phi), 1.6 m at the bisector. The tracker adds
+    # that lag back, so s stays the car's own progress through the swing (it once trailed by 1-1.3 m at the bisector),
+    # and the fixes still keep s_std under the curb deadline's 2 m at the deadline. At a 2 m/s turn-in the bearing comes
+    # from a fix whose bearing accuracy is good (1 deg here, as the fuser's gyro-held heading).
+    pose = turning_car(4., 20., self.START)
+    for v in (8., 2.):
+      with self.subTest(v=v):
+        self.V = v
+        rows = self.drive(pose, 100.)
+        swing = [abs(p.s - (self.START + u)) for u, p in rows if self.vertex - 24. <= self.START + u <= self.vertex - 9.]
+        self.assertGreater(len(swing), 30)
+        self.assertLess(max(swing), 0.3)
+        deadline = next(p for u, p in rows if self.vertex - p.s <= 5.)
+        self.assertLess(deadline.s_std, tuning.load(tuning.PROVISIONAL).pulse.curb_deadline_max_std_m)
+
+  def test_outside_corner_holds_s(self):
+    # The car on the outside of the turn (4 m left of the route, 10 m radius: a left from the right lane, mirrored). Its
+    # path is longer than the route's: the fixes stop at the vertex while it swings around it, and its progress then runs
+    # 3.7 m ahead of the route's. s never moves more than 3 m beyond the odometry in a frame, the correction holds s
+    # rather than reversing it, gps and trusted stay up, and by 30 m past the vertex s is the fixes' projection again.
+    pose = turning_car(-4., 10., self.START)
+    rows = self.drive(pose, 160.)
+    near = [(a, b) for (_, a), (u, b) in itertools.pairwise(rows) if abs(self.START + u - self.vertex) <= 40.]
+    self.assertLess(max(abs(b.s - a.s - self.V * DT) for a, b in near), 3.)
+    self.assertGreaterEqual(min(b.s - a.s for a, b in near), 0.)
+    self.assertTrue(all(p.gps_state == OK and p.trusted and p.off_route is None for _, p in rows))
+    caught_up = [abs(p.s - self.route_s(pose(u))) for u, p in rows if self.START + u >= self.vertex + 30.]
+    self.assertGreater(len(caught_up), 20)
+    self.assertLess(max(caught_up), 1.)
+
+  def test_fast_correction_across_a_turn(self):
+    # After 215 m of dead reckoning with a 10% odometry error, s_std (about 11 m) is wider than any cut the corner could
+    # explain (3 m at 1.5 m lateral): the first fix past the turn is followed at once.
+    pose = turning_car(1.5, 1., 100.)
+    rows = self.drive(pose, 220., start=100., odometry=0.9, gaps=((1., 217.),))
+    i = next(i for i, (u, p) in enumerate(rows) if u >= 217. and p.trusted)
+    (u, back), before = rows[i], rows[i - 1][1]
+    self.assertEqual((before.gps_state, back.gps_state, back.trusted), (DEAD_RECKONING, OK, True))
+    self.assertGreater(self.route_s(pose(u)) - before.s, 20.)
+    self.assertLess(abs(back.s - self.route_s(pose(u))), 3.)
+
+  def test_straight_on_at_a_right_leaves_the_route(self):
+    # The car keeps north through the right turn, 4 m right of the route. Past the vertex its fixes project onto the turn's
+    # first metres; 30 m past it they lie 30 m from the route, and 3 s later (about 55 m past it at 8 m/s) the car is off
+    # route, as before the corner handling.
+    rows = self.drive(lambda u: Pose(4., self.START + u, 0.), 200.)
+    u, first = next((u, p) for u, p in rows if p.off_route)
+    self.assertEqual(first.off_route, LATERAL)
+    self.assertAlmostEqual(self.START + u, self.vertex + 30. + 3. * self.V, delta=2.)
+
+
+class TestBend(Corner):
+  def test_bend_never_spikes_s_std(self):
+    # K2: a 30 deg bend passed between two fixes adds 2.6 m of std (CORNER_DRIFT per rad) for the next fix's gate, but
+    # with fixes flowing the published s_std never crosses the curb deadline's 2 m for it (it once read 2.44 for one
+    # frame and skipped a right as positionUntrusted). Without fixes the bend shows in full: 2.6 m more than on a
+    # straight road after the same dead reckoning.
+    bend = math.radians(30.)
+    def pose(u: float) -> Pose:
+      north = self.START + u
+      if north <= VERTEX_NORTH:
+        return Pose(0., north, 0.)
+      past = north - VERTEX_NORTH
+      return Pose(past * math.sin(bend), VERTEX_NORTH + past * math.cos(bend), 30.)
+    def straight(u: float) -> Pose:
+      return Pose(0., self.START + u, 0.)
+    gate = tuning.load(tuning.PROVISIONAL).pulse.curb_deadline_max_std_m
+    stds = {}
+    for name, route, path in (('bend', corner_route(30.), pose), ('straight', straight_route(), straight)):
+      self.route = route
+      for phase in (0, 1):  # the bend passed on a frame with a fix, and on one without
+        rows = self.drive(path, 140., phase=phase)
+        self.assertLess(max(p.s_std for u, p in rows if abs(self.START + u - VERTEX_NORTH) <= 40.), gate, (name, phase))
+      stds[name] = self.drive(path, 140., gaps=((80., 140.),))[-1][1]
+    self.assertEqual(stds['bend'].gps_state, DEAD_RECKONING)
+    self.assertAlmostEqual(stds['bend'].s_std - stds['straight'].s_std, CORNER_DRIFT * bend, delta=0.2)
 
 
 if __name__ == '__main__':

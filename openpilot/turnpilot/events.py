@@ -8,6 +8,11 @@ other's text. selfdrived's own SubMaster lacks the intent service, so this modul
 polled every selfdrived frame through `tp_hold_prompt()` (U19). When intent is stale, or navd reports a fault, every
 event shows a hard-coded "navd not responding" text, never whatever navd wrote last.
 
+Faults. selfdrived calls `tp_hold_prompt()` every frame and the alert callbacks whenever a TurnPilot event is up; an
+exception there would crash selfdrived. Both catch it, log it (at most once per LOG_EVERY_S per entry point), and fall
+back: the hold prompt to False, so stock's resumeRequired banner stays, and each alert to its event's generic `unlisted`
+text, so the alert plannerd raised still shows and chimes. A reader that failed to build is not rebuilt every frame.
+
 This module imports only events_base, opendbc.car.structs, openpilot.cereal and TurnPilot modules, never sunnypilot's
 events.py, so either can be imported first.
 """
@@ -17,6 +22,7 @@ from dataclasses import dataclass
 
 from opendbc.car.structs import car
 from openpilot.cereal import custom, log
+from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import ET, Alert, AlertCallbackType, Priority
 from openpilot.turnpilot.intent import IntentReader
 from openpilot.turnpilot.nav import tuning
@@ -31,8 +37,10 @@ EventNameSP = custom.OnroadEventSP.EventName
 # Shorter than the 3 s prompt repeat (D2): the alert ends and alertSound returns to none before the next raise, so soundd
 # chimes again and the mici navigation panel comes back between prompts.
 ALERT_DURATION = 2.5
+LOG_EVERY_S = 60.  # s: a failing entry point is logged at most this often (selfdrived runs at 100 Hz)
 
 NAVD_STOPPED = ("Navigation stopped: navd not responding", "")
+NAV_STOPPED = ("Navigation stopped", "")  # NavSpeed's own handback while selfdrived still sees navd's intent fresh
 STOPPED_MID_TURN = ("TAKE CONTROL", "Navigation stopped mid-turn")
 
 Text = tuple[str, str]
@@ -61,9 +69,9 @@ TP_ALERTS: dict[int, TpAlert] = {
                                    AudibleAlertSP.tpPrompt, NAVD_STOPPED, ("Navigation prompt", "")),
   EventNameSP.tpNavSkip: TpAlert(ET.PERMANENT, AlertStatus.normal, Priority.LOWEST, VisualAlert.none,
                                  AudibleAlertSP.tpSkip, NAVD_STOPPED, ("Turn skipped", "")),
-  # NavSpeed raises these two on its own when intent stops (plan 5.9), so an unlisted one carries the stale text
+  # NavSpeed raises these two on its own: when intent stops (plan 5.9), and on its own faults, while intent is fresh
   EventNameSP.tpNavHandback: TpAlert(ET.PERMANENT, AlertStatus.userPrompt, Priority.LOWEST, VisualAlert.none,
-                                     AudibleAlertSP.tpHandback, NAVD_STOPPED, NAVD_STOPPED),
+                                     AudibleAlertSP.tpHandback, NAVD_STOPPED, NAV_STOPPED),
   EventNameSP.tpNavTakeControl: TpAlert(ET.WARNING, AlertStatus.userPrompt, Priority.LOWER, VisualAlert.steerRequired,
                                         AudibleAlert.promptRepeat, STOPPED_MID_TURN, STOPPED_MID_TURN),
 }
@@ -109,24 +117,59 @@ class IntentAlerts:
     return self.fresh(now) and self.reader.last.holdPrompt
 
 
+# What an alert shows when its text cannot be read: the event's generic text, built once at import
+FALLBACK_ALERTS: dict[int, Alert] = {event: spec.alert(spec.unlisted) for event, spec in TP_ALERTS.items()}
+
 _view: IntentAlerts | None = None
+_view_failed = False  # building the reader raised once: it is not rebuilt every frame
+_logged: dict[str, float] = {}  # entry point -> time of its last logged failure
+
+
+class ViewUnavailable(Exception):
+  pass
 
 
 def intent_alerts() -> IntentAlerts:
-  global _view
+  global _view, _view_failed
   if _view is None:
-    _view = IntentAlerts()
+    if _view_failed:
+      raise ViewUnavailable("the intent reader failed to build")
+    try:
+      _view = IntentAlerts()
+    except Exception:
+      _view_failed = True
+      raise
   return _view
 
 
+def _failed(where: str) -> None:
+  """Called from an except block: log the exception, at most once per LOG_EVERY_S for each entry point."""
+  try:
+    now = time.monotonic()
+    if now - _logged.get(where, -math.inf) >= LOG_EVERY_S:
+      _logged[where] = now
+      cloudlog.exception(f"turnpilot.events: {where} failed")
+  except Exception:
+    pass
+
+
 def tp_hold_prompt() -> bool:
-  """True while fresh intent shows "Car holding: press RES when clear" (plan 5.10). Called every selfdrived frame."""
-  return intent_alerts().hold_prompt(time.monotonic())
+  """True while fresh intent shows "Car holding: press RES when clear" (plan 5.10). Called every selfdrived frame.
+  False on any fault: stock's resumeRequired banner then stays."""
+  try:
+    return bool(intent_alerts().hold_prompt(time.monotonic()))
+  except Exception:
+    _failed('tp_hold_prompt')
+    return False
 
 
 def _callback(event: int) -> AlertCallbackType:
   def tp_alert(CP: car.CarParams, CS: car.CarState, sm, metric: bool, soft_disable_time: int, personality) -> Alert:
-    return TP_ALERTS[event].alert(intent_alerts().text(event, time.monotonic()))
+    try:
+      return TP_ALERTS[event].alert(intent_alerts().text(event, time.monotonic()))
+    except Exception:
+      _failed('alert')
+      return FALLBACK_ALERTS[event]
   return tp_alert
 
 

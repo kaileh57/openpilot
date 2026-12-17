@@ -195,7 +195,8 @@ class TestModelStatus(OpenpilotTestCase):
     dh = TurnPilotDesireHelper()
     big, small = native_runner(chestnut=True), stockdep_runner()
     dh.before_run(self.sm(), (big, small))
-    expected = {'layout': NATIVE, 'q': 100, 'big': True, 'clear_seq_applied': None, 'clear_ok': None, 'local_finish': False}
+    expected = {'layout': NATIVE, 'q': 100, 'big': True, 'clear_seq_applied': None, 'clear_ok': None, 'local_finish': False,
+                'clear_seq_baseline': None}
     self.assertEqual(wait_status(expected), expected)
 
     with mock.patch.object(dh, '_write_status', wraps=dh._write_status) as write:
@@ -209,7 +210,8 @@ class TestModelStatus(OpenpilotTestCase):
   def test_status_unknown_layout(self):
     dh = TurnPilotDesireHelper()
     dh.before_run(self.sm(), (object(),))
-    expected = {'layout': UNKNOWN, 'q': 132, 'big': False, 'clear_seq_applied': None, 'clear_ok': None, 'local_finish': False}
+    expected = {'layout': UNKNOWN, 'q': 132, 'big': False, 'clear_seq_applied': None, 'clear_ok': None, 'local_finish': False,
+                'clear_seq_baseline': None}
     self.assertEqual(wait_status(expected), expected)
 
   def test_status_records_each_clear(self):
@@ -218,7 +220,8 @@ class TestModelStatus(OpenpilotTestCase):
     dh.before_run(self.sm(), (runner,))
     dh.clear_pending, dh.clear_seq = True, 4
     dh.before_run(self.sm(), (runner,))
-    expected = {'layout': STOCK, 'q': 132, 'big': False, 'clear_seq_applied': 4, 'clear_ok': True, 'local_finish': False}
+    expected = {'layout': STOCK, 'q': 132, 'big': False, 'clear_seq_applied': 4, 'clear_ok': True, 'local_finish': False,
+                'clear_seq_baseline': None}
     self.assertEqual(wait_status(expected), expected)
 
     dh.clear_pending, dh.clear_seq = True, 5
