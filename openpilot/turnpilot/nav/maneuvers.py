@@ -2,7 +2,9 @@
 
 derive(doc) returns one Maneuver per step, at the step's first vertex, plus an arrival for documents whose last step is not
 an arrive step (v0 and v1 never carry one). Kinds follow section 3.2: the provider's ramp, fork, merge, straight and name-change
-labels win over geometry, then the heading change across the vertex decides. Corner speed follows section 5.8.
+labels win over geometry, then the heading change across the vertex decides, except that a provider ramp or fork of 60 deg
+or more is a turn (the demo's 97 deg on-ramp): a keep pulse cannot make the model take a near-90 deg corner. Corner speed
+follows section 5.8.
 
 Pure Python plus numpy: no cereal, Params or msgq.
 """
@@ -20,6 +22,7 @@ BEARING_NEAR, BEARING_FAR = 15., 30.  # m each side of the vertex: the chord who
 MIN_CHORD = 2.  # m: with less road than this between neighbouring maneuvers, a side has no bearing
 KEEP_ANGLE = 15.  # deg: below this a junction is a bend (none)
 TURN_ANGLE = 45.  # deg: from here a junction is a turn
+RAMP_TURN_ANGLE = 60.  # deg: a provider ramp or fork this sharp is a turn: a keep pulse cannot take a near-90 deg corner
 MANUAL_ANGLE = 135.  # deg: past this the turn needs near full lock, so the driver takes it
 CURB_T = 8.  # m: corner tangent length on the curb side (v1 Model 3 figure, re-measured at WP14)
 FAR_T = 12.  # m: on the far side
@@ -149,7 +152,7 @@ def classify(step: Step, theta: float, first: bool, measured: bool = True) -> st
   if not measured and step.action not in NONE_ACTIONS:
     return 'manual'
   if step.action in KEEP_ACTIONS:
-    return 'keep'
+    return 'turn' if angle >= RAMP_TURN_ANGLE else 'keep'
   if step.action in NONE_ACTIONS:
     return 'none'
   if angle >= TURN_ANGLE:

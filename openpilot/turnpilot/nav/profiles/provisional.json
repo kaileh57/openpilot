@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source": "NAV_PLAN.md provisional constants (v1 schedule, sections 5.1, 5.3, 5.5, 5.8, 5.9); re-measure with WP0, WP14 and R6",
+  "source": "NAV_PLAN.md provisional constants (v1 schedule, sections 5.1, 5.3, 5.5, 5.8, 5.9); response is plan-based and provisional from WP0's one replayed junction (seg 0 T, 2 warm pulses: dy30 +11 to +18 m, plan heading past 15 deg within 0.5 s); re-measure with WP0, WP14 and R6",
   "pulse": {
     "refresh_margin_frames": 6,
     "curb_window_m": 20.0,
@@ -26,8 +26,11 @@
     "done_margin_deg": 10.0
   },
   "response": {
-    "desire_prob": 0.3,
-    "window_s": 1.5
+    "window_s": 1.0,
+    "plan_dy_min_m": 5.0,
+    "plan_heading_min_deg": 15.0,
+    "plan_arc_m": 30.0,
+    "past_vertex_m": 10.0
   },
   "anchor": {
     "open_dy_m": 1.5,

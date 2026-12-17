@@ -89,6 +89,20 @@ class TestSynthetic(unittest.TestCase):
     left_exit = junction(352, 'off ramp|slight left', turn='Left')[1]
     self.assertEqual((left_exit.kind, left_exit.side), ('keep', 'left'))
 
+  def test_sharp_ramp_is_a_turn(self):
+    # A keep pulse cannot make the model take a near-90 deg corner (the demo's 97 deg on-ramp), so a provider ramp or fork of
+    # 60 deg or more is a turn, with the side and corner speed from geometry.
+    for label in ('on ramp|right', 'off ramp|slight right', 'RAMP_RIGHT', 'fork|right', 'FORK_RIGHT'):
+      for heading, kind in ((59, 'keep'), (60.5, 'turn'), (97, 'turn')):
+        with self.subTest(label=label, heading=heading):
+          ramp = junction(heading, label)[1]
+          self.assertEqual((ramp.kind, ramp.side), (kind, 'right'))
+          self.assertAlmostEqual(ramp.theta, heading, delta=1)
+    left = junction(263, 'on ramp|left', turn='Left')[1]
+    self.assertEqual((left.kind, left.side, left.curb), ('turn', 'left', False))
+    self.assertAlmostEqual(left.v_turn, corner_speed(left.R), places=6)
+    self.assertEqual(junction(302, 'fork|slight left', turn='Left')[1].kind, 'keep', 'a 58 deg left fork stays a keep')
+
   def test_u_turn(self):
     for label, heading in (('turn|uturn', 180), ('UTURN_LEFT', 180), (None, 180), (None, 220), ('turn|sharp right', 140)):
       with self.subTest(label=label, heading=heading):
@@ -149,15 +163,15 @@ class TestProviderTables(unittest.TestCase):
     self.assertEqual(len(GOOGLE_ACTIONS), 22)
     expected = {
       'TURN_LEFT': 'turn', 'TURN_RIGHT': 'turn', 'TURN_SHARP_LEFT': 'turn', 'TURN_SHARP_RIGHT': 'turn', 'TURN_SLIGHT_LEFT': 'turn',
-      'TURN_SLIGHT_RIGHT': 'turn', 'MANEUVER_UNSPECIFIED': 'turn', 'RAMP_LEFT': 'keep', 'RAMP_RIGHT': 'keep', 'FORK_LEFT': 'keep',
-      'FORK_RIGHT': 'keep', 'MERGE': 'none', 'STRAIGHT': 'none', 'NAME_CHANGE': 'none', 'DEPART': 'none', 'UTURN_LEFT': 'manual',
+      'TURN_SLIGHT_RIGHT': 'turn', 'MANEUVER_UNSPECIFIED': 'turn', 'RAMP_LEFT': 'turn', 'RAMP_RIGHT': 'turn', 'FORK_LEFT': 'turn',
+      'FORK_RIGHT': 'turn', 'MERGE': 'none', 'STRAIGHT': 'none', 'NAME_CHANGE': 'none', 'DEPART': 'none', 'UTURN_LEFT': 'manual',
       'UTURN_RIGHT': 'manual', 'ROUNDABOUT_LEFT': 'manual', 'ROUNDABOUT_RIGHT': 'manual', 'FERRY': 'manual', 'FERRY_TRAIN': 'manual',
       'DESTINATION': 'arrive',
     }
     self.assertEqual(set(expected), set(GOOGLE_ACTIONS))
     for name, kind in expected.items():
       with self.subTest(name=name):
-        self.assertEqual(junction(90, name)[1].kind, kind, 'on a 90 deg right-angle junction')
+        self.assertEqual(junction(90, name)[1].kind, kind, 'on a 90 deg right-angle junction (a 90 deg ramp or fork is a turn)')
     self.assertEqual(junction(90, 'NOT_A_MANEUVER')[1].kind, 'turn', 'an unknown value falls through to geometry')
 
   def test_osrm_type_modifier(self):
@@ -165,7 +179,7 @@ class TestProviderTables(unittest.TestCase):
       'turn|right': 'turn', 'turn|sharp right': 'turn', 'turn|slight right': 'turn', 'continue|right': 'turn', 'end of road|right': 'turn',
       'new name|right': 'none', 'notification|right': 'none', 'merge|slight right': 'none', 'continue|straight': 'none',
       'use lane|straight': 'none', 'exit roundabout|right': 'none', 'exit rotary|right': 'none', 'depart|': 'none',
-      'on ramp|right': 'keep', 'off ramp|right': 'keep', 'fork|right': 'keep', 'roundabout|right': 'manual', 'rotary|right': 'manual',
+      'on ramp|right': 'turn', 'off ramp|right': 'turn', 'fork|right': 'turn', 'roundabout|right': 'manual', 'rotary|right': 'manual',
       'roundabout turn|right': 'manual', 'turn|uturn': 'manual', 'arrive|right': 'arrive', 'teleport|right': 'turn',
     }
     self.assertTrue({key.split('|')[0] for key in expected} >= set(OSRM_ACTIONS))
@@ -173,6 +187,7 @@ class TestProviderTables(unittest.TestCase):
       with self.subTest(label=label):
         self.assertEqual(junction(90, label)[1].kind, kind)
     self.assertEqual(junction(30, 'turn|slight right')[1].kind, 'keep', 'a slight turn of 15-45 deg is a keep')
+    self.assertEqual(junction(30, 'off ramp|right')[1].kind, 'keep', 'a ramp under 60 deg is a keep')
 
   def test_theta_from_geometry_when_only_turn_exists(self):
     route = maneuvers(APP_V0.read_bytes())
@@ -191,7 +206,7 @@ class TestFixtures(unittest.TestCase):
     route = maneuvers(DEMO_OSM.read_bytes())
     self.assertEqual([(m.action, m.kind, m.side) for m in route], [
       ('depart', 'none', 'none'),  # depart
-      ('ramp', 'keep', 'right'),  # on ramp right
+      ('ramp', 'turn', 'right'),  # on ramp right: about 97 deg, so a turn
       ('merge', 'none', 'none'),  # merge slight left
       ('ramp', 'keep', 'right'),  # off ramp slight right
       ('turn', 'turn', 'right'),  # turn right
@@ -235,7 +250,8 @@ class TestFixtures(unittest.TestCase):
 
   def test_mapbox_pairs(self):
     demo = maneuvers(DEMO_OSM.read_bytes())
-    self.assertEqual([mapbox_pair(m) for m in demo], [('depart', 'straight'), ('on ramp', 'slight right'), ('merge', 'straight'),
+    # the 97 deg on-ramp is a turn for the car, so navInstruction carries the car's own reading of it
+    self.assertEqual([mapbox_pair(m) for m in demo], [('depart', 'straight'), ('turn', 'right'), ('merge', 'straight'),
                                                       ('off ramp', 'slight right'), ('turn', 'right'), ('turn', 'left'),
                                                       ('arrive', 'left')])
     self.assertEqual(mapbox_pair(junction(180, 'turn|uturn', turn='Left')[1]), ('turn', 'uturn'))

@@ -1,0 +1,384 @@
+"""Smoke tests of the WP13 replay harnesses that need no video: R3's bookkeeping, reference and crossing error, R4's skip-test
+bypass and A/B analysis on synthetic rows, the R4 -> R5 nav log, and R5's planner loop on a synthetic straight approach. One
+R3 test follows the cached segment-0 rlog of the demo drive and is skipped when the cache does not hold it."""
+import json
+import math
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+
+from openpilot.tools.turnpilot import offline
+from openpilot.tools.turnpilot import replay_follow as follow
+from openpilot.tools.turnpilot import replay_nav_model as r4
+from openpilot.tools.turnpilot import replay_planner as r5
+
+import openpilot.cereal.messaging as messaging
+from openpilot.cereal import custom, log
+from openpilot.common.prefix import OpenpilotPrefix
+from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.modeld.constants import ModelConstants
+from openpilot.turnpilot.intent import INTENT_VERSION, TP_INTENT
+from openpilot.turnpilot.nav import tuning
+from openpilot.turnpilot.nav.executor import GPS, Executor
+from openpilot.turnpilot.nav.maneuvers import derive
+from openpilot.turnpilot.nav.outputs import Counters
+from openpilot.turnpilot.nav.route_doc import parse
+from openpilot.turnpilot.nav.speed_model import command
+
+PROFILE = tuning.load(tuning.PROVISIONAL)
+DEMO = '5beb9b58bd12b691/0000010a--a51155e496'
+SEG0 = f'{DEMO}/0'
+EventNameSP = custom.OnroadEventSP.EventName
+
+
+def ref_fix(t: float, s: float, lateral: float = 0., speed: float = 10.) -> follow.RefFix:
+  return follow.RefFix(t, s, lateral, 1., speed)
+
+
+def straight(v: float = 10., until: float = 10., vertex: float = 100.) -> tuple[list[follow.RefFix], follow.Odo, float]:
+  """A car at constant speed along the route: fixes every 0.1 s, odometry every 0.05 s."""
+  ref = [ref_fix(round(t, 2), round(v * t, 2), speed=v) for t in np.arange(0., until + 1e-6, 0.1)]
+  odo = follow.Odo.build([(round(t, 2), v) for t in np.arange(0., until + 2., 0.05)])
+  return ref, odo, vertex
+
+
+def tick(t: float, s: float, v: float = 10., request=None) -> follow.Tick:
+  return follow.Tick(t=t, v=v, s=s, s_std=1.5, gps='ok', trusted=True, off_route=None, link='active', request=request, fault=False,
+                     fix_age=0.1)
+
+
+def corner_ticks(jump_at_d: float = 6., jump: float = 14.) -> list[follow.Tick]:
+  """10 m/s toward a vertex at s 100 whose projection jumps `jump` m ahead once d falls under jump_at_d."""
+  out = []
+  for t in np.arange(0., 10.5, 0.05):
+    s = 10. * round(t, 2)
+    out.append(tick(round(t, 2), s + (jump if 100. - s < jump_at_d else 0.)))
+  return out
+
+
+class TestFollowBookkeeping(unittest.TestCase):
+  def test_feed_hands_out_messages_up_to_each_tick(self):
+    feed = follow.Feed([follow.event('carState', t, vEgo=t) for t in (0.1, 0.2, 0.3)])
+    self.assertEqual(feed.next_ns, int(0.1 * 1e9))
+    self.assertEqual(len(feed.until(int(0.25e9))), 2)
+    self.assertEqual(feed.until(int(0.25e9)), [])
+    self.assertEqual(len(feed.until(int(1e9))), 1)
+    self.assertTrue(feed.done)
+    self.assertIsNone(feed.next_ns)
+
+  def test_newest_keeps_the_last_message_of_each_service(self):
+    got = follow.newest([follow.event('carState', 0.1, vEgo=1.), follow.event('carState', 0.2, vEgo=2.),
+                         follow.event('gpsLocationExternal', 0.15)])
+    self.assertEqual(set(got), {'carState', 'gpsLocationExternal'})
+    self.assertEqual(got['carState'].carState.vEgo, 2.)
+
+  def test_recorder_keeps_the_newest_and_counts(self):
+    rec = follow.Recorder()
+    self.assertIsNone(rec.last('carState'))
+    for v in (1., 2.):
+      msg = messaging.new_message('carState')
+      msg.carState.vEgo = v
+      rec.send('carState', msg.to_bytes())
+    self.assertEqual(rec.sent, {'carState': 2})
+    self.assertEqual(rec.last('carState').carState.vEgo, 2.)
+
+  def test_ref_at_interpolates_and_refuses_what_it_cannot_trust(self):
+    ref = [ref_fix(0., 0.), ref_fix(0.1, 1.), ref_fix(0.2, 2.)]
+    self.assertAlmostEqual(follow.ref_at(ref, 0.15), 1.5)
+    self.assertIsNone(follow.ref_at(ref, -1.))  # before the first fix
+    self.assertIsNone(follow.ref_at(ref, 1.))  # after the last
+    self.assertIsNone(follow.ref_at([ref_fix(0., 0.), ref_fix(1., 10.)], 0.5))  # a gap over REF_GAP_S
+    self.assertIsNone(follow.ref_at([ref_fix(0., 0., lateral=20.), ref_fix(0.1, 1.)], 0.05))  # off the route
+    jump = [ref_fix(0., 0.), ref_fix(0.1, 15.)]  # 15 m in 0.1 s at 10 m/s: a projection jump, not driving
+    self.assertIsNone(follow.ref_at(jump, 0.05))
+    self.assertAlmostEqual(follow.ref_at(jump, 0.05, consistent=False), 7.5)
+
+  def test_truth_carries_the_last_30m_on_odometry(self):
+    ref, odo, vertex = straight()
+    truth = follow.Truth(ref, odo, vertex)
+    self.assertAlmostEqual(truth.anchor.t, 7.)  # the first fix within TRUTH_ODO_M of the vertex
+    self.assertAlmostEqual(truth.d(5.05), 49.5)  # before it: the projection
+    self.assertAlmostEqual(truth.d(9.5), 5., places=3)  # after it: odometry
+    self.assertAlmostEqual(truth.d(11.), -10., places=3)  # past the vertex and the fixes: still odometry
+
+  def test_crossing_error_and_s_jump_see_a_corner_jump(self):
+    ref, odo, vertex = straight(until=12.)
+    turn = SimpleNamespace(kind='turn', s=vertex, step=4, side='right')
+    clean = follow.crossing([tick(round(t, 2), 10. * round(t, 2)) for t in np.arange(0., 10.5, 0.05)], ref, odo, [turn], math.inf)
+    self.assertLess(clean['pooled']['p95'], 0.01)
+    jumped = follow.crossing(corner_ticks(), ref, odo, [turn], math.inf)
+    row = jumped['maneuvers'][0]
+    self.assertAlmostEqual(row['worst_last_30m']['error'], -14., places=1)  # navd says 8 m past, the car is 6 m short
+    self.assertGreater(jumped['pooled']['p95'], follow.CROSSING_P95_M)
+    self.assertAlmostEqual(row['s_jump']['jump'], 14., places=1)
+    self.assertLess(row['s_jump']['d_after'], 0.)
+    self.assertIsNone(follow.crossing(corner_ticks(), ref, odo, [SimpleNamespace(kind='arrive', s=200., step=6, side='none')],
+                                      math.inf)['maneuvers'] or None)  # only turns and keeps
+
+  def test_requests_are_listed_once_per_seq(self):
+    ticks = [tick(1., 10., request=(1, 'offRoute', 858.)), tick(1.05, 10.5, request=(1, 'offRoute', 858.)),
+             tick(2., 20., request=(2, 'missedTurn', 870.))]
+    self.assertEqual([r['seq'] for r in follow.requests(ticks)], [1, 2])
+
+  def test_verdicts_follow_the_r3_criteria(self):
+    result = {'crossing': {'pooled': {'n': 10, 'p95': 1.}}, 'requests': [{'seq': 1, 'reason': 'offRoute', 't': 858.}],
+              'ok_on_old_fix': 0, 'longest_fix_gap_s': 0.2, 'faults': 0,
+              'window_centres': [{'reached': True, 'gate_would_skip': False}, {'reached': False}],
+              'timing': {'core_share_at_20hz': 0.002}}
+    v = follow.verdicts(result, departure=855., until=850.)
+    self.assertTrue(all(x['pass'] for x in v.values()), v)
+    self.assertEqual(v['gate_share_recorded']['measured']['share'], 0.)
+    early = dict(result, requests=[{'seq': 1, 'reason': 'offRoute', 't': 840.}, {'seq': 2, 'reason': 'offRoute', 't': 858.}])
+    self.assertFalse(follow.verdicts(early, 855., 850.)['reroute_after_departure']['pass'])
+    late = dict(result, requests=[{'seq': 1, 'reason': 'offRoute', 't': 861.}])
+    self.assertFalse(follow.verdicts(late, 855., 850.)['reroute_after_departure']['pass'])
+    self.assertFalse(follow.verdicts(dict(result, ok_on_old_fix=1), 855., 850.)['never_ok_on_old_fix']['pass'])
+    wide = dict(result, crossing={'pooled': {'n': 10, 'p95': 12.}})
+    self.assertFalse(follow.verdicts(wide, 855., 850.)['crossing_error_p95']['pass'])
+    self.assertFalse(follow.verdicts(dict(result, faults=1), 855., 850.)['no_faults']['pass'])
+
+  @unittest.skipUnless(offline.is_cached(offline.blob_url(SEG0, 'rlog.zst')), 'demo segment 0 rlog not cached')
+  def test_follow_runs_on_the_cached_segment_0_rlog(self):
+    doc = json.loads(Path(r5.DEMO_DOC).read_text())
+    opts = follow.Options(until=60.)
+    with OpenpilotPrefix('tp_replay_harness_test'):
+      replay = follow.follow(follow.stream([SEG0], follow.LOGGED), doc, follow.drive_t0(DEMO), opts)
+    result = follow.summarize(replay, doc, opts, until=60.)
+    self.assertGreater(len(replay.ticks), 1000)
+    self.assertEqual(result['faults'], 0)
+    self.assertEqual(result['ok_on_old_fix'], 0)
+    self.assertGreater(result['crossing']['pooled']['n'], 0)  # the on-ramp right at s 58.5 is in segment 0
+    self.assertLess(result['timing']['core_share_at_20hz'], 0.05)
+
+
+def frame_row(k: int, edge: int = 0, digest: str = 'a', v: float = 5., standstill: bool = False,
+              turn: tuple[float, float] = (0., 0.)) -> r4.FrameRow:
+  return r4.FrameRow(k, k * DT_MDL, v, standstill, True, 0, edge, digest, turn)
+
+
+def tick_row(k: int, stopping: bool = False, focus: r4.Focus | None = None) -> r4.TickRow:
+  return r4.TickRow(k, k * DT_MDL, None, 1.5, 'active', stopping, focus, None)
+
+
+def focus(d: float, idx: int = 4) -> r4.Focus:
+  return r4.Focus(idx=idx, side=1, kind='turn', curb=True, phase='armed', d=d, centre=12.5)
+
+
+class TestNavModelAnalysis(unittest.TestCase):
+  def test_bypass_records_the_first_skip_verdict_and_never_skips(self):
+    ex = r4.BypassExecutor.__new__(r4.BypassExecutor)
+    ex.would_skip = {}
+    track = SimpleNamespace(i=4, speed=SimpleNamespace(v_turn=1.6436))
+    with mock.patch.object(Executor, '_too_fast', side_effect=[False, True, True]):
+      self.assertFalse(ex._too_fast(track, None, 12., 60.))
+      self.assertFalse(ex._too_fast(track, None, 10.434, 41.049))
+      self.assertFalse(ex._too_fast(track, None, 9., 30.))
+    self.assertEqual(ex.would_skip, {4: {'d': 41.05, 'v': 10.43, 'v_turn': 1.64}})
+
+  def test_bypass_car_builds_bypass_executors_that_share_its_verdicts(self):
+    from opendbc.car.structs import car
+    route = SimpleNamespace(maneuvers=derive(parse(json.loads(Path(r5.DEMO_DOC).read_text()))))
+    vehicle = r4.BypassCar(params=car.CarParams(maxLateralAccel=2.5))
+    first, second = (vehicle.executor(route, PROFILE, Counters()) for _ in range(2))
+    self.assertIsInstance(first, r4.BypassExecutor)
+    self.assertIs(first.would_skip, vehicle.would_skip)
+    self.assertIs(second.would_skip, vehicle.would_skip)
+    self.assertIs(r4.navd_module.Executor, Executor)  # the patch ends with the call
+
+  def test_non_turn_frames_skip_q_frames_after_an_edge_or_clear(self):
+    q = 4
+    b = [frame_row(k, edge=3 if k == 5 else 0) for k in range(30)]
+    a = [frame_row(k, digest='z' if k in (8, 17, 20) else 'a') for k in range(30)]
+    got = r4.non_turn_match(b, a, clears=[15], q=q)
+    self.assertEqual(got['checked'], 20)  # 0-4, 10-14 and 20-29
+    self.assertEqual(got['first_mismatches'], [20])  # 8 follows the edge at 5, 17 the clear at 15
+
+  def test_bad_edges_are_at_standstill_or_while_stopping(self):
+    edges = [frame_row(2, edge=6, standstill=True, v=0.), frame_row(4, edge=6), frame_row(8, edge=6)]
+    ticks = [tick_row(k, stopping=k == 3) for k in range(10)]
+    self.assertEqual([e['k'] for e in r4.bad_edges(edges, ticks)], [2, 4])
+
+  def test_nav_edges_are_the_ones_only_the_route_arm_took(self):
+    b = [frame_row(k, edge=6 if k in (3, 7) else 0) for k in range(10)]
+    a = [frame_row(k, edge=6 if k == 7 else 0) for k in range(10)]
+    self.assertEqual([r.k for r in r4.nav_edges(b, a)], [3])
+    self.assertEqual([r.k for r in r4.nav_edges(b, None)], [3, 7])
+
+  def test_d_jumps_find_a_corner_projection_jump(self):
+    ticks, rows = [], []
+    d = 20.
+    for k in range(40):
+      d = d - 0.5 if k else d
+      if k == 28:
+        d -= 14.
+      ticks.append(tick_row(k, focus=focus(d)))
+      rows.append(frame_row(k, v=10.))
+    got = r4.d_jumps(ticks, rows, follow.TRUTH_ODO_M)[4]
+    self.assertAlmostEqual(got['jump'], 14.)
+    self.assertLess(got['d_after'], 0.)
+
+  def test_decay_compares_the_clear_with_its_fork(self):
+    arm = r4.Arm('B')
+    after = [0.5, 0.2, 0.05] + [0.01] * 17
+    arm.rows = [frame_row(k, digest='b', turn=(0., 0.9 if k < 10 else after[k - 10])) for k in range(30)]
+    no_clear = [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.15, 0.08, 0.05]
+    arm.forks = [r4.Fork(10, None, 1, [(10 + j, 'b' if j == 7 else 'f', (0., p)) for j, p in enumerate(no_clear)])]
+    got = r4.decay(arm)[0]
+    self.assertEqual(got['frames_to_decay'], {'clear': 2, 'no_clear': 8})
+    self.assertEqual(got['rejoined_k'], 17)
+    self.assertTrue(got['faster'])
+
+  def test_verdicts_name_turns_that_never_pulsed(self):
+    def maneuver(idx: int, events: list[dict], trigger=None) -> dict:
+      return {'idx': idx, 'kind': 'turn', 'gate': {'s_std': 1.5}, 'first_trigger': trigger, 'events': events}
+    base = {'blocked_carControl': 10, 'logged_lat_off': 0, 'pulses': [{'idx': 2, 'trigger': GPS, 'd_ref': 4.99, 'planned_d': 5.,
+                                                                       'landed': True}],
+            'maneuvers': [maneuver(2, [{'what': 'pulse'}], GPS),
+                          maneuver(1, [{'what': 'skipped', 'cause': 'positionUntrusted', 'd': 4.91}])],
+            'responses': [], 'anchors': {}, 'nav_edges': [], 'bad_edges': [], 'decay': [], 'non_turn': None, 'faults': 0,
+            'timing': {'core_share_at_20hz': 0.004}}
+    v = r4.verdicts(base)
+    self.assertTrue(v['pulses_on_trigger']['pass'])
+    self.assertEqual(v['pulses_on_trigger']['measured']['skipped_in_window'], [(1, 'turn', 'positionUntrusted', 4.91)])
+    missed = dict(base, maneuvers=base['maneuvers'] + [maneuver(4, [{'what': 'missed', 'cause': 'notTaken'}])])
+    v = r4.verdicts(missed)
+    self.assertFalse(v['pulses_on_trigger']['pass'])
+    self.assertEqual(v['pulses_on_trigger']['measured']['never_pulsed'], [(4, 'turn', ['missed'])])
+    self.assertFalse(v['non_turn_frames_match']['pass'])  # not exercised is not a pass
+    self.assertFalse(v['clear_decays_faster']['pass'])
+
+
+def intent_event(ns: int, d: float, v_turn: float = 1.84, d_ti: float = 5.):
+  msg = messaging.new_message(TP_INTENT, valid=True)
+  it = getattr(msg, TP_INTENT)
+  it.version = INTENT_VERSION
+  it.state, it.routeId, it.maneuverIdx, it.maneuverKind, it.maneuverSide = 'active', 'r1', 1, 'turn', 'right'
+  it.phase = 'committed' if d <= PROFILE.pulse.far_lead_max_m else 'armed'
+  it.maneuverDistance, it.vTurn, it.turnInDistance = d, v_turn, d_ti
+  it.vTarget = command(d, v_turn, PROFILE.approach, d_ti)
+  msg.logMonoTime = ns
+  return msg
+
+
+def stamped(name: str, ns: int, **fields):
+  msg = messaging.new_message(name)
+  for key, value in fields.items():
+    setattr(getattr(msg, name), key, value)
+  msg.logMonoTime = ns
+  return msg
+
+
+def model_event(ns: int, v: float):
+  """A straight plan at v (a whisker of yaw rate: SCC vision divides by it) with no lead."""
+  msg = messaging.new_message('modelV2')
+  t = [float(x) for x in ModelConstants.T_IDXS]
+  zeros = [0.] * len(t)
+  m = msg.modelV2
+  m.position = log.XYZTData(t=t, x=[v * x for x in t], y=zeros, z=zeros)
+  m.velocity = log.XYZTData(t=t, x=[v] * len(t), y=zeros, z=zeros)
+  m.orientation = log.XYZTData(t=t, x=zeros, y=zeros, z=[1e-3 * x for x in t])
+  m.orientationRate = log.XYZTData(t=t, x=zeros, y=zeros, z=[1e-3] * len(t))
+  for j, lead in enumerate(m.init('leadsV3', len(ModelConstants.LEAD_T_OFFSETS))):
+    lead.probTime = ModelConstants.LEAD_T_OFFSETS[j]
+    lead.t = ModelConstants.LEAD_T_IDXS
+    lead.x = [200.] * len(ModelConstants.LEAD_T_IDXS)
+    lead.v = lead.a = [0.] * len(ModelConstants.LEAD_T_IDXS)
+  msg.logMonoTime = ns
+  return msg
+
+
+def approach_log(v_logged: float = 10., d0: float = 200., past: float = 20.) -> list[bytes]:
+  """A nav log of a logged car that never slows, its intents counting down to a 90 deg curb-side right (v_turn 1.84)."""
+  out = [stamped('carParams', 0, maxLateralAccel=2.5).to_bytes()]
+  n = int((d0 + past) / (v_logged * DT_MDL))
+  for k in range(n):
+    ns = int(1e9 + k * DT_MDL * 1e9)
+    out.append(stamped('carState', ns - 1000, vEgo=v_logged, vCruise=v_logged * 3.6).to_bytes())
+    out.append(model_event(ns, v_logged).to_bytes())
+    out.append(intent_event(ns, d0 - k * v_logged * DT_MDL).to_bytes())
+  return out
+
+
+class TestPlannerHarness(unittest.TestCase):
+  def test_point_mass_lags_the_target_and_holds_at_standstill(self):
+    v, a, dx = r5.point_mass(10., 0., 1., 0.25)
+    self.assertAlmostEqual(a, 0.2)
+    self.assertAlmostEqual(v, 10.01)
+    self.assertAlmostEqual(dx, 10.005 * DT_MDL)
+    v, a, _ = r5.point_mass(0.02, -1., -1., 0.25)
+    self.assertEqual(v, 0.)
+    self.assertEqual(a, 0.)  # a stopped car is not braking
+
+  def test_next_index_goes_by_distance_and_runs_on_through_stops(self):
+    frames = [r5.Frame(k, odo, None, None, None, None) for k, odo in enumerate((0., 1., 2., 2., 2., 3., 4.))]
+    self.assertEqual(r5.next_index(frames, 0, 1.5, 5., 0), (1, 0, False))
+    self.assertEqual(r5.next_index(frames, 1, 2., 5., 0), (2, 0, False))  # never into the logged car's stop by distance
+    self.assertEqual(r5.next_index(frames, 2, 2., 0., 0), (3, 0, False))  # both stand: the log runs on in time
+    self.assertEqual(r5.next_index(frames, 2, 2.5, 3., 0), (3, 0, False))  # the logged car stands, this one rolls up
+    moving = [r5.Frame(k, float(k), None, None, None, None) for k in range(4)]
+    self.assertEqual(r5.next_index(moving, 1, 1., 0., r5.STALL_FRAMES - 1), (1, r5.STALL_FRAMES, False))
+    self.assertEqual(r5.next_index(moving, 1, 1., 0., r5.STALL_FRAMES), (2, r5.STALL_FRAMES, True))
+    self.assertEqual(r5.next_index(moving, 1, 1.2, 0.06, 0), (1, 1, False))  # creeping short of the next frame
+    self.assertEqual(r5.next_index(moving, 1, 1.2, 0.06, r5.STALL_FRAMES), (1, r5.STALL_FRAMES + 1, False))
+    self.assertEqual(r5.next_index(moving, 1, 1.2, 0.06, r5.CREEP_FRAMES), (2, r5.CREEP_FRAMES, True))
+    self.assertEqual(r5.next_index(moving, 1, 2.1, 3., r5.STALL_FRAMES), (2, 0, False))  # reaching a frame ends the stall
+
+  def test_intent_follows_the_simulated_car_between_log_frames(self):
+    frames = [r5.Frame(k, 0.5 * k, None, messaging.log_from_bytes(intent_event(k, 50. - 0.5 * k).to_bytes()), None, None)
+              for k in range(3)]
+    mid = getattr(r5.intent_for(frames, 0, 0.25), TP_INTENT)
+    self.assertAlmostEqual(mid.maneuverDistance, 49.75)
+    first, second = (getattr(frames[k].intent, TP_INTENT).vTarget for k in range(2))
+    self.assertAlmostEqual(mid.vTarget, (first + second) / 2, places=4)
+    self.assertIs(r5.intent_for(frames, 2, 1.25), frames[2].intent)  # the last frame: nothing to interpolate toward
+    other = messaging.log_from_bytes(intent_event(1, 49.5).to_bytes()).as_builder()
+    getattr(other, TP_INTENT).maneuverIdx = 2
+    frames[1].intent = other.as_reader()
+    self.assertIs(r5.intent_for(frames, 0, 0.25), frames[0].intent)  # a different maneuver ahead: no blend
+
+  def test_odometer_d_replaces_navd_d_inside_30m(self):
+    rows = [SimpleNamespace(d=d, x=x) for d, x in ((40., 0.), (35., 5.), (31., 9.), (28., 12.), (20., 20.), (-8., 26.))]
+    self.assertEqual(r5.odometer_d(rows), [40., 35., 31., 28., 20., 14.])
+    first_inside = [SimpleNamespace(d=d, x=x) for d, x in ((20., 0.), (-8., 6.))]
+    self.assertEqual(r5.odometer_d(first_inside), [20., -8.])
+
+  def test_rate_bound_is_read_from_the_document_turn(self):
+    speeds = [(3.68, False), (1.6436, True)]
+    self.assertTrue(r5.rate_bound_for(1.64, speeds))
+    self.assertFalse(r5.rate_bound_for(3.683, speeds))
+    self.assertIsNone(r5.rate_bound_for(2.5, speeds))
+
+  def test_tp_events_never_change_engagement(self):
+    rows = [r5.Row(0, 0., 0., 5., 0., 0., 0, 0, 255., None, None, None, None, None, (EventNameSP.tpNavInfo, EventNameSP.tpNavSkip))]
+    got = r5.events(r5.Run(rows))
+    self.assertEqual(set(got), {'tpNavInfo', 'tpNavSkip'})
+    self.assertTrue(all(e['turnpilot'] and not e['engagement'] for e in got.values()))
+
+  def test_nav_log_round_trip_and_planner_on_a_straight_approach(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      path = Path(tmp) / 'approach_nav.rlog.zst'
+      r4.write_nav_log(path, approach_log())
+      nav_log = r5.read_nav_log(path)
+    self.assertEqual(nav_log.max_lateral_accel, 2.5)
+    self.assertEqual(len(nav_log.frames), 440)
+    self.assertTrue(all(f.intent is not None for f in nav_log.frames))
+    self.assertAlmostEqual(nav_log.frames[100].odo - nav_log.frames[0].odo, 50., places=3)
+
+    with OpenpilotPrefix('tp_replay_planner_test'):
+      run = r5.simulate(nav_log, True, PROFILE, e2e=False)
+    turn = r5.turns(run, [(1.84, True)], PROFILE)[0]
+    self.assertIsNotNone(turn['bind'])
+    self.assertIsNotNone(turn['turn_in'])
+    self.assertTrue(turn['turn_in_ok'], turn)
+    self.assertLess(turn['turn_in']['v'], 1.84 + PROFILE.approach.skip_tol_rate_mps)
+    self.assertGreaterEqual(turn['min_a'], PROFILE.approach.a_cruise_min_mps2 - 1e-6)
+    self.assertEqual(run.stalls, 0)
+    self.assertGreater(len(run.rows), len(nav_log.frames))  # the simulated car slows; the logged one did not
+
+
+if __name__ == '__main__':
+  unittest.main()

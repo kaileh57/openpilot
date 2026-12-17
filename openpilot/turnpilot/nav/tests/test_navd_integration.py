@@ -1,0 +1,863 @@
+"""WP17: navd as the manager runs it (car=Car()), wired to position, the executor, lanes, resume, tuning, the model status and
+managerState (plan 7 WP17), in-process under OpenpilotPrefix on a simulated clock, except the CPU test, which runs the real
+loop in a child process at 20 Hz against real msgq.
+
+The demo drive replays demo_gps.json open loop: the car keeps the speeds the human drove, so turns the human took faster than
+their corner speed are skipped and rerouted, as on the car without a model that slows. A phone stand-in answers each reroute
+from where the car is: the rest of the OSM route while the car is on it (once it is past a turn the request says to avoid),
+then the road the car took (track_to_doc). The committed-turn fields come from a closed loop on a synthetic corner, where
+test_executor's simulated model and car answer navd's pulses and clears and follow its vTarget.
+"""
+import copy
+import functools
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+import openpilot.cereal.messaging as messaging
+from opendbc.car.structs import car
+from openpilot.cereal import custom
+from openpilot.common.params import Params
+from openpilot.common.prefix import OpenpilotPrefix
+from openpilot.selfdrive.navigation.route import cumulative_distance, local_meters
+from openpilot.sunnypilot.selfdrive.locationd.gps_fuser import GpsFuser
+from openpilot.tools.turnpilot.track_to_doc import build as track_doc
+from openpilot.system.manager.process_config import managed_processes
+from openpilot.turnpilot import desire, modeld_hooks
+from openpilot.turnpilot.intent import INTENT_VERSION, NO_CAP, TP_INTENT
+from openpilot.turnpilot.nav import navd as navd_module
+from openpilot.turnpilot.nav.executor import CHIME_GAP_S, DEFAULT_Q, PRIUS, Executor
+from openpilot.turnpilot.nav.link import ROUTE_KEY
+from openpilot.turnpilot.nav.navd import (CAR_PARAMS_KEY, CAR_PARAMS_WAIT_S, CLEAR_CONFIRM_S, CLEAR_UNSUPPORTED, EXECUTOR_INPUTS,
+                                          LANE_TIMER_KEY, MAP_STOPPED, MAPSD, MODEL_CHANGED, MODEL_STATUS_KEY, NO_SPEED_CONTROL,
+                                          RHD_KEY, START_WAIT_S, WIND_HOLD_S, SUBSCRIBES, UNCALIBRATED, UNKNOWN_LAYOUT, Car,
+                                          NavD, degraded)
+from openpilot.turnpilot.nav.outputs import EVENT_IDS, Counters, Guidance
+from openpilot.turnpilot.nav.position import Progress
+from openpilot.turnpilot.nav.resume import RES_TEXT
+from openpilot.turnpilot.nav.tests.test_executor import Sim, make_model, services
+from openpilot.turnpilot.nav.tests.test_navd import REPO, Recorder, device_state, route_doc, selfdrive_state
+from openpilot.turnpilot.nav.tests.test_position import (EXTERNAL, FUSER_PHASE, LATENCY, YAW_SPEED_MIN, demo_fixes, demo_route, fused_message,
+                                                         gps_message, route_s)
+from openpilot.turnpilot.nav.tests.test_route_doc import DEMO_OSM, PLANO, app_doc, gz, load
+
+DT = 0.05
+CLOCK = 1000.
+EVENT_NAMES = {v: k for k, v in EVENT_IDS.items()}
+DEMO_END = 863.  # s: past DEPARTURE (855 s), once the drive has left the route and the phone has answered
+ANSWER_S = 1.5  # the phone stand-in answers a request this long after it opens
+PAST_AVOIDED_M = 5.  # and, when the request names a turn to avoid, once the car is this far past it
+ON_ROUTE_M = 30.  # the car is on the OSM route within this
+BY_DESIGN_DEFAULT = {'fault', 'faultCause'}  # navd's own tick failures; test_navd injects one
+READY_S = CAR_PARAMS_WAIT_S + 1.  # onroad this long, navd has read CarParams and built the executor
+CPU_WINDOW_S = 15.
+CPU_WARMUP_S = 4.
+CPU_LIMIT = 0.05  # of one core
+
+
+def car_params(long_control: bool = True, max_lateral_accel: float = PRIUS.max_lateral_accel) -> bytes:
+  cp = car.CarParams.new_message()
+  cp.openpilotLongitudinalControl = long_control
+  cp.maxLateralAccel = max_lateral_accel
+  return cp.to_bytes()
+
+
+def model_status(layout: str = 'stock', q: int = DEFAULT_Q, applied: int | None = None, ok: bool | None = None) -> dict:
+  return {'layout': layout, 'q': q, 'big': False, 'clear_seq_applied': applied, 'clear_ok': ok, 'local_finish': False}
+
+
+def event(name: str, t: float, body=None):
+  msg = messaging.new_message(name, valid=True)
+  if body is not None:
+    setattr(msg, name, body)
+  msg.logMonoTime = int(t * 1e9)
+  return msg.as_reader()
+
+
+def manager_state(t: float, running: bool = True, should_run: bool = True):
+  msg = messaging.new_message('managerState', valid=True)
+  proc = msg.managerState.init('processes', 1)[0]
+  proc.name, proc.running, proc.shouldBeRunning = MAPSD, running, should_run
+  proc.exitCode = 0 if running or not should_run else -11
+  msg.logMonoTime = int(t * 1e9)
+  return msg.as_reader()
+
+
+def inputs(t: float, v: float = 10., **kw) -> list:
+  """Every executor input for one tick, from test_executor's services()."""
+  return [event(name, t, body) for name, body in services(kw.pop('model', None) or make_model(v=max(v, 0.1)), v=v, **kw).items()]
+
+
+def rising(intents: list, text1: str) -> int:
+  """How many times an alert with this text1 starts being listed."""
+  count, before = 0, False
+  for intent in intents:
+    now = any(a.text1 == text1 for a in intent.alerts)
+    count += now and not before
+    before = now
+  return count
+
+
+class Rig:
+  """navd as main() builds it, on a simulated clock: each tick feeds a real SubMaster through update_msgs."""
+
+  def __init__(self, long_control: bool | None = True, status: dict | None = None, **kw) -> None:
+    self.params = Params()
+    if long_control is not None:
+      self.params.put(CAR_PARAMS_KEY, car_params(long_control, **kw), block=True)
+    self.params.put(MODEL_STATUS_KEY, status or model_status(), block=True)
+    self.sm = messaging.SubMaster(list(SUBSCRIBES))
+    self.pm = Recorder()
+    self.navd = NavD(self.sm, self.pm, self.params, car=Car())
+    self.t = CLOCK
+    self.selfdrive = True  # selfdrived runs, so listed alerts reach the driver
+    self.logged: list[tuple[str, dict]] = []
+
+  def log(self, name: str, *args, **kw) -> None:
+    self.logged.append((name, kw))
+
+  def tick(self, msgs: list = (), started: bool = True, dt: float = DT) -> None:
+    self.t += dt
+    selfdrive = [selfdrive_state(self.t)] if started and self.selfdrive else []
+    self.sm.update_msgs(self.t, [device_state(self.t, started), *selfdrive, *msgs])
+    self.navd.tick(self.t)
+    if self.navd.job is not None:
+      self.navd.job.result()
+
+  def run(self, seconds: float, make=lambda t: [], started: bool = True, dt: float = DT) -> None:
+    for _ in range(round(seconds / dt)):
+      self.tick(make(self.t + dt), started, dt)
+
+  def send(self, doc: dict) -> None:
+    """Write the route param parked, and tick until navd has parsed and offered it."""
+    self.params.put(ROUTE_KEY, doc, block=True)
+    self.navd.next_poll = -math.inf
+    self.run(1., started=False, dt=0.5)
+
+  def intents(self) -> list:
+    return [m.customReserved19 for m in self.pm.messages(TP_INTENT)]
+
+  def maneuver_events(self) -> list[dict]:
+    return [kw for name, kw in self.logged if name == 'turnpilot.maneuver']
+
+  def close(self) -> None:
+    """Stop the parse worker, and wait for the asynchronous Params writes (the link's status) before the prefix goes."""
+    self.navd.close()
+    self.params._finalizer()
+
+
+class Case(unittest.TestCase):
+  def setUp(self):
+    self.enterContext(OpenpilotPrefix())
+    self.log_patch = self.enterContext(patch.object(navd_module.cloudlog, 'event'))
+
+  def rig(self, **kw) -> Rig:
+    rig = Rig(**kw)
+    self.addCleanup(rig.close)
+    self.log_patch.side_effect = rig.log
+    return rig
+
+
+# The demo drive
+
+def trimmed(doc: dict, s_car: float, route_id: str, answers: int, parent: str) -> dict:
+  """The OSRM document from s_car on: what a phone answers while the car is still on the route."""
+  out = copy.deepcopy(doc)
+  steps = out['osrm']['steps']
+  lengths = [float(cumulative_distance(np.asarray(step['geometry']['coordinates'], dtype=float))[-1]) for step in steps[:-1]]
+  ends = np.cumsum(lengths)
+  k = min(int(np.searchsorted(ends, s_car, side='right')), len(lengths) - 1)
+  start = float(ends[k] - lengths[k])
+  points = np.asarray(steps[k]['geometry']['coordinates'], dtype=float)
+  cum = cumulative_distance(points)
+  along = min(max(s_car - start, 0.), cum[-1] - 1.)
+  j = min(int(np.searchsorted(cum, along, side='right')) - 1, len(points) - 2)
+  p0 = points[j] + (along - cum[j]) / max(cum[j + 1] - cum[j], 1e-6) * (points[j + 1] - points[j])
+  coords = [p0.tolist(), *points[j + 1:].tolist()]
+  first = steps[k]
+  meters = float(cumulative_distance(np.asarray(coords))[-1])
+  first.update(distance=round(meters, 1), duration=round(first['duration'] * meters / max(first['distance'], 1.), 1),
+               geometry={'type': 'LineString', 'coordinates': coords}, intersections=[{'location': p0.tolist(), 'bearings': [0], 'out': 0}],
+               maneuver={'type': 'depart', 'location': p0.tolist(), 'bearing_before': 0, 'bearing_after': first['maneuver']['bearing_after']})
+  out['osrm']['steps'] = [first, *steps[k + 1:]]
+  out.update(id=route_id, answers=answers, parent=parent, origin={'lat': float(p0[1]), 'lon': float(p0[0])})
+  return out
+
+
+class Phone:
+  """Answers each reroute request ANSWER_S after it opens, from where the car is."""
+
+  def __init__(self, rig: Rig) -> None:
+    self.rig = rig
+    self.doc = load(DEMO_OSM)
+    self.route = demo_route()
+    self.answered: set[int] = set()
+
+  def update(self, fixes: np.ndarray, t: float, k: int, v: float) -> None:
+    request = self.rig.navd.link.request
+    if request is None or request.seq in self.answered or self.rig.t - request.since < ANSWER_S:
+      return
+    lat, lon = fixes[max(k - 1, 0), 1:3]
+    s_car = route_s(self.route, lat, lon)
+    if request.avoid is not None and s_car < route_s(self.route, request.avoid['lat'], request.avoid['lon']) + PAST_AVOIDED_M:
+      return
+    self.answered.add(request.seq)
+    route_id, parent = f'phone-{request.seq}', self.rig.navd.link.current_id
+    on_route = np.linalg.norm(local_meters(self.route.path, (lon, lat)), axis=1).min() < ON_ROUTE_M
+    if on_route and request.reason != 'offRoute':
+      doc = trimmed(self.doc, s_car + v, route_id, request.seq, parent)
+    else:
+      doc = track_doc(fixes, start=t, route_id=route_id, answers=request.seq, parent=parent)
+    self.rig.params.put(ROUTE_KEY, doc, block=True)
+
+
+@functools.cache
+def demo_drive() -> dict:
+  """navd over the demo fixtures, from a parked start with the OSM route sent, to DEMO_END."""
+  fixes = demo_fixes()
+  t_fix = fixes[:, 0] - LATENCY
+  bearing = np.degrees(np.unwrap(np.radians(fixes[:, 4])))
+  with OpenpilotPrefix(), patch.object(navd_module.cloudlog, 'event') as log:
+    rig = Rig()
+    log.side_effect = rig.log
+    rig.t = CLOCK - 5.
+    rig.send(load(DEMO_OSM))
+    phone, fuser = Phone(rig), GpsFuser()
+    queued: list = []
+    gps = gps_t = None
+    maneuvers: dict[str, list] = {}
+    k = 0
+    for t in np.arange(DT, DEMO_END, DT).tolist():
+      now = CLOCK + t
+      v = float(np.interp(t, t_fix, fixes[:, 3]))
+      a = float(np.interp(t + 0.5, t_fix, fixes[:, 3]) - np.interp(t - 0.5, t_fix, fixes[:, 3]))
+      yaw_rate = float(np.interp(t + 0.25, t_fix, bearing) - np.interp(t - 0.25, t_fix, bearing)) / 0.5
+      msgs = inputs(now, v, a=a, yaw_deg=float(np.interp(t, t_fix, bearing)), v_cruise=40., a_target=a,
+                    curvature=(math.radians(yaw_rate) / v if v > 1. else 0.,) * 2, standstill=v < 0.05)
+      while k < len(fixes) and fixes[k, 0] <= t:
+        msg = gps_message(EXTERNAL, CLOCK + float(fixes[k, 0]), *fixes[k, 1:6].tolist())
+        msgs.append(msg)
+        queued.append((CLOCK + float(fixes[k, 0]), msg.gpsLocationExternal))
+        k += 1
+      while queued and queued[0][0] <= now - FUSER_PHASE:
+        gps_t, gps = queued.pop(0)
+        fuser.update_gps(gps_t, gps, LATENCY)
+      fuser.predict(now - FUSER_PHASE, v, math.radians(yaw_rate) if v > YAW_SPEED_MIN else 0.)
+      msgs.append(fused_message(now - FUSER_PHASE, fuser, gps, gps_t, v))
+      if round(t / DT) % 10 == 0:
+        msgs.append(manager_state(now))
+      rig.t = now - DT
+      rig.tick(msgs)
+      phone.update(fixes, t, k, v)
+      if rig.navd.tracking is not None:
+        maneuvers[rig.navd.tracking.doc.id] = rig.navd.tracking.maneuvers
+    rig.close()
+    return {'intents': [bytes(m.as_builder().to_bytes()) for m in rig.intents()], 'logged': rig.logged, 'maneuvers': maneuvers}
+
+
+def demo_intents() -> list:
+  return [messaging.log_from_bytes(b, custom.CustomReserved19) for b in demo_drive()['intents']]
+
+
+def original_index(maneuver, original: list) -> int | None:
+  """The demo route maneuver at the same junction, within 30 m."""
+  for i, m in enumerate(original):
+    if m.kind == maneuver.kind and m.side == maneuver.side and \
+       np.linalg.norm(local_meters(np.array([[m.lon, m.lat]]), (maneuver.lon, maneuver.lat))) < ON_ROUTE_M:
+      return i
+  return None
+
+
+class TestDemoDrive(unittest.TestCase):
+  @classmethod
+  def setUpClass(cls):
+    cls.intents = demo_intents()
+    cls.run_ = demo_drive()
+    cls.original = cls.run_['maneuvers']['fixture-demo-osm']
+
+  def named(self) -> list[tuple[int, object]]:
+    """(index on the demo route, intent) for every intent naming a demo route maneuver."""
+    out = []
+    for intent in self.intents:
+      maneuvers = self.run_['maneuvers'].get(intent.routeId)
+      if maneuvers is None or not 0 < intent.maneuverIdx < len(maneuvers):
+        continue
+      i = original_index(maneuvers[intent.maneuverIdx], self.original)
+      if i is not None:
+        out.append((i, intent))
+    return out
+
+  def test_planned_maneuvers_in_order(self):
+    order = []
+    for i, _ in self.named():
+      if not order or order[-1] != i:
+        order.append(i)
+    planned = [i for i, m in enumerate(self.original) if m.kind not in ('none', 'arrive')]
+    self.assertEqual(planned, [1, 3, 4, 5])
+    self.assertEqual(order, planned)  # each named in route order, never again after the next
+
+  def test_named_fields_match_the_route(self):
+    for i, intent in self.named():
+      m = self.original[i]
+      self.assertEqual((str(intent.maneuverKind), str(intent.maneuverSide)), (m.kind, m.side))
+      self.assertAlmostEqual(intent.maneuverAngle, m.theta, delta=1.)
+      if m.kind == 'turn' and str(intent.phase) != 'pending':
+        self.assertAlmostEqual(intent.vTurn, m.v_turn, delta=0.5)
+
+  def test_terminal_outcomes(self):
+    """The human took the ramp (1) and La Jolla Village Drive (4) at 7-9 m/s against corner speeds under 2 m/s: open loop,
+    both are skipped as too fast and rerouted. The keep onto the off-ramp (3) needs no slowing and is done. The drive leaves
+    the route before Executive Way (5), which is named but never committed, and the off-route reroute follows."""
+    outcomes = {}
+    for e in self.run_['logged']:
+      if e[0] == 'turnpilot.maneuver' and e[1]['what'] in ('done', 'skipped', 'missed'):
+        maneuvers = self.run_['maneuvers'][e[1]['route_id']]
+        i = original_index(maneuvers[e[1]['idx']], self.original)
+        if i is not None:
+          outcomes.setdefault(i, (e[1]['what'], e[1].get('cause')))
+    self.assertEqual(outcomes, {1: ('skipped', 'tooFast'), 3: ('done', None), 4: ('skipped', 'tooFast')})
+    phases = {}
+    for i, intent in self.named():
+      phases.setdefault(i, [])
+      if not phases[i] or phases[i][-1] != str(intent.phase):
+        phases[i].append(str(intent.phase))
+    self.assertEqual(phases[1][-1], 'skipped')
+    self.assertIn('executing', phases[3])
+    self.assertEqual(phases[4][-1], 'skipped')
+    self.assertNotIn('committed', phases[5])
+    requests = [kw for name, kw in self.run_['logged'] if name == 'turnpilot.nav_request']
+    self.assertEqual([r['reason'] for r in requests], ['skippedTurn', 'skippedTurn', 'offRoute'])
+
+  def test_every_message_complete(self):
+    self.assertGreater(len(self.intents), (DEMO_END - 1.) / DT)
+    for intent in self.intents:
+      self.assertEqual(intent.version, INTENT_VERSION)
+      self.assertTrue(0. < intent.vTarget <= NO_CAP)
+      self.assertFalse(math.isnan(intent.maneuverDistance) or math.isnan(intent.positionStd))
+      if str(intent.state) in ('active', 'rerouting'):
+        self.assertTrue(intent.routeId)
+      if intent.maneuverIdx > 0 and str(intent.phase) != 'pending':
+        self.assertNotEqual(str(intent.maneuverKind), 'none')
+      for alert in intent.alerts:
+        self.assertIn(alert.event, EVENT_NAMES)
+        self.assertTrue(alert.text1)
+
+  def test_alerts_listed_three_ticks(self):
+    """WP11: each listing lasts at least 3 ticks, so selfdrived's 100 Hz loop cannot miss it."""
+    runs: dict[tuple[int, str], int] = {}
+    shortest = math.inf
+    for intent in self.intents:
+      listed = {(a.event, a.text1) for a in intent.alerts}
+      for key in list(runs):
+        if key not in listed:
+          shortest = min(shortest, runs.pop(key))
+      for key in listed:
+        runs[key] = runs.get(key, 0) + 1
+    self.assertGreaterEqual(shortest, 3)
+
+  def test_maneuver_events_logged(self):
+    events = [kw for name, kw in self.run_['logged'] if name == 'turnpilot.maneuver']
+    self.assertTrue({'pulse', 'done', 'skipped'} <= {e['what'] for e in events})
+    for e in events:
+      self.assertIn(e['route_id'], self.run_['maneuvers'])
+
+
+# A closed-loop corner
+
+class Seat:
+  """Fills a test_executor.Sim's executor seat with navd: each step feeds the simulated car and model to navd's SubMaster,
+  and, as modeld's desire helper does, reports each clearSeq applied in TurnPilotModelStatus. Also the route tracker."""
+
+  def __init__(self, rig: Rig, extra=lambda t: []) -> None:
+    self.rig, self.extra = rig, extra
+    self.big = False
+    self.applied: int | None = None
+    self.progress = Progress(0., 1., 0., 0., 'ok', True, None)
+
+  def update(self, sm, t: float) -> Progress:  # the tracker
+    return self.progress
+
+  def step(self, progress: Progress, sm: dict, now: float) -> Guidance:
+    self.progress = progress
+    model = messaging.new_message('modelV2')
+    model.modelV2 = sm['modelV2']
+    model.modelV2.big = self.big
+    msgs = [event(name, now, model.modelV2 if name == 'modelV2' else body) for name, body in sm.items()]
+    self.rig.t = now - DT
+    self.rig.tick(msgs + self.extra(now))
+    clear_seq = self.rig.navd.counters.clear_seq
+    if clear_seq and clear_seq != self.applied:
+      self.applied = clear_seq
+      self.rig.params.put(MODEL_STATUS_KEY, model_status(applied=clear_seq, ok=True), block=True)
+    return self.rig.navd.guidance
+
+  def drain_events(self) -> list[dict]:
+    return []
+
+
+def corner(rig: Rig, seat: Seat) -> Sim:
+  """A route with a right turn at 300 m sent parked, then the car 180 m before the corner at 12 m/s."""
+  rig.t = CLOCK - 5.
+  rig.send(route_doc('corner'))
+  sim = Sim(rig.navd.link.route.maneuvers, v=12., s=120.)
+  sim.ex = seat
+  return sim
+
+
+class TestClosedLoop(Case):
+  def drive(self, **kw):
+    rig = self.rig(**kw)
+    seat = Seat(rig, lambda t: [manager_state(t)])
+    rig.navd.tracker_factory = lambda doc, start_s: seat
+    return rig, seat, corner(rig, seat)
+
+  def test_corner_runs_to_done(self):
+    rig, _, sim = self.drive()
+    sim.until(lambda g: rig.navd.executor is not None and rig.navd.executor.watch is not None, limit_s=60.)
+    intents = rig.intents()
+    self.assertIn('turnRight', {str(i.desire) for i in intents})
+    self.assertGreater(intents[-1].pulseSeq, 0)
+    self.assertEqual(intents[-1].clearSeq, 1)
+    self.assertTrue(any(i.turnZone for i in intents))
+    self.assertLess(min(i.vTarget for i in intents), sim.m.v_turn + 1.)
+    whats = [e['what'] for e in rig.maneuver_events()]
+    self.assertLess(whats.index('pulse'), whats.index('responded'))
+    self.assertLess(whats.index('responded'), whats.index('done'))
+    self.assertEqual(rising(intents, CLEAR_UNSUPPORTED.text1), 0)  # the desire helper reported the clear applied
+
+  def test_cap_and_watch_outlive_a_replacement(self):
+    """A new route that arrives as a turn ends waits until the turn's speed cap and over-rotation watch end (WP7)."""
+    rig, _, sim = self.drive()
+    sim.until(lambda g: rig.navd.executor is not None and rig.navd.executor.watch is not None, limit_s=60.)
+    old = rig.navd.link.route
+    rig.params.put(ROUTE_KEY, route_doc('next', parent='corner'), block=True)
+    rig.navd.next_poll = -math.inf
+    held = []
+    while True:
+      sim.tick()
+      if not rig.navd.winding:
+        break
+      held.append((rig.navd.link.route is old, rig.navd.link.state, rig.navd.stepped, rig.intents()[-1].vTarget))
+    self.assertGreater(len(held), 3)
+    self.assertTrue(all(same and stepped for same, _, stepped, _ in held))
+    self.assertEqual(held[-1][1], 'replace_pending')
+    self.assertLess(held[0][3], sim.m.v_turn + 1.)  # the turn's cap still holds 6 m past the vertex
+    sim.tick(2)
+    self.assertEqual(rig.navd.link.route.doc.id, 'next')
+
+  def test_arrival_as_a_turn_ends_keeps_the_cap(self):
+    """Arrival 40 m past the corner: the link arrives on the tick the turn ends, and navd keeps stepping the executor, its
+    cap to 10 m past the vertex and its watch to 30 m, before it goes idle (WP7)."""
+    rig = self.rig()
+    seat = Seat(rig, lambda t: [manager_state(t)])
+    rig.navd.tracker_factory = lambda doc, start_s: seat
+    rig.t = CLOCK - 5.
+    rig.send(app_doc([(0, 300), (90, 40)], id='arrive'))
+    sim = Sim(rig.navd.link.route.maneuvers, v=12., s=120.)
+    sim.ex = seat
+    sim.until(lambda g: rig.navd.link.state == 'arrived', limit_s=60.)
+    self.assertTrue(rig.navd.winding)
+    wound = []
+    while rig.navd.winding:
+      sim.tick()
+      wound.append((sim.d, rig.navd.stepped, rig.intents()[-1].vTarget))
+    self.assertTrue(all(stepped for _, stepped, _ in wound))
+    self.assertTrue(all(v < sim.m.v_turn + 1. for d, _, v in wound if d > -9.))  # the turn's cap, now on an arrived route
+    self.assertLess(wound[-1][0], -20.)
+    sim.tick()
+    self.assertFalse(rig.navd.stepped)
+    self.assertEqual(rig.intents()[-1].vTarget, NO_CAP)
+
+  def test_wind_down_hold_is_bounded(self):
+    """A car stopped past the corner never ends the 30 m watch: a cancel waits WIND_HOLD_S at most."""
+    rig, _, sim = self.drive()
+    sim.until(lambda g: rig.navd.winding, limit_s=60.)
+    sim.v_set = 0.
+    rig.params.put(ROUTE_KEY, {'v': 1, 'cancel': True, 'id': 'corner'}, block=True)
+    rig.navd.next_poll = -math.inf
+    sim.tick(round((WIND_HOLD_S - 1.) / DT))
+    self.assertEqual(sim.v, 0.)
+    self.assertEqual((rig.navd.link.route.doc.id, rig.navd.stepped), ('corner', True))
+    self.assertIsNotNone(rig.navd.executor.watch)  # never ends while the car stands
+    sim.tick(round(2. / DT))
+    self.assertIsNone(rig.navd.link.route)
+    self.assertEqual(rig.intents()[-1].vTarget, NO_CAP)
+
+  def test_model_flip_mid_route_one_prompt(self):
+    """The stepping executor owns the prompt (re-pulse, or TAKE CONTROL mid-turn); navd raises none of its own."""
+    rig, seat, sim = self.drive()
+    sim.tick(round(READY_S / DT))
+    self.assertTrue(rig.navd.stepped)
+    seat.big = True
+    sim.tick(round(2 * CHIME_GAP_S / DT))  # the executor paces its prompts CHIME_GAP_S apart
+    self.assertTrue(rig.navd.profiles.big)
+    self.assertEqual(rising(rig.intents(), MODEL_CHANGED.text1), 1)
+    self.assertIn('modelChanged', [e['what'] for e in rig.maneuver_events()])
+
+  def test_model_flip_before_the_gate_rebuilds(self):
+    """A flip while the executor waits for the resume prompt: navd raises the prompt and rebuilds the executor."""
+    rig, seat, sim = self.drive()
+    rig.selfdrive = False  # selfdrived not up yet: the resume prompt waits to be listed, and the executor with it
+    sim.tick(round(READY_S / DT))
+    built = rig.navd.executor
+    self.assertIsInstance(built, Executor)
+    self.assertFalse(rig.navd.stepped)
+    seat.big = True
+    sim.tick(2)
+    rig.selfdrive = True
+    sim.tick(round(2 * CHIME_GAP_S / DT))
+    self.assertIsNot(rig.navd.executor, built)
+    self.assertEqual(rig.navd.executor.profile, rig.navd.profiles.profile)
+    self.assertEqual(rising(rig.intents(), MODEL_CHANGED.text1), 1)
+
+  def test_without_long_control(self):
+    rig, _, sim = self.drive(long_control=False)
+    sim.tick(round((READY_S + 1.) / DT))
+    self.assertFalse(rig.navd.executor.long_control)
+    self.assertEqual(rising(rig.intents(), NO_SPEED_CONTROL.text1), 1)
+
+
+@functools.cache
+def corner_intents() -> list[bytes]:
+  with OpenpilotPrefix(), patch.object(navd_module.cloudlog, 'event'):
+    rig = Rig()
+    seat = Seat(rig, lambda t: [manager_state(t)])
+    rig.navd.tracker_factory = lambda doc, start_s: seat
+    sim = corner(rig, seat)
+    sim.until(lambda g: rig.navd.executor is not None and rig.navd.executor.watch is not None, limit_s=60.)
+    sim.tick(40)
+    rig.close()
+    return [bytes(m.as_builder().to_bytes()) for m in rig.intents()]
+
+
+@functools.cache
+def holding_intents() -> list[bytes]:
+  """No route, openpilot longitudinal: the car holds at standstill while the model wants to go."""
+  with OpenpilotPrefix(), patch.object(navd_module.cloudlog, 'event'):
+    rig = Rig()
+    rig.run(READY_S, lambda t: inputs(t, 5.))
+    rig.run(1.5, lambda t: inputs(t, 0., standstill=True, cruise_standstill=True, model=make_model(v=0.1, accel=0.5)))
+    rig.run(1., lambda t: inputs(t, 1.))
+    rig.close()
+    return [bytes(m.as_builder().to_bytes()) for m in rig.intents()]
+
+
+class TestIntentFields(unittest.TestCase):
+  def test_every_field_filled(self):
+    """Every CustomReserved19 field takes a value other than its default somewhere in the demo drive, the closed-loop corner
+    or the RES hold, except the fault fields, which only navd's own failures set."""
+    intents = demo_intents() + [messaging.log_from_bytes(b, custom.CustomReserved19) for b in corner_intents() + holding_intents()]
+    default = custom.CustomReserved19.new_message()
+    unset = []
+    for name in custom.CustomReserved19.schema.fieldnames:
+      if name == 'alerts':
+        filled = any(len(i.alerts) for i in intents)
+      else:
+        filled = any(getattr(i, name) != getattr(default, name) for i in intents)
+      if not filled:
+        unset.append(name)
+    self.assertEqual(set(unset), BY_DESIGN_DEFAULT)
+
+
+# Resume, the car's facts, freshness
+
+class TestResume(Case):
+  def test_hold_prompt_without_route(self):
+    intents = [messaging.log_from_bytes(b, custom.CustomReserved19) for b in holding_intents()]
+    held = [i.holdPrompt for i in intents]
+    self.assertTrue(any(held))
+    for i in intents:
+      self.assertEqual(i.holdPrompt, any(a.text1 == RES_TEXT for a in i.alerts))
+    self.assertFalse(held[-1])
+    self.assertEqual(rising(intents, RES_TEXT), 1)
+
+  def test_no_hold_prompt_without_long_control(self):
+    rig = self.rig(long_control=False)
+    rig.run(READY_S + 2., lambda t: inputs(t, 0., standstill=True, cruise_standstill=True, model=make_model(v=0.1, accel=0.5)))
+    self.assertFalse(any(i.holdPrompt for i in rig.intents()))
+
+
+class TestCarFacts(Case):
+  def onroad_route(self, rig: Rig, seconds: float = READY_S) -> None:
+    rig.t = CLOCK - 5.
+    rig.send(route_doc('facts'))
+    rig.navd.tracker_factory = lambda doc, start_s: Seat(rig)
+    rig.run(seconds, lambda t: inputs(t))
+
+  def test_executor_built_from_car_facts(self):
+    rig = self.rig(max_lateral_accel=2.2, status=model_status(q=100))
+    rig.params.put_bool(RHD_KEY, True, block=True)
+    rig.params.put(LANE_TIMER_KEY, -1, block=True)
+    self.onroad_route(rig)
+    ex = rig.navd.executor
+    self.assertIsInstance(ex, Executor)
+    self.assertEqual((ex.q, ex.curb, ex.long_control, ex.lane_changes), (100, 'left', True, False))
+    self.assertAlmostEqual(ex.max_lateral_accel, 2.2, places=5)  # Float32 in CarParams
+    self.assertIs(ex.resume, rig.navd.car.resume)
+    rig.params.put(MODEL_STATUS_KEY, model_status(q=120), block=True)
+    rig.run(1., lambda t: inputs(t))
+    self.assertEqual(ex.q, 120)
+
+  def test_waits_for_car_params(self):
+    rig = self.rig(long_control=None)
+    self.onroad_route(rig, START_WAIT_S - 1.)
+    self.assertIsNone(rig.navd.executor)
+    self.assertTrue(all(i.vTarget == NO_CAP and str(i.desire) == 'none' for i in rig.intents()))
+    self.assertEqual(rising(rig.intents(), degraded(CAR_PARAMS_KEY).text1), 0)  # quiet while the car starts
+    rig.run(3., lambda t: inputs(t))
+    self.assertEqual(rising(rig.intents(), degraded(CAR_PARAMS_KEY).text1), 1)
+    rig.params.put(CAR_PARAMS_KEY, car_params(), block=True)
+    rig.run(1., lambda t: inputs(t))
+    self.assertIsInstance(rig.navd.executor, Executor)
+
+  def test_waits_for_inputs(self):
+    rig = self.rig()
+    rig.t = CLOCK - 5.
+    rig.send(route_doc('facts'))
+    rig.navd.tracker_factory = lambda doc, start_s: Seat(rig)
+    rig.run(READY_S)
+    self.assertIsNotNone(rig.navd.car.params)
+    self.assertIsNone(rig.navd.executor)  # modeld, controlsd and the rest not up yet: no executor, and no alarm
+    self.assertEqual(rising(rig.intents(), degraded('carState').text1), 0)
+    rig.run(1., lambda t: inputs(t))
+    self.assertIsInstance(rig.navd.executor, Executor)
+
+  def test_stale_input_announced_once(self):
+    rig = self.rig()
+    self.onroad_route(rig)
+    self.assertTrue(rig.navd.stepped)
+    rig.run(3., lambda t: [m for m in inputs(t) if m.which() != 'modelV2'])
+    self.assertTrue(rig.navd.stepped)  # the executor keeps stepping: a turn is never dropped
+    self.assertEqual(rising(rig.intents(), degraded('modelV2').text1), 1)
+
+  def test_car_params_reread_each_drive(self):
+    rig = self.rig()
+    self.onroad_route(rig)
+    self.assertTrue(rig.navd.executor.long_control)
+    rig.run(1., started=False, dt=0.5)
+    rig.params.put(CAR_PARAMS_KEY, car_params(long_control=False), block=True)
+    rig.run(1., lambda t: inputs(t))
+    self.assertIsNone(rig.navd.executor)  # waits CAR_PARAMS_WAIT_S for this drive's CarParams
+    rig.run(READY_S - 1., lambda t: inputs(t))
+    self.assertFalse(rig.navd.executor.long_control)
+
+
+class TestStartPrompts(Case):
+  def test_simultaneous_prompts_all_listed(self):
+    """Prompts raised together at the start of a drive all go out, one after another, each once."""
+    rig = self.rig(long_control=False, status=model_status(layout='unknown'))
+    rig.t = CLOCK - 5.
+    rig.send(route_doc('start'))
+    rig.navd.tracker_factory = lambda doc, start_s: Seat(rig)
+    rig.run(10., lambda t: inputs(t) + [manager_state(t, running=False)])
+    intents = rig.intents()
+    for alert in (NO_SPEED_CONTROL, CLEAR_UNSUPPORTED, MAP_STOPPED, UNCALIBRATED):
+      self.assertEqual(rising(intents, alert.text1), 1, alert.text1)
+
+
+# The model status poll
+
+class StepStub:
+  """An executor that clears the turn memory once, at its 10th step."""
+
+  def __init__(self, route, profile, counters: Counters) -> None:
+    self.counters, self.steps = counters, 0
+
+  def step(self, progress, sm, now: float) -> Guidance:
+    self.steps += 1
+    if self.steps == 10:
+      self.counters = Counters(self.counters.pulse_seq, self.counters.clear_seq + 1, self.counters.lane_need_id)
+    return Guidance(counters=self.counters)
+
+
+class TestModelStatus(Case):
+  def drives(self, rig: Rig, n: int = 2, seconds: float = 6.) -> list[int]:
+    counts = []
+    for _ in range(n):
+      start = len(rig.intents())
+      rig.run(seconds)
+      counts.append(rising(rig.intents()[start:], CLEAR_UNSUPPORTED.text1))
+      rig.run(1., started=False, dt=0.5)
+    return counts
+
+  def test_unknown_layout_prompts_once_per_drive(self):
+    rig = self.rig(status=model_status(layout='unknown'))
+    self.assertEqual(self.drives(rig), [1, 1])
+
+  def test_failed_clear_prompts_once_per_drive(self):
+    """A failed clear reported this drive prompts once; the last drive's, still in the param at the start, does not."""
+    rig = self.rig()
+    counts = []
+    for applied in (3, 4):
+      start = len(rig.intents())
+      rig.run(3.)
+      quiet = rising(rig.intents()[start:], CLEAR_UNSUPPORTED.text1)
+      for seq in (applied, applied + 10):
+        rig.params.put(MODEL_STATUS_KEY, model_status(applied=seq, ok=False), block=True)
+        rig.run(3.)
+      counts.append((quiet, rising(rig.intents()[start:], CLEAR_UNSUPPORTED.text1)))
+      rig.run(1., started=False, dt=0.5)
+    self.assertEqual(counts, [(0, 1), (0, 1)])
+
+  def test_working_clear_is_quiet(self):
+    rig = self.rig(status=model_status(applied=3, ok=True))
+    self.assertEqual(self.drives(rig), [0, 0])
+
+  def stub_rig(self) -> Rig:
+    rig = Rig(status=model_status())
+    self.addCleanup(rig.close)
+    self.log_patch.side_effect = rig.log
+    rig.navd.car, rig.navd.executor_factory = None, StepStub
+    rig.navd.tracker_factory = lambda doc, start_s: Seat(rig)
+    rig.t = CLOCK - 5.
+    rig.send(route_doc('clear'))
+    return rig
+
+  def test_clear_not_applied_prompts(self):
+    rig = self.stub_rig()
+    rig.run(1. + CLEAR_CONFIRM_S + 1.)
+    self.assertEqual(rig.intents()[-1].clearSeq, 1)
+    self.assertEqual(rising(rig.intents(), CLEAR_UNSUPPORTED.text1), 1)
+
+  def test_clear_without_status_prompts(self):
+    """No TurnPilotModelStatus at all: the desire helper is not running, so nothing applies the clear."""
+    rig = self.stub_rig()
+    rig.params.remove(MODEL_STATUS_KEY)
+    rig.run(1. + CLEAR_CONFIRM_S + 1.)
+    self.assertEqual(rising(rig.intents(), CLEAR_UNSUPPORTED.text1), 1)
+
+  def test_clear_applied_is_quiet(self):
+    rig = self.stub_rig()
+    rig.run(1.)
+    rig.params.put(MODEL_STATUS_KEY, model_status(applied=1, ok=True), block=True)
+    rig.run(CLEAR_CONFIRM_S + 1.)
+    self.assertEqual(rising(rig.intents(), CLEAR_UNSUPPORTED.text1), 0)
+
+
+# mapsd
+
+class TestMapsd(Case):
+  def test_stopped_prompts_once_per_drive(self):
+    rig = self.rig()
+    counts = []
+    for _ in range(2):
+      start = len(rig.intents())
+      rig.run(8., lambda t: [manager_state(t, running=False)])
+      counts.append(rising(rig.intents()[start:], MAP_STOPPED.text1))
+      rig.run(1., lambda t: [manager_state(t, running=False)], started=False, dt=0.5)
+    self.assertEqual(counts, [1, 1])
+
+  def test_running_or_not_started_is_quiet(self):
+    rig = self.rig()
+    rig.run(3., lambda t: [manager_state(t)])
+    rig.run(3., lambda t: [manager_state(t, running=False, should_run=False)])  # NavigationEnabled off: not started
+    rig.run(3., lambda t: [manager_state(t, running=False)], started=False, dt=0.5)
+    self.assertEqual(rising(rig.intents(), MAP_STOPPED.text1), 0)
+
+
+class TestProducers(Case):
+  def test_fakes_match_producers(self):
+    """The managerState and TurnPilotModelStatus these tests build carry the names and keys their real writers use."""
+    self.assertIn(MAPSD, managed_processes)
+    self.assertEqual(UNKNOWN_LAYOUT, modeld_hooks.UNKNOWN)
+    self.assertEqual(desire.MODEL_STATUS, MODEL_STATUS_KEY)
+    self.assertEqual(set(model_status()), set(desire.TurnPilotDesireHelper().status))
+
+
+# CPU
+
+CHILD = """
+import json, sys, time
+import openpilot.cereal.messaging as messaging
+from openpilot.common.params import Params
+from openpilot.turnpilot.nav import navd
+start, end = float(sys.argv[1]), float(sys.argv[2])
+sm = messaging.SubMaster(list(navd.SUBSCRIBES))
+n = navd.NavD(sm, messaging.PubMaster(list(navd.PUBLISHES)), Params(), car=navd.Car())
+ticks = []
+tick = n.tick
+def timed(now):
+  ticks.append(now)
+  tick(now)
+n.tick = timed
+navd.run(n, sm, start)
+cpu, thread, wall = time.process_time(), time.thread_time(), time.monotonic()
+first = len(ticks)
+navd.run(n, sm, end)
+cpu, thread, wall = time.process_time() - cpu, time.thread_time() - thread, time.monotonic() - wall
+window = ticks[first:]
+print(json.dumps({'cpu': cpu / wall, 'loop_thread': thread / wall, 'wall': wall, 'ticks': len(window),
+                  'max_gap': max(b - a for a, b in zip(window, window[1:], strict=False)), 'executor': type(n.executor).__name__,
+                  'stepped': n.stepped, 'state': n.link.state}))
+n.close()
+"""
+
+
+class TestCpu(unittest.TestCase):
+  def test_loop_under_five_percent(self):
+    """The real loop in its own process at 20 Hz, onroad on the demo route approaching the keep onto the off-ramp with the
+    WP7 executor stepping, over CPU_WINDOW_S of wall time with document parses in flight: the demo document resent under a
+    new id (16 kB, prepared in full, about 2 ms, then refused by the link: no parent) and the Valhalla Plano document
+    gz-wrapped (12 kB, 71 kB inside, parsed and then refused in prepare as far from the car). process_time() covers both
+    threads, the parse worker included. A 50,000-point document parsed without a pose takes about 4.4 s of CPU on its own,
+    so this bound is for the loop with phone-sized documents, not for that parse."""
+    with OpenpilotPrefix():
+      params = Params()
+      params.put(CAR_PARAMS_KEY, car_params(), block=True)
+      params.put(MODEL_STATUS_KEY, model_status(), block=True)
+      pm = messaging.PubMaster(['deviceState', 'selfdriveState', 'managerState', EXTERNAL, *EXECUTOR_INPUTS])
+      fixes = demo_fixes()
+      rows = fixes[fixes[:, 0] >= 600.]
+      model = make_model(v=25.)
+      start = time.monotonic() + CPU_WARMUP_S
+      end = start + CPU_WINDOW_S
+      child = subprocess.Popen([sys.executable, '-c', CHILD, str(start), str(end)], cwd=REPO, env=os.environ.copy(),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+      try:
+        self.publish(pm, params, rows, model, start, end)
+        out, err = child.communicate(timeout=30.)
+      finally:
+        child.kill()
+      self.assertEqual(child.returncode, 0, err.decode()[-2000:])
+      result = json.loads(out.decode().strip().splitlines()[-1])
+      print(f'navd CPU: {result}', file=sys.stderr)
+      self.assertEqual((result['executor'], result['stepped']), ('Executor', True))
+      self.assertGreater(result['ticks'], 0.9 * CPU_WINDOW_S / DT)
+      self.assertLess(result['cpu'], CPU_LIMIT, result)
+
+  def publish(self, pm, params: Params, rows: np.ndarray, model, start: float, end: float) -> None:
+    """Every service navd reads, at 20 Hz in real time, the fixes from t = 600 s at their own times; the route documents."""
+    t0 = time.monotonic()
+    sent_route = sent_replacement = sent_plano = False
+    k, frame = 0, 0
+    while (now := time.monotonic()) < end + 0.5:
+      t = 600. + (now - t0)
+      for msg in [device_state(now, True), selfdrive_state(now), *inputs(now, 25., model=model)]:
+        pm.send(msg.which(), msg.as_builder())
+      while k < len(rows) and rows[k, 0] <= t:
+        pm.send(EXTERNAL, gps_message(EXTERNAL, now, *rows[k, 1:6].tolist()).as_builder())
+        k += 1
+      if frame % 10 == 0:
+        pm.send('managerState', manager_state(now).as_builder())
+      if not sent_route and now > t0 + 1.5:
+        params.put(ROUTE_KEY, load(DEMO_OSM), block=True)
+        sent_route = True
+      if not sent_replacement and now > start + 2.:
+        params.put(ROUTE_KEY, {**load(DEMO_OSM), 'id': 'demo-again'}, block=True)
+        sent_replacement = True
+      if not sent_plano and now > start + 8.:
+        params.put(ROUTE_KEY, gz(PLANO.read_bytes()), block=True)
+        sent_plano = True
+      frame += 1
+      time.sleep(max(t0 + frame * DT - time.monotonic(), 0.))
+
+
+if __name__ == '__main__':
+  unittest.main()

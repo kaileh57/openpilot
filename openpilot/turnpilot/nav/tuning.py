@@ -59,9 +59,16 @@ class Pulse:
 
 @dataclass(frozen=True)
 class Response:
-  """Response check (plan 5.5): desireState[d] must cross desire_prob within window_s."""
-  desire_prob: float
+  """Turn-pulse response check (plan 5.5, redesigned after WP0). desireState is not used: it echoes every pulse, even at
+  standstill or on the wrong side. Within window_s of the edge, the model has taken the pulse when its plan's lateral
+  offset toward the side at `reach` m of arc reaches plan_dy_min_m, or its heading toward the side within that arc
+  passes plan_heading_min_deg. reach = max(plan_arc_m, d + past_vertex_m), d the distance to the vertex, so a far-side
+  lead pulse is read past its junction; a shorter plan is read at its end."""
   window_s: float
+  plan_dy_min_m: float
+  plan_heading_min_deg: float
+  plan_arc_m: float
+  past_vertex_m: float
 
 
 @dataclass(frozen=True)

@@ -223,6 +223,18 @@ class TestTuning(OpenpilotTestCase):
     self.assertEqual(p.approach.a_cruise_min_mps2, -1.5)
     self.assertEqual(dict(p.anchor), {'open_dy_m': 1.5, 'max_x_m': 30., 'edge_std_max': 0.65, 'line_prob_min': 0.5})
 
+  def test_response_is_plan_based(self):
+    # WP0: desireState echoes every pulse, so the response check reads the plan; provisional from one junction
+    p = tuning.load(tuning.PROVISIONAL)
+    self.assertEqual(p.response, tuning.Response(window_s=1., plan_dy_min_m=5., plan_heading_min_deg=15., plan_arc_m=30.,
+                                                 past_vertex_m=10.))
+    self.assertIn('provisional', p.source)
+    self.assertIn('response', p.source)
+    path = tuning.profile_path(tuning.SMALL_MODEL, self.dir)
+    path.write_text(json.dumps({'schema': 1, 'source': 'x', 'response': {'desire_prob': 0.3}}))
+    with self.assertRaises(tuning.ProfileError):  # the old desireState key is gone, so a profile carrying it is loud
+      tuning.load(tuning.SMALL_MODEL, self.dir)
+
   def test_anchor_group_feeds_lanes(self):
     lanes.AnchorThresholds(**tuning.load(tuning.PROVISIONAL).anchor)  # every key is one lanes.anchor takes
 
@@ -240,11 +252,11 @@ class TestTuning(OpenpilotTestCase):
 
   def test_measured_profile_overlays(self):
     tuning.write(tuning.profile_path(tuning.SMALL_MODEL, self.dir), 'WP0 desire probe, demo segment 10',
-                 {'response': {'desire_prob': 0.45}, 'anchor': {'open_dy_m': 2.5}, 'pulse': {'refresh_margin_frames': 8}})
+                 {'response': {'plan_dy_min_m': 4.5}, 'anchor': {'open_dy_m': 2.5}, 'pulse': {'refresh_margin_frames': 8}})
     p = tuning.load(tuning.SMALL_MODEL, self.dir)
     self.assertTrue(p.calibrated)
     self.assertEqual(p.source, 'WP0 desire probe, demo segment 10')
-    self.assertEqual((p.response.desire_prob, p.response.window_s), (0.45, 1.5))
+    self.assertEqual((p.response.plan_dy_min_m, p.response.window_s), (4.5, 1.))
     self.assertEqual(p.pulse.refresh_margin_frames, 8)
     self.assertEqual(p.pulse.curb_window_m, 20.)
     self.assertEqual((p.anchor['open_dy_m'], p.anchor['max_x_m']), (2.5, 30.))
