@@ -10,7 +10,7 @@ import numpy as np
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.controls.lib import longitudinal_planner as lp
 from openpilot.turnpilot.intent import NO_CAP
-from openpilot.turnpilot.nav.executor import (CHIME_GAP_S, DEFAULT_Q, LEAD, MISSED_TURN, NOT_TAKEN, PROMPT, SKIP, SKIPPED_TURN,
+from openpilot.turnpilot.nav.executor import (ALREADY_PASSED, CHIME_GAP_S, DEFAULT_Q, LEAD, MISSED_TURN, NOT_TAKEN, PROMPT, SKIP, SKIPPED_TURN,
                                               TERMINAL, Alerts, Executor)
 from openpilot.turnpilot.nav.outputs import Alert
 from openpilot.turnpilot.nav.maneuvers import derive
@@ -326,6 +326,23 @@ class TestCloseTurns(unittest.TestCase):
     g = sim.tick()
     self.assertEqual((g.phase, g.reroute.reason), ('skipped', SKIPPED_TURN))
     self.assertEqual([a.text1 for a in g.alerts], ["Turn skipped: too close at start"])
+
+  def test_turn_behind_the_car_mid_route_is_already_passed(self):
+    # EX6-UNREACHED-MIDROUTE-TEXT (stage3b review r6): a turn 1-3 m past the last one is behind the car when the last one
+    # ends, and is skipped without a reroute. Mid-route the driver heard "Turn skipped: too close at start"
+    for side, R in (('right', 8.), ('left', 12.)):
+      for gap in (1., 2., 3.):
+        with self.subTest(side=side, gap=gap):
+          first = maneuver('turn', side, s=300., R=R)
+          sim = ChainSim(route(first, maneuver('turn', side, s=300. + gap, R=R, step=2)), v=11.2, v_set=11.2)
+          sim.until(lambda g, sim=sim: sim.ex.tracks[2].phase in TERMINAL, limit_s=80.)
+          self.assertEqual(sim.ex.tracks[1].phase, 'done')
+          skipped = [(e['idx'], e['cause'], e.get('behind')) for e in sim.events if e['event'] == 'skipped']
+          self.assertEqual(skipped, [(2, ALREADY_PASSED, True)])
+          said = [text for text in alerts_text(sim) if text.startswith("Turn skipped")]
+          self.assertEqual(said, ["Turn skipped: already passed"])
+          self.assertLessEqual(len(said[0]), len("Turn skipped: too close at start"))
+          self.assertTrue(all(g.reroute is None for _, _, g in sim.log))  # the tracker tells whether it was taken
 
 
 class TestSameSideAfterATurn(unittest.TestCase):

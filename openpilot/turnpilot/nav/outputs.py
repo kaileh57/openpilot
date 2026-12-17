@@ -40,7 +40,12 @@ SIMPLIFY_WORK = 8.  # x n log2 n point distances Douglas-Peucker may spend befor
 ALERT_TEXT_MAX = 512  # characters of an alert text in the intent: above any text a legal document makes ('Resuming route to'
 # plus a 256-character name), and small enough that five alerts of four-byte characters keep the intent under MAX_MSG_BYTES
 NAV_INSTRUCTION_PERIOD = 1.  # s; the mici panel needs navInstruction alive at 1 Hz
-NAV_ROUTE_PERIOD = 10.  # s; a restarted mapsd gets the route within this
+NAV_ROUTE_PERIOD = 10.  # s; resent this often in case mapsd missed it (mapsd ignores a route equal to the one it draws)
+# After mapsd starts (Outputs.mapsd_started), navRoute goes out every NAV_ROUTE_START_PERIOD for NAV_ROUTE_START_S: mapsd
+# subscribes only once its imports and setup are done, and misses everything sent before (msgq). Its imports take 0.15 s on
+# a Mac; the device's startup time is unmeasured (R6 bench), and the window leaves it a wide margin.
+NAV_ROUTE_START_S = 10.
+NAV_ROUTE_START_PERIOD = 1.
 ALL_MANEUVERS_MAX = 100
 PASSED_HOLD = 10.  # m past a vertex during which navInstruction still shows that maneuver (stock MANEUVER_TRANSITION_THRESHOLD)
 ALERT_LIST_S = 0.5  # each alert stays listed this long after its last raise: over 3 ticks, and short enough to re-chime
@@ -507,11 +512,13 @@ def nav_instruction_msg(doc: RouteDoc | None, maneuvers: list[Maneuver], s: floa
 
 @dataclass
 class Outputs:
-  """navd's publishing state: navInstruction at 1 Hz, navRoute on change and every 10 s, RawData0 one part per tick."""
+  """navd's publishing state: navInstruction at 1 Hz, navRoute on change and every 10 s (every second for 10 s after mapsd
+  starts), RawData0 one part per tick."""
   pm: object
   refusing: set = field(default_factory=set)  # services whose last send was refused: navd reports fault msgSize
   next_instruction: float = -np.inf
   next_route: float = -np.inf
+  start_until: float = -np.inf  # mapsd started: navRoute goes out every NAV_ROUTE_START_PERIOD until then
   route_key: tuple | None = None  # (route id, window start) of the last non-empty navRoute
   window: int | None = None
   raw: deque = field(default_factory=deque)
@@ -534,8 +541,17 @@ class Outputs:
       self.next_instruction = now + NAV_INSTRUCTION_PERIOD
       self.send('navInstruction', build())
 
+  def mapsd_started(self, now: float) -> None:
+    """managerState shows mapsd running after it was not: it has just started, mid-drive once NavDestination is written
+    (DRV-4). It reads navRoute only once it has subscribed, and a msgq subscriber gets nothing sent before its first read,
+    so one send now may well be lost, and the map would stay blank until the next NAV_ROUTE_PERIOD. The route goes out on
+    this tick and every NAV_ROUTE_START_PERIOD for NAV_ROUTE_START_S; mapsd ignores a route equal to the one it draws."""
+    self.next_route = now
+    self.start_until = now + NAV_ROUTE_START_S
+
   def route(self, now: float, route_id: str | None, path: NavPath | None, s: float) -> None:
-    """Send the route on change and every NAV_ROUTE_PERIOD; one empty navRoute when a drawn route goes away."""
+    """Send the route on change and every NAV_ROUTE_PERIOD (NAV_ROUTE_START_PERIOD while mapsd starts); one empty navRoute
+    when a drawn route goes away."""
     if path is None or route_id is None:
       if self.route_key is not None:
         self.route_key = self.window = None
@@ -545,7 +561,8 @@ class Outputs:
     key = (route_id, self.window)
     if key != self.route_key or now >= self.next_route:
       if self.send('navRoute', nav_route_msg(path.points[self.window:self.window + NAV_ROUTE_MAX_POINTS])):
-        self.route_key, self.next_route = key, now + NAV_ROUTE_PERIOD
+        period = NAV_ROUTE_START_PERIOD if now < self.start_until else NAV_ROUTE_PERIOD
+        self.route_key, self.next_route = key, now + period
 
   def log_route(self, route_id: str, parts: list[bytes]) -> None:
     """Queue a route's RawData0 parts, once per route id."""

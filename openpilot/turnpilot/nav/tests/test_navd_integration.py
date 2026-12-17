@@ -8,6 +8,7 @@ from where the car is: the rest of the OSM route while the car is on it (once it
 then the road the car took (track_to_doc). The committed-turn fields come from a closed loop on a synthetic corner, where
 test_executor's simulated model and car answer navd's pulses and clears and follow its vTarget.
 """
+import contextlib
 import copy
 import functools
 import itertools
@@ -33,25 +34,28 @@ from openpilot.sunnypilot.selfdrive.locationd.gps_fuser import GpsFuser
 from openpilot.tools.turnpilot.track_to_doc import build as track_doc
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.turnpilot import desire, modeld_hooks
+from openpilot.turnpilot import events as tp_events
 from openpilot.turnpilot.events import ALERT_DURATION
 from openpilot.turnpilot.intent import INTENT_VERSION, NO_CAP, TP_INTENT, IntentReader
-from openpilot.turnpilot.nav import navd as navd_module
+from openpilot.turnpilot.nav import navd as navd_module, tuning
 from openpilot.turnpilot.nav.executor import CHIME_GAP_S, DEFAULT_Q, PRIUS, Executor
-from openpilot.turnpilot.nav.link import ROUTE_KEY
+from openpilot.turnpilot.nav.link import DESTINATION_KEY, ROUTE_KEY
 from openpilot.turnpilot.nav.navd import (CAP_BACK, CAP_LOST, CAP_LOST_MID_TURN, CAR_PARAMS_KEY, CAR_PARAMS_WAIT_S, CLEAR_CONFIRM_S,
                                           CLEAR_UNSUPPORTED, EXECUTOR_INPUTS,
-                                          LANE_TIMER_KEY, MAP_STOPPED, MAPSD, MODEL_CHANGED, MODEL_STATUS_KEY, NO_SPEED_CONTROL,
+                                          LANE_TIMER_KEY, MAP_STOPPED, MAPSD, MODEL_CHANGED, MODEL_STATUS_KEY, NO_PROFILE, NO_SPEED_CONTROL,
                                           NOTICE_WAIT_MAX_S,
                                           RHD_KEY, START_WAIT_S, WIND_HOLD_S, SUBSCRIBES, UNCALIBRATED, UNKNOWN_LAYOUT, Car,
                                           NavD, degraded)
-from openpilot.turnpilot.nav.outputs import CHIME_MARGIN_S, EVENT_IDS, Counters, Guidance
+from openpilot.turnpilot.nav.outputs import (CHIME_MARGIN_S, EVENT_IDS, NAV_ROUTE_PERIOD, NAV_ROUTE_START_PERIOD, NAV_ROUTE_START_S,
+                                             Counters, Guidance)
 from openpilot.turnpilot.nav.position import Progress
 from openpilot.turnpilot.nav.resume import RES_TEXT
 from openpilot.turnpilot.nav.tests.test_executor import PROFILE, Sim, make_model, services
 from openpilot.turnpilot.nav.tests.test_navd import REPO, Recorder, device_state, route_doc, selfdrive_state
 from openpilot.turnpilot.nav.tests.test_position import (EXTERNAL, FUSER_PHASE, LATENCY, YAW_SPEED_MIN, demo_fixes, demo_route, fused_message,
                                                          gps_message, route_s)
-from openpilot.turnpilot.nav.tests.test_route_doc import DEMO_OSM, PLANO, app_doc, gz, load
+from openpilot.turnpilot.nav.tests.test_route_doc import DEMO_OSM, ORIGIN, PLANO, app_doc, gz, load
+from openpilot.turnpilot.tests.test_desire import FakeReader
 from openpilot.turnpilot.tests.test_nav_speed import feed, plan_model, planner_sm, toyota_params
 
 DT = 0.05
@@ -90,11 +94,13 @@ def event(name: str, t: float, body=None):
   return msg.as_reader()
 
 
-def manager_state(t: float, running: bool = True, should_run: bool = True):
+def manager_state(t: float, running: bool = True, should_run: bool = True, exit_code: int | None = None):
+  """mapsd as the manager reports it (ManagerProcess.get_process_state_msg). By default a stopped process that should run
+  crashed (-11); the manager's own stop shows should_run False, with a nonzero exit code (-2) until it is reaped."""
   msg = messaging.new_message('managerState', valid=True)
   proc = msg.managerState.init('processes', 1)[0]
   proc.name, proc.running, proc.shouldBeRunning = MAPSD, running, should_run
-  proc.exitCode = 0 if running or not should_run else -11
+  proc.exitCode = (0 if running or not should_run else -11) if exit_code is None else exit_code
   msg.logMonoTime = int(t * 1e9)
   return msg.as_reader()
 
@@ -751,6 +757,63 @@ class TestIntentFields(unittest.TestCase):
     self.assertEqual(set(unset), BY_DESIGN_DEFAULT)
 
 
+# No turn timing profile
+
+class TestNoProfile(Case):
+  def test_handback_reaches_the_driver(self):
+    """navd started without a turn timing profile: the running model's measured profile is broken. plannerd's NavSpeed and
+    selfdrived's alert texts read only provisional.json, which loads. A route sent mid-drive is shown but not executed:
+    navd's handback goes through the real NavSpeed into longitudinalPlanSP.events, selfdrived's alert shows its text, which
+    names the cause, and NavSpeed never caps. (With provisional.json broken too, NavSpeed relays nothing navd lists; its own
+    drive-start handback names the cause then.)"""
+    broken = tuning.ProfileError('the running model profile: schema must be 1, got 2')
+    with patch.object(navd_module.tuning, 'ProfileTracker', side_effect=broken), patch.object(navd_module.cloudlog, 'exception'):
+      rig = self.rig()
+    self.assertIsNone(rig.navd.profiles)
+    planner = LongitudinalPlanner(*toyota_params(), init_v=12.)
+    view = tp_events.IntentAlerts()  # selfdrived's view of the intent
+    view.reader = FakeReader()
+    rig.run(2., lambda t: inputs(t))
+    rig.params.put(ROUTE_KEY, route_doc('noProfile'), block=True)  # mid-drive
+    rig.navd.next_poll = -math.inf
+    seen, shown, caps = len(rig.pm.sent), [], []
+    for _ in range(round(8. / DT)):
+      rig.tick(inputs(rig.t + DT))
+      for service, data in rig.pm.sent[seen:]:
+        if service == TP_INTENT:
+          msg = messaging.log_from_bytes(data)
+          feed(planner, msg)
+          view.reader.send(msg.customReserved19)
+      seen = len(rig.pm.sent)
+      planner.update(planner_sm(10., 12., model=plan_model(10., 0.), enabled=True))
+      caps.append(planner.nav_speed.v_target)
+      view.reader.now = rig.t
+      view.poll(rig.t)
+      if custom.OnroadEventSP.EventName.tpNavHandback in planner.events_sp.names:
+        shown.append(view.text(custom.OnroadEventSP.EventName.tpNavHandback, rig.t))
+    self.assertIsNotNone(rig.navd.link.route)
+    self.assertEqual(set(shown), {(NO_PROFILE.text1, '')})
+    self.assertGreater(len(shown), 3)
+    self.assertFalse(planner.nav_speed.faulted)
+    self.assertTrue(all(cap == NO_CAP for cap in caps))
+
+  def test_hold_is_stock(self):
+    """A route shown but never executed is no route for the car: held at standstill while the model wants to go, navd
+    raises no RES prompt and leaves holdPrompt false, so stock's resumeRequired stays (DRV-1), and nothing holds the
+    handback back."""
+    with patch.object(navd_module.tuning, 'ProfileTracker', side_effect=tuning.ProfileError('broken')), \
+         patch.object(navd_module.cloudlog, 'exception'):
+      rig = self.rig()
+    follow(rig, 'noProfileHold')
+    hold(rig)
+    intents = rig.intents()
+    self.assertIsNotNone(rig.navd.tracking)
+    self.assertFalse(any(i.holdPrompt for i in intents))
+    self.assertEqual(rising(intents, RES_TEXT), 0)
+    self.assertEqual(rising(intents, NO_PROFILE.text1), 1)
+    self.assertFalse(any(i.fault for i in intents))
+
+
 # Resume, the car's facts, freshness
 
 class TestResume(Case):
@@ -1000,6 +1063,15 @@ class TestModelStatus(Case):
 # mapsd
 
 class TestMapsd(Case):
+  @contextlib.contextmanager
+  def own_rig(self):
+    """A rig closed on leaving, inside a subtest's own OpenpilotPrefix: no param or socket carries over between subtests."""
+    rig = Rig()
+    try:
+      yield rig
+    finally:
+      rig.close()
+
   def test_stopped_prompts_once_per_drive(self):
     rig = self.rig()
     follow(rig, 'mapsd')
@@ -1012,9 +1084,10 @@ class TestMapsd(Case):
     self.assertEqual(counts, [1, 1])
 
   def test_without_route_quiet(self):
-    """DRV-1: no route, no map to draw: nothing is listed, as stock."""
+    """DRV-1: no route and no destination, no map to draw: nothing is listed, as stock."""
     rig = self.rig()
     rig.run(8., lambda t: [manager_state(t, running=False)])
+    self.assertIsNone(rig.params.get(DESTINATION_KEY))
     self.assertEqual(rising(rig.intents(), MAP_STOPPED.text1), 0)
 
   def test_running_or_not_started_is_quiet(self):
@@ -1024,6 +1097,112 @@ class TestMapsd(Case):
     rig.run(3., lambda t: [manager_state(t, running=False, should_run=False)])  # NavigationEnabled off: not started
     rig.run(3., lambda t: [manager_state(t, running=False)], started=False, dt=0.5)
     self.assertEqual(rising(rig.intents(), MAP_STOPPED.text1), 0)
+
+  def test_stopped_with_a_destination_before_following(self):
+    """comma connect's destination written mid-drive: NavDestination opens mapsd's gate (DRV-4), and the link asks the
+    phone for a route, which has not come, so navd follows nothing. mapsd starts and crashes: "Map display stopped" once,
+    though no route is followed yet."""
+    rig = self.rig()
+    rig.run(2., lambda t: inputs(t) + [manager_state(t, running=False, should_run=False)])
+    rig.params.put(DESTINATION_KEY, {'latitude': ORIGIN[0] + 0.01, 'longitude': ORIGIN[1]}, block=True)
+    rig.run(1., lambda t: inputs(t) + [manager_state(t, running=False, should_run=False)])  # the manager starts mapsd next
+    rig.run(2., lambda t: inputs(t) + [manager_state(t)])
+    start = len(rig.intents())
+    rig.run(12., lambda t: inputs(t) + [manager_state(t, running=False)])
+    self.assertIsNone(rig.navd.tracking)
+    self.assertEqual(rig.navd.link.nav_state, 'pending')
+    self.assertEqual(rising(rig.intents()[start:], MAP_STOPPED.text1), 1)
+
+  def test_each_stop_announced_once(self):
+    """Once per stop of mapsd: not again while it stays down, even when the gate flickers (the manager's own stop shows
+    should_run false), and again once it ran and stopped again."""
+    rig = self.rig()
+    follow(rig, 'mapsd')
+    told = []
+    for seconds, state in ((3., {}), (8., {'running': False}),
+                           (1., {'running': False, 'should_run': False, 'exit_code': -2}),
+                           (8., {'running': False}),  # down again, never ran in between
+                           (3., {}), (8., {'running': False})):  # restarted, and down again
+      rig.run(seconds, lambda t, state=state: [manager_state(t, **state)])
+      told.append(rising(rig.intents(), MAP_STOPPED.text1))
+    self.assertEqual(told, [0, 1, 1, 1, 1, 2])
+
+  def test_manager_stop_is_quiet(self):
+    """The route ends or is cancelled: the manager stops mapsd, which shows should_run false with a nonzero exit code until
+    it is reaped (ManagerProcess.get_process_state_msg), while navd's 2 Hz poll can still read NavDestination set. That is
+    no stop of mapsd, and nothing is listed."""
+    rig = self.rig()
+    follow(rig, 'mapsd')
+    rig.run(3., lambda t: [manager_state(t)])
+    self.assertIsNotNone(rig.params.get(DESTINATION_KEY))
+    rig.run(1., lambda t: [manager_state(t, running=False, should_run=False, exit_code=-2)])  # stopped, not yet reaped
+    rig.run(3., lambda t: [manager_state(t, running=False, should_run=False)])
+    self.assertEqual(rising(rig.intents(), MAP_STOPPED.text1), 0)
+
+  def test_route_sent_as_mapsd_starts(self):
+    """mapsd starts once NavDestination is written, which can be mid-drive (DRV-4). navd sends the route on the tick
+    managerState first shows it running, then every NAV_ROUTE_START_PERIOD for NAV_ROUTE_START_S, then every
+    NAV_ROUTE_PERIOD again. With no route, a start sends nothing."""
+    for routed in (True, False):
+      with self.subTest(routed=routed), OpenpilotPrefix(), self.own_rig() as rig:
+        if routed:
+          follow(rig, 'map')
+        rig.run(4., lambda t: [manager_state(t, running=False, should_run=False)])
+        sent = []
+        for k in range(round((NAV_ROUTE_START_S + NAV_ROUTE_PERIOD + 1.) / DT)):
+          before = sum(1 for service, _ in rig.pm.sent if service == 'navRoute')
+          rig.tick([manager_state(rig.t + DT)])
+          if sum(1 for service, _ in rig.pm.sent if service == 'navRoute') > before:
+            sent.append(round(k * DT, 2))
+        if not routed:
+          self.assertEqual(sent, [])
+          continue
+        self.assertEqual(sent[0], 0.)  # within one navd tick
+        starting = [t for t in sent if t < NAV_ROUTE_START_S]
+        self.assertTrue(all(b - a <= NAV_ROUTE_START_PERIOD + DT + 1e-6 for a, b in itertools.pairwise(starting)), sent)
+        after = [t for t in sent if t >= NAV_ROUTE_START_S]
+        self.assertEqual(len(after), 2, sent)
+        self.assertAlmostEqual(after[1] - after[0], NAV_ROUTE_PERIOD, delta=DT + 1e-6)
+
+  def test_late_subscriber_gets_the_route(self):
+    """As on the car: mapsd subscribes only after its imports, some time after managerState shows it running, and msgq gives
+    a subscriber nothing sent before its first read. Subscribing within NAV_ROUTE_START_S of its start, mapsd has the route
+    within NAV_ROUTE_START_PERIOD: mid-drive once a route arrives, and at drive start with a stored one."""
+    for when in ('midDrive', 'driveStart'):
+      for delay in (0.3, 1.5, 4.):
+        with self.subTest(when=when, delay=delay), OpenpilotPrefix(), self.own_rig() as rig:
+          rig.navd.outputs.pm = Tee(rig.pm)
+          if when == 'midDrive':
+            rig.run(2., lambda t: [manager_state(t, running=False, should_run=False)])
+            rig.params.put(ROUTE_KEY, route_doc('late'), block=True)  # accepted at once: NavDestination written
+            rig.navd.next_poll = -math.inf
+            rig.run(1., lambda t: [manager_state(t, running=False, should_run=False)])
+            self.assertIsNotNone(rig.navd.link.route)
+          else:
+            follow(rig, 'late')  # stored parked; mapsd starts with the drive
+          rig.run(delay, lambda t: [manager_state(t)])
+          sock = messaging.sub_sock('navRoute', conflate=False, timeout=0)
+          messaging.drain_sock_raw(sock)  # mapsd's first read
+          waited = 0.
+          while waited < NAV_ROUTE_PERIOD + 1.:
+            rig.tick([manager_state(rig.t + DT)])
+            waited += DT
+            if messaging.drain_sock_raw(sock):
+              break
+          self.assertLessEqual(waited, NAV_ROUTE_START_PERIOD + DT + 1e-6)
+
+
+class Tee:
+  """navd's PubMaster for test_late_subscriber_gets_the_route: the rig's Recorder, and real msgq for navRoute."""
+
+  def __init__(self, recorder: Recorder) -> None:
+    self.recorder = recorder
+    self.pm = messaging.PubMaster(['navRoute'])
+
+  def send(self, service: str, data: bytes) -> None:
+    self.recorder.send(service, data)
+    if service == 'navRoute':
+      self.pm.send(service, data)
 
 
 class TestProducers(Case):

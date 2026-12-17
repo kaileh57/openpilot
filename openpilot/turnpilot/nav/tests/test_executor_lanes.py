@@ -1,10 +1,13 @@
 """Stage 3b lane findings, closed-loop through test_executor's simulated car: turn pockets (EX-2, EX-9), the keep request
-window (EX-10) and the end of a keep (EX-15, EX-16)."""
+window (EX-10) and the end of a keep (EX-15, EX-16). Stage 3c: the lane prompt is paced, not repeated every 3 s
+(EX10-LANE-PROMPT-NAG)."""
+import itertools
 import math
 import unittest
 
 from openpilot.turnpilot.nav.adapters import Lane
-from openpilot.turnpilot.nav.executor import HANDBACK, LANE_HOLD_S, LANE_NOT_REACHED, LANE_YOURSELF, LANE_YOURSELF_2, WRONG_EXIT
+from openpilot.turnpilot.nav.executor import (HANDBACK, LANE_CHIMES, LANE_HOLD_S, LANE_NOT_REACHED, LANE_YOURSELF, LANE_YOURSELF_2,
+                                              PROMPT_REPEAT_S, WRONG_EXIT, Executor)
 from openpilot.turnpilot.nav.tests.test_executor import DT, PROFILE, Sim, ended, maneuver, route
 
 # EX-2: a 2+2 arterial whose junction adds a left-turn pocket. Valhalla lists the junction's lanes: [left, straight,
@@ -187,6 +190,65 @@ class TestKeepWindow(unittest.TestCase):
               sim.lines = 'twoCurb'
             sim.tick()
           self.assertEqual(sim.g.phase, 'committed')
+
+  def test_prompt_is_paced_not_repeated(self):
+    """EX10-LANE-PROMPT-NAG (stage3b review r5b): a driver who never signals. Through navd's AlertList and the real
+    AlertManager at 100 Hz, as selfdrived plays it, the chimed "Signal right to change lanes" sounded every 3 s of the
+    request window: 9 times (two lanes, 20 m/s), 6 (two, 30 m/s), 21 (three, 20 m/s) and 16 (three, 30 m/s). Now at most
+    LANE_CHIMES per request, and once in the last 10 s before the request deadline."""
+    from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
+    from openpilot.turnpilot.events import TP_ALERTS
+    from openpilot.turnpilot.nav.outputs import EVENT_IDS, AlertList
+    names = {i: name for name, i in EVENT_IDS.items()}
+    text = "Signal right to change lanes"
+    for lines in ('two', 'three'):
+      for v in (20., 30.):
+        with self.subTest(lines=lines, v=v):
+          sim = Sim(self.keep(4000.), v=v, v_set=v, lines=lines, follow_cap=False)
+          al, am, frame, starts, last, deadline_t = AlertList(), AlertManager(), 0, [], None, None
+          while not (ended(sim.g) if sim.log else False) and sim.d > 0.:
+            g = sim.tick()
+            if deadline_t is None and sim.d <= max(300., 12. * v):
+              deadline_t = sim.now
+            for a in g.alerts:
+              al.raise_alert(a, sim.now, urgent=True)  # as NavD._step raises them
+            listed = {}
+            for a in al.listed(sim.now, True):
+              listed.setdefault(EVENT_IDS[a.event], (a.text1, a.text2))
+            for _ in range(5):  # selfdrived's 100 Hz under navd's 20 Hz
+              alerts = []
+              for event, texts in listed.items():
+                spec = TP_ALERTS[event]
+                alert = spec.alert(texts)
+                alert.alert_type, alert.event_type = f'{names[event]}/{spec.event_type}', spec.event_type
+                alerts.append(alert)
+              am.add_many(frame, alerts)
+              am.process_alerts(frame, set())
+              cur = am.current_alert
+              key = (cur.alert_text_1, am.alerts[cur.alert_type].start_frame if cur.alert_type in am.alerts else None)
+              if cur.alert_text_1 == text and key != last and str(cur.audible_alert) != 'none':
+                starts.append(sim.now)
+              last = key
+              frame += 1
+          self.assertIsNotNone(deadline_t)
+          self.assertGreaterEqual(len(starts), 2, starts)  # said when the request starts, and again before the deadline
+          self.assertLessEqual(len(starts), LANE_CHIMES, starts)
+          self.assertTrue(any(deadline_t - 10. <= t <= deadline_t for t in starts), (starts, deadline_t))
+          self.assertEqual(sim.g.phase, 'skipped')  # still loud at the deadline: the keep is skipped, lane not reached
+
+  def test_prompt_schedule(self):
+    # the same pacing for any time a request has left to its deadline, at a steady speed: said when it starts, never
+    # under PROMPT_REPEAT_S apart, LANE_CHIMES at most, and once in the last 10 s (a request started 10.5 s out included)
+    t = Sim(self.keep(1500.)).ex.tracks[1]
+    for start in (65., 25., 12., 10.5, 6.):
+      with self.subTest(start=start):
+        t.need_chimes, t.need_t = 0, -math.inf
+        lefts = [start - i * DT for i in range(int(start / DT))]
+        said = [left for left in lefts if Executor._need_chime(t, left, start - left)]
+        self.assertEqual(said[0], start)
+        self.assertLessEqual(len(said), LANE_CHIMES)
+        self.assertTrue(all(a - b >= PROMPT_REPEAT_S - 1e-6 for a, b in itertools.pairwise(said)), said)
+        self.assertTrue(any(left <= 10. for left in said), said)
 
 
 class TestTurnLaneChange(unittest.TestCase):

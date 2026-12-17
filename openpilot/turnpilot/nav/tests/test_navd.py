@@ -23,10 +23,11 @@ from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.turnpilot.events import ALERT_DURATION
 from openpilot.turnpilot.intent import NO_CAP, TP_INTENT
-from openpilot.turnpilot.nav import navd as navd_module
+from openpilot.turnpilot.nav import navd as navd_module, tuning
 from openpilot.turnpilot.nav.adapters import POINTS_MAX, encode_polyline
 from openpilot.turnpilot.nav.link import REJECT_SHOW_S, ROUTE_KEY, STATUS_KEY, describe
-from openpilot.turnpilot.nav.navd import FAULT_TICKS, MIGRATED_KEY, MODEL_STATUS_KEY, NOTICE_WAIT_MAX_S, PUBLISHES, SUBSCRIBES, NavD
+from openpilot.turnpilot.nav.navd import (FAULT_TICKS, MIGRATED_KEY, MODEL_STATUS_KEY, NO_PROFILE, NOTICE_WAIT_MAX_S, PUBLISHES,
+                                          SUBSCRIBES, NavD)
 from openpilot.turnpilot.nav.executor import ARRIVING
 from openpilot.turnpilot.nav.outputs import (ALERT_PENDING_MAX_S, CHIME_MARGIN_S, EVENT_IDS, MAX_MSG_BYTES, NAV_ROUTE_MAX_POINTS,
                                              RAW_SERVICE, Alert, AlertList, Counters, Guidance, join_parts)
@@ -499,6 +500,52 @@ class TestProfile(NavdCase):
     h.drive(NOTICE_WAIT_MAX_S + 1.)
     self.assertIn(('tpNavInfo', 'Model changed: turn timing not calibrated'), h.alerts())  # a notice (K9)
     self.assertTrue(h.navd.profiles.big)
+
+  def test_unreadable_profile_hands_back(self):
+    """No turn timing profile loaded when navd started (provisional.json, or the running model's measured profile, broken),
+    and a route sent mid-drive. navd does not fault, so every alert shows navd's own text, builds no executor (no desire,
+    no cap, as with no route), and still shows the route. The driver hears a tpNavHandback that names the cause once per
+    route and per drive, each on a screen free of other TurnPilot alerts such as the link's "Route accepted", and
+    status.alert names the cause for the phone."""
+    stubs = Stubs()
+    broken = tuning.ProfileError('provisional.json: schema must be 1, got 2')
+    with patch.object(navd_module.tuning, 'ProfileTracker', side_effect=broken), patch.object(navd_module.cloudlog, 'exception'):
+      h = self.harness(executor_factory=stubs)
+    self.assertIsNone(h.navd.profiles)
+    h.drive(2.)
+    start = len(h.intents())
+    statuses = []
+    with patch.object(navd_module.cloudlog, 'error') as error:
+      h.send(route_doc('first'))  # onroad: mid-drive
+      h.drive(8.)
+      statuses.append(h.status)
+      h.send(route_doc('second', parent='first'))  # a new route from the phone
+      h.drive(8.)
+      statuses.append(h.status)
+      h.started = False
+      h.tick(20)  # parked
+      h.drive(8.)  # the next drive resumes the stored route
+      statuses.append(h.status)
+    intents = h.intents()[start:]
+    self.assertFalse(any(i.fault for i in intents))
+    self.assertEqual(stubs.made, [])
+    self.assertTrue(all(i.vTarget == NO_CAP and str(i.desire) == 'none' and str(i.phase) == 'pending' for i in intents))
+    self.assertGreater(len(h.pm.messages('navRoute')), 0)  # the route is still drawn
+    listed = runs([[f'{EVENT_NAMES[a.event]}: {a.text1}' for a in i.alerts] for i in intents])
+    handback = f'tpNavHandback: {NO_PROFILE.text1}'
+    starts = [first for text, first, _ in listed if text == handback]
+    self.assertEqual(len(starts), 3, listed)  # once per route and drive
+    self.assertIn('tpNavInfo: Route accepted', [text for text, _, _ in listed])
+    for start_s in starts:  # never listed together with another TurnPilot alert, which could hide it and its chime
+      for text, first, last in listed:
+        if text != handback and first <= start_s:
+          self.assertGreaterEqual(start_s + 1e-9, max(first + ALERT_DURATION, last) + CHIME_MARGIN_S, f'listed under {text!r}')
+    for status, route_id in zip(statuses, ('first', 'second', 'second'), strict=True):
+      self.assertEqual((status['route']['id'], status['route']['state']), (route_id, 'active'))
+      self.assertEqual(status['alert'], {'event': 'tpNavHandback', 'text': NO_PROFILE.text1})
+    logged = [call.args[0] for call in error.call_args_list if 'no turn timing profile' in call.args[0]]
+    self.assertEqual(len(logged), 3)
+    self.assertTrue(all('schema must be 1, got 2' in line for line in logged))
 
 
 class TestNavDestination(NavdCase):

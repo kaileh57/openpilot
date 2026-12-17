@@ -22,7 +22,7 @@
       "type": "object",
       "required": ["id", "state"],
       "properties": {
-        "id": {"type": ["string", "null"]},
+        "id": {"type": ["string", "null"], "minLength": 1, "maxLength": 128, "description": "Only an id the car's parse would take: a refused document whose id it would not take shows null."},
         "state": {"enum": ["idle", "pending", "held", "active", "rerouting", "replace_pending", "suspended", "arrived", "ended", "rejected"]},
         "reason": {"type": ["string", "null"]},
         "provider": {"anyOf": [{"$ref": "#/$defs/provider"}, {"type": "null"}]},
@@ -114,6 +114,17 @@
     "alert": {
       "type": ["object", "null"],
       "properties": {"event": {"type": "string"}, "text": {"type": "string"}}
+    },
+    "abandoned": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {"type": "string", "minLength": 1, "maxLength": 128},
+      "description": "The latest route ids the car gave up on, oldest first. A restarted navd reads them back and keeps refusing them."
+    },
+    "request_seq": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "The last request.seq the car issued, open or not (0 before the first). A restarted navd continues the numbering."
     }
   },
   "$defs": {

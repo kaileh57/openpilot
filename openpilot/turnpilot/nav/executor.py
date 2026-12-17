@@ -44,7 +44,7 @@ from openpilot.cereal import log
 from openpilot.turnpilot.events import ALERT_DURATION
 from openpilot.turnpilot.intent import NO_CAP
 from openpilot.turnpilot.nav import lanes
-from openpilot.turnpilot.nav.maneuvers import PRIUS, Maneuver
+from openpilot.turnpilot.nav.maneuvers import MANUAL_ANGLE, PRIUS, Maneuver
 from openpilot.turnpilot.nav.outputs import ALERT_LIST_S, Alert, Counters, Guidance, Reroute
 from openpilot.turnpilot.nav.position import Progress
 from openpilot.turnpilot.nav.resume import RES_TEXT, ResumePrompt
@@ -71,12 +71,13 @@ TERMINAL = (DONE, SKIPPED, MISSED)
 # skip and miss causes, logged with the maneuver
 TOO_FAST, POSITION_UNTRUSTED, DRIVER_OVERRIDE, STARTS_BEHIND = 'tooFast', 'positionUntrusted', 'driverOverride', 'startsBehind'
 POSITION_JUMP = 'positionJump'  # the tracker jumped near the vertex and no pulse went out
+ALREADY_PASSED = 'alreadyPassed'  # first seen behind the car once the route is underway (_unreached, EX6-UNREACHED-MIDROUTE-TEXT)
 HEADING_UNVERIFIED = 'headingUnverified'  # the first pulse fell due before the start heading could be verified (EX-11)
 LANE_NOT_REACHED = lanes.LANE_NOT_REACHED
 NO_RESPONSE, WRONG_EXIT, NOT_TAKEN = 'noResponse', 'wrongExit', 'notTaken'
 SKIP_TEXT = {TOO_FAST: "too fast", LANE_NOT_REACHED: "lane not reached", POSITION_UNTRUSTED: "position uncertain",
              DRIVER_OVERRIDE: "signalled away", STARTS_BEHIND: "too close at start", POSITION_JUMP: "position uncertain",
-             HEADING_UNVERIFIED: "heading uncertain"}
+             HEADING_UNVERIFIED: "heading uncertain", ALREADY_PASSED: "already passed"}
 # causes of a turn taken without a pulse, logged with its quiet done: the driver steered (latActive never seen in turnZone),
 # or openpilot steered and the car turned without one
 DRIVER, NO_PULSE = 'driver', 'noPulse'
@@ -123,6 +124,11 @@ THEN_TEXT = {'uturn': "U-turn", 'roundabout': "roundabout", 'rotary': "roundabou
 # EX-1: a route is placed while s_std is within the position gate, and stays placed until s_std passes it by this much, so
 # a cap is not dropped and raised again tick by tick as s_std wanders across the gate
 PLACED_HYST_M = 1.
+# EX1-SKIPS-WHERE-BASE-TURNED: an estimate within this std, though over the gate, still says which first-pulse window the
+# car is in (the curb window and the far lead without openings are 20 m): a turn ahead is capped on its near edge. Dead
+# reckoning through a 300 m GPS gap reaches 15.6 m and a cold first fix starts at 23 m; a posed route without a fix is
+# 50 m and no fix at all is inf, and neither is capped. Left again only once the std passes it by PLACED_HYST_M.
+COARSE_STD_M = 20.
 GPS_WAIT_S = 3.  # no fix and no usable position this long with a maneuver near: "Waiting for GPS" (EX-1)
 # EX-3: the approach hold aims this far inside the skip tolerance, about where an approach from steady cruise arrives
 # (v_turn + 0.04 to 0.07), and guards turns whose turn-in is at most HOLD_RANGE_M ahead: from further out a car below the
@@ -137,6 +143,12 @@ OPENING_PAST_M = 1.  # far side: the car is past an opening's mouth once this fa
 # provisional debounce for lanes.py's one-frame verdicts (WP8)
 LANE_HOLD_S = 0.5
 LANE_SETTLE_S = 1.  # after a finished lane change, the debounced verdicts catch up before a further lane is requested
+# EX10-LANE-PROMPT-NAG: a lane request's chimed "Signal right to change lanes" is said when the request starts, again at
+# half and a quarter of the time it had left to its deadline, while that is over LANE_LAST_S + PROMPT_REPEAT_S away, and a
+# last time LANE_LAST_S before the deadline (PROMPT_REPEAT_S after the one before at the earliest): LANE_CHIMES at most,
+# where a 3 s repeat chimed 9 to 21 times for one keep
+LANE_LAST_S = 8.
+LANE_CHIMES = 4
 ANCHOR_FRAMES = 2
 # K5: the turned angle's reference follows the yaw until this far before the vertex, then holds. It lies inside the 15-30 m
 # chord that gives the maneuver's theta (maneuvers._chord), before any driver or corner swing (R4: the human had turned
@@ -250,6 +262,8 @@ class _Track:
   # lanes
   need: str | None = None
   need_t: float = -math.inf
+  need_chimes: int = 0  # "Signal X to change lanes" said for the current request (EX10-LANE-PROMPT-NAG)
+  need_points: list[float] = field(default_factory=list)  # its paced points: s left to the request deadline
   next_need_at: float = math.inf
   need_hold: _Hold = field(default_factory=lambda: _Hold(LANE_HOLD_S))  # (side, lane_ok, waits_for_pocket) or None
   skip_hold: _Hold = field(default_factory=lambda: _Hold(LANE_HOLD_S))
@@ -260,6 +274,8 @@ class _Track:
   # schedule
   gate_checked: bool = False
   fast_frames: int = 0
+  judged: float | None = None  # the tick (Executor.t) of the last skip-test verdict, `fast`
+  fast: bool = False
   anchor_frames: int = 0
   yaw_ref: float | None = None  # deg: the incoming leg's yaw, held from YAW_REF_M before the vertex or the first edge
   last_edge: float = -math.inf
@@ -358,6 +374,7 @@ class Executor:
     self.stopping = False
     self.done_now = False
     self.placed = False  # the tracker's s is good enough to act on: s_std within the gate, with PLACED_HYST_M (EX-1)
+    self.coarse = False  # good enough to cap on its near edge: s_std within COARSE_STD_M, with PLACED_HYST_M
     self.underway = False  # a maneuver has been seen ahead of the car: one first seen behind from now on was not reached
     self.gps_wait = _Hold(GPS_WAIT_S, False)
     self.gps_said = False
@@ -436,6 +453,7 @@ class Executor:
     self.progress = progress
     gate = self.profile.position.gate_std_m
     self.placed = self.est_std <= gate or (self.placed and self.est_std <= gate + PLACED_HYST_M)
+    self.coarse = self.est_std <= COARSE_STD_M or (self.coarse and self.est_std <= COARSE_STD_M + PLACED_HYST_M)
 
     hold = self.long_control and self.resume.update(sm, now)
     if hold:
@@ -498,7 +516,8 @@ class Executor:
 
   def _current(self, progress: Progress, now: float) -> tuple[_Track | None, str | None]:
     """The route's current maneuver, and the skip cause when it was first seen inside its turn-in distance, too late to
-    reach (startsBehind). One first seen behind the car once the route is underway is said and passed (_unreached, EX-6);
+    reach (startsBehind). One first seen behind the car once the route is underway is said and passed (_unreached, EX-6),
+    as alreadyPassed: "too close at start" is for the route's start only (EX6-UNREACHED-MIDROUTE-TEXT);
     the route's start may lie past a maneuver, which is passed quietly; a maneuver handed to the driver with a manual one
     is theirs. One reached only after a manual maneuver ended late, its end held back by an unusable position, is
     skipped for the position."""
@@ -522,7 +541,7 @@ class Executor:
             self._manual_passed(t, now)  # the driver's, announced with the manual maneuver before it
             continue
           if self.underway:
-            self._unreached(t, late, now)
+            self._unreached(t, late if late == POSITION_UNTRUSTED else ALREADY_PASSED, now)
             continue
           t.passed = True  # the route starts past it
           self._log(now, 'behind', t)
@@ -656,7 +675,10 @@ class Executor:
         return self._skip(t, POSITION_UNTRUSTED, now)
       if trigger is not None and not t.lane_wrong:  # never from a lane proven wrong: the skip, or the right lane, comes first
         if self.heading_ok:
-          self._commit(t, trigger, now)
+          # never into a turn the car cannot slow for, however it got here (a fix that became usable inside the window,
+          # EX1-UNPLACED-COMMIT): the pulse waits while turn-in is predicted too fast, and the skip test's count skips it
+          if not self._arrives_fast(t, sm, v, d):
+            self._commit(t, trigger, now)
         elif d <= self._turn_in(t):
           # the first pulse is due and only the unverified start heading withholds it (a start too slow to measure it,
           # EX-11): said where the turn would begin, never left to pass the vertex without a pulse
@@ -736,22 +758,34 @@ class Executor:
     """The skip test (plan 5.8): the predicted speed at turn-in is over v_turn plus the tolerance for skip_frames frames.
     With openpilot longitudinal it runs the cruise law against vTarget; without, the driver brakes at decel_mps2. It
     pauses while stopping: the car then reaches the junction from a stop. It also pauses while the turn's d stands on
-    no usable position: then no cap is published for it either (EX-1), and the position gate decides. The cruise law is
-    integrated under exactly what NavSpeed is sent (EX-4): the lowest command of every cap, the last committed turn's
-    included, under the approach hold (EX-3), so a turn just after another is not skipped for a pull the car never gets."""
+    no usable position (EX-1): a coarse estimate is capped on its near edge (_ahead_d) but is no basis for a skip, and
+    the position gate decides; once placed, the count starts, and no first pulse goes out on a tick it counts
+    (EX1-UNPLACED-COMMIT). The cruise law is integrated under exactly what NavSpeed is sent (EX-4): the lowest command of
+    every cap, the last committed turn's included, under the approach hold (EX-3), so a turn just after another is not
+    skipped for a pull the car never gets."""
     assert t.speed is not None
-    approach, d_ti = self.profile.approach, self.profile.turn.d_ti_m
     if self.stopping or not self._placed(t):  # red always means stop: the car reaches the junction from a standstill
       t.fast_frames = 0
       return False
-    if self.long_control:
-      # the law NavSpeed is sent (EX-4): every cap, under the approach hold, as _v_target publishes it
-      caps, k = self._caps(self.progress, t)
-      predicted = self._predict(sm, v, caps, k, self.hold)
-    else:
-      predicted = braked_speed(v, d, approach, d_ti)
-    t.fast_frames = t.fast_frames + 1 if predicted > t.speed.v_turn + skip_tolerance(t.speed, approach) else 0
-    return t.fast_frames >= approach.skip_frames
+    t.fast_frames = t.fast_frames + 1 if self._arrives_fast(t, sm, v, d) else 0
+    return t.fast_frames >= self.profile.approach.skip_frames
+
+  def _arrives_fast(self, t: _Track, sm, v: float, d: float) -> bool:
+    """This tick's skip-test verdict for t (plan 5.8): the predicted speed at turn-in is over v_turn plus the tolerance. One
+    prediction per tick, shared by the skip count and the commit guard, so a tick that counts toward a skip never also
+    commits the first pulse (EX1-UNPLACED-COMMIT). With openpilot longitudinal it integrates the law NavSpeed is sent
+    (EX-4): every cap, under the approach hold, as _v_target publishes it; without, the driver brakes at decel_mps2."""
+    if t.speed is None:
+      return False
+    if t.judged != self.t:
+      approach, d_ti = self.profile.approach, self.profile.turn.d_ti_m
+      if self.long_control:
+        caps, k = self._caps(self.progress, t)
+        predicted = self._predict(sm, v, caps, k, self.hold)
+      else:
+        predicted = braked_speed(v, d, approach, d_ti)
+      t.judged, t.fast = self.t, predicted > t.speed.v_turn + skip_tolerance(t.speed, approach)
+    return t.fast
 
   def _slow_prompt(self, t: _Track, v: float, d: float) -> None:
     """Without openpilot longitudinal nothing slows the car: "Slow for turn" once per turn, 2 s before the driver must
@@ -787,6 +821,7 @@ class Executor:
       wrong = lanes.lane_skip(model, t.rl, d, first if t.pocket else end, self.curb)
       held_wrong = t.skip_hold.update(wrong, now)
       t.lane_wrong = wrong is not None or held_wrong is not None
+      deadline = end
       if d <= end:
         t.need = None
         late = wrong is not None and held_wrong is not None and not self._changing(d, first, now)
@@ -799,7 +834,8 @@ class Executor:
       ready, ask, tell = t.ready_hold.update(raw, now)
       if tell:
         self._yourself(t, t.m.side, now)
-      if not ready and d <= lanes.lane_deadline(lanes.KEEP, v):
+      deadline = lanes.lane_deadline(lanes.KEEP, v)
+      if not ready and d <= deadline:
         if not self._changing(d, self.profile.pulse.keep_lead_min_m, now):
           return LANE_NOT_REACHED
         return None  # a change under way past the deadline: no new request, the skip waits for it to end
@@ -817,11 +853,30 @@ class Executor:
     elif now >= t.next_need_at:
       self._new_need(t, need, now)
     t.need = need
-    if (need is not None and not self.lc_busy and now - t.need_t >= PROMPT_REPEAT_S and
-        lanes.lane_ok(model, need, t.rl, self.curb)):
-      t.need_t = now
+    if (need is not None and not self.lc_busy and lanes.lane_ok(model, need, t.rl, self.curb) and
+        self._need_chime(t, (d - deadline) / max(v, 1.), now)):
       self.alerts.post(Alert(PROMPT, f"Signal {need} to change lanes"))
     return None
+
+  @staticmethod
+  def _need_chime(t: _Track, left_s: float, now: float) -> bool:
+    """Whether the request's "Signal X to change lanes" is due now, `left_s` s before its deadline (EX10-LANE-PROMPT-NAG):
+    when the request starts, at its paced points (half and a quarter of the time it then had left, each over
+    LANE_LAST_S + PROMPT_REPEAT_S before the deadline), and LANE_LAST_S before the deadline unless the request started
+    inside that; PROMPT_REPEAT_S apart at least, LANE_CHIMES at most. Points passed together are said once."""
+    if t.need_chimes >= LANE_CHIMES or now - t.need_t < PROMPT_REPEAT_S:
+      return False
+    if t.need_chimes == 0:
+      t.need_points = [x for x in (left_s / 2., left_s / 4.) if x > LANE_LAST_S + PROMPT_REPEAT_S]
+      if left_s > LANE_LAST_S:
+        t.need_points.append(LANE_LAST_S)
+    elif not t.need_points or left_s > t.need_points[0]:
+      return False
+    while t.need_points and left_s <= t.need_points[0]:
+      t.need_points.pop(0)
+    t.need_chimes += 1
+    t.need_t = now
+    return True
 
   def _changing(self, d: float, floor: float, now: float) -> bool:
     """A lane change is under way, or ended under LANE_SETTLE_S ago so the debounced verdicts have not seen it, and d is
@@ -839,7 +894,7 @@ class Executor:
   def _new_need(self, t: _Track, need: str, now: float) -> None:
     """A new nav lane request: the desire helper runs one lane change per laneNeedId."""
     self.lane_need_id += 1
-    t.need_t, t.next_need_at = -math.inf, math.inf
+    t.need_t, t.next_need_at, t.need_chimes = -math.inf, math.inf, 0
     self._log(now, 'laneNeed', t, need=need, id=self.lane_need_id)
 
   def _keep_ready(self, t: _Track, model) -> tuple[bool, bool, bool]:
@@ -1022,7 +1077,8 @@ class Executor:
       t.phase = MANUAL
       folded = self._fold(t)
       then = ''.join(f", then {self._then_text(f.m)}" for f in folded)
-      self.alerts.post(Alert(HANDBACK, f"{MANUAL_TEXT.get(t.m.action, 'Sharp turn')} ahead{then}: you take it"))
+      what = MANUAL_TEXT.get(t.m.action, "Sharp turn" if self._sharp(t.m) else "Turn")
+      self.alerts.post(Alert(HANDBACK, f"{what} ahead{then}: you take it"))
       self._log(now, 'manual', t, folded=[f.i for f in folded])
     if t.phase == MANUAL and t.d <= -MANUAL_PASSED_M and (progress.trusted or self.placed):
       self._manual_passed(t, now)
@@ -1042,8 +1098,15 @@ class Executor:
   @staticmethod
   def _then_text(m: Maneuver) -> str:
     if m.kind == 'manual':
-      return THEN_TEXT.get(m.action, "sharp turn")
+      return THEN_TEXT.get(m.action, "sharp turn" if Executor._sharp(m) else "turn")
     return f"keep {m.side}" if m.kind == 'keep' else f"{m.side} turn"
+
+  @staticmethod
+  def _sharp(m: Maneuver) -> bool:
+    """A manual maneuver is a "sharp turn" only when its corner was measured past MANUAL_ANGLE. One the car could not
+    measure (too little road on a side of the vertex for a bearing: theta is then 0) or the provider marks manual is a
+    plain "turn" (EX-13)."""
+    return m.bearing_in is not None and m.bearing_out is not None and abs(m.theta) > MANUAL_ANGLE
 
   def _manual_passed(self, t: _Track, now: float) -> None:
     """A maneuver handed to the driver is behind the car: "Navigation resumed" once the last of a run of them is."""
@@ -1273,6 +1336,21 @@ class Executor:
       return t.hold_std <= self.profile.position.gate_std_m
     return self.placed
 
+  def _ahead_d(self, t: _Track, progress: Progress) -> float | None:
+    """The d an unlatched turn is capped on (EX1-SKIPS-WHERE-BASE-TURNED). Placed (_placed): its d. Coarse, its estimate
+    within COARSE_STD_M (a cold first fix decaying, dead reckoning through a GPS gap, a coarse area): the near edge of
+    the estimate, d less the std beyond the position gate, so the car is already slow when the fix becomes usable inside
+    the pulse window, and the cap rises to d without a step as the std comes down to the gate. Unplaced, beyond
+    COARSE_STD_M (no fix, a posed route's projection): None, no cap, so a route the tracker cannot place never crawls the
+    car (EX-1); the commit guard and the skip test decide once it is placed."""
+    d = t.d if t.hold is not None else self._belief_d(t, progress)
+    if self._placed(t):
+      return d
+    std = t.hold_std if t.hold is not None else self.est_std
+    if not (std <= COARSE_STD_M if t.hold is not None else self.coarse):
+      return None
+    return d - max(std - self.profile.position.gate_std_m, 0.)
+
   # output
 
   def _capped(self, progress: Progress) -> list[tuple[_Track, float]]:
@@ -1280,7 +1358,8 @@ class Executor:
     its vertex, and the turns ahead up to the first skipped or missed one, where the car leaves the route. A turn whose d
     the executor holds by odometry (a tracker jump, a vertex passed without a pulse) is capped on that d, so a jump does not
     release the cap early (ladder K1), and it too releases 10 m past the vertex, also when it ended there unpulsed. Before
-    commit a turn is capped only on a position it could act on (_placed): never on an unplaced route (EX-1)."""
+    commit a turn is capped on its d where the executor could act on it (_placed), on the near edge of a coarse estimate
+    (_ahead_d), and not at all on an unplaced route (EX-1)."""
     release = -self.profile.approach.release_past_vertex_m
     out = [(t, self._odometry_d(t)) for t in (self.active, self.watch) if t is not None and t.speed is not None]
     t = self.passing
@@ -1290,8 +1369,10 @@ class Executor:
       for t in self.tracks[self.idx:]:
         if t.phase in (SKIPPED, MISSED):
           break
-        if t.latch is None and t.speed is not None and not t.passed and t.phase != DONE and self._placed(t):
-          out.append((t, t.d if t.hold is not None else self._belief_d(t, progress)))
+        if t.latch is None and t.speed is not None and not t.passed and t.phase != DONE:
+          d = self._ahead_d(t, progress)
+          if d is not None:
+            out.append((t, d))
     # a turn still executing keeps its cap until it ends, wherever its vertex is: one begun late, from a wait in the
     # junction past the vertex (EX-5), is still in its corner 10 m past it
     executing = self.active if self.active is not None and self.active.phase == EXECUTING else None

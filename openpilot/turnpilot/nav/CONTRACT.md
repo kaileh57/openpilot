@@ -61,7 +61,7 @@ Measure a document as the UTF-8 length of `json.dumps(doc, separators=(',', ':')
 The car rejects a document with cause `format` when:
 
 - a string is not valid Unicode (a JSON escape that decodes to a lone surrogate);
-- an `id` or `parent` is longer than 128 characters;
+- an `id`, or a route's `parent`, is longer than 128 characters (a bare destination's `parent` is not length-checked; onroad, while the car follows a route, one that does not name the current route is refused with `notParent`);
 - a destination name, road name or banner text is longer than 256 characters, or any other string the car keeps (`spoken`, `exit`, `maneuver`, `provider`, lane words) is longer than 1,024;
 - a step lists more than 32 `lanes`, a banner part more than 32 components, or `lane_count` is over 32;
 - a lane lists more than 16 indications, or a lane component more than 16 directions;
@@ -195,7 +195,7 @@ The car classifies each maneuver from the provider's label and the heading chang
 
 A side with too little road for a bearing measures past a nearby name change or straight continue, where the road runs within 1.5 m of a straight line, so a plain turn just after a name change is not left to the driver.
 
-The car announces a manual maneuver at 200 m ("U-turn ahead: you take it") and does not steer it. A turn, keep or manual maneuver that follows it within 30 m plus its turn-in distance is named in the same announcement ("U-turn ahead, then right turn: you take it") and left to the driver too, and so on down the run. "Navigation resumed" plays once the car is 30 m past the last of them. It sets turn speed from the corner geometry and its own steering limits.
+The car announces a manual maneuver at 200 m ("U-turn ahead: you take it") and does not steer it. A U-turn, roundabout or ferry is named as such. Any other manual maneuver is a "Sharp turn" only when the car measured its corner past 135 deg; one it could not measure, or one marked `manual: true` and measured at 135 deg or less, is announced "Turn ahead: you take it". A turn, keep or manual maneuver that follows it within 30 m plus its turn-in distance is named in the same announcement ("U-turn ahead, then right turn: you take it", with ", then turn" or ", then sharp turn" by the same rule) and left to the driver too, and so on down the run. "Navigation resumed" plays once the car is 30 m past the last of them. It sets turn speed from the corner geometry and its own steering limits.
 
 With no trusted GPS fix and the car not placed on the route, the car plays "Waiting for GPS" ("Turns resume with a fix") once per loss, when the next maneuver is within lane-request range or the car has never been placed.
 
@@ -203,7 +203,7 @@ With no trusted GPS fix and the car not placed on the route, the car plays "Wait
 
 ## Rejections
 
-Every rejection is loud: status shows `route.state = "rejected"` with `route.reason` set to the cause, the car plays `tpNavSkip` "Route rejected: <cause>", and the previous valid route keeps running.
+Every rejection is loud: status shows `route.state = "rejected"` with `route.reason` set to the cause, the car plays `tpNavSkip` "Route rejected: <cause>", and the previous valid route keeps running. A document the car parsed and then refused (for example `notParent` or `abandoned`) is named in `route.id` by its own `id`, a gz document's inner one included. A document the parser itself refuses is named by its top-level `id` only when the parser would take that id (1-128 characters of valid Unicode). Otherwise `route.id` is null: a 50,000-character id, a lone surrogate, a document JSON cannot read (nesting too deep included), or a gz wrapper with no top-level `id`.
 
 | Cause | Meaning | What to do |
 |---|---|---|
@@ -263,7 +263,7 @@ navd writes `TurnPilotNavStatus` on every state, phase, lane-stage, request, pho
 {"v":1,"proto":{"min":0,"max":1},"caps":["v0","gz","osrm","cancel","bare_destination","lanes","keep"],
  "exec_providers":["valhalla_osrm","fixture_osm","sim"],
  "boot":"navd-start-id","seq":431,"ts_ms":0,"last_active_mono":0,"onroad":true,
- "route":{"id":"6f1c...","state":"active","reason":null,"provider":"valhalla_osrm","answers":12,
+ "route":{"id":"6f1c...","state":"rerouting","reason":"skippedTurn","provider":"valhalla_osrm","answers":12,
           "received_mono":0,"executable":true},
  "progress":{"step":4,"s":2140.5,"m_to_next":212,"m_left":8120,"s_left":610,"gps":"ok"},
  "next":{"step":5,"turn":"Left","kind":"turn","side":"left","angle":-88,"road":"Elm St",
@@ -274,7 +274,7 @@ navd writes `TurnPilotNavStatus` on every state, phase, lane-stage, request, pho
             "pose":{"lat":0,"lon":0,"bearing":92,"speed":11.2,"acc":3.1},
             "avoid":{"step":5,"lat":0,"lon":0,"kind":"turn","side":"left"}},
  "phone":{"state":"ok","link":"ble"},
- "alert":{"event":"tpNavSkip","text":"Turn skipped: too fast"},
+ "alert":{"event":"tpNavInfo","text":"Rerouting"},
  "abandoned":["0b9e..."],"request_seq":12}
 ```
 
@@ -285,8 +285,11 @@ navd writes `TurnPilotNavStatus` on every state, phase, lane-stage, request, pho
 - `progress.gps` is `ok`, `deadReckoning` or `lost`.
 - `next.phase` is `pending`, `prepare`, `armed`, `committed`, `executing`, `done`, `skipped`, `missed` or `manual`.
 - `boot` changes when navd restarts. `seq` counts writes within one `boot`.
-- `abandoned` lists up to 8 route ids the car gave up on, oldest first. A restarted navd reads it back and keeps refusing them.
-- `request_seq` is the last `request.seq` the car issued, open or not. A restarted navd continues the numbering, so a seq never repeats within a boot.
+- `route.id` is a string of 1-128 characters, or null. For a refused document, see [Rejections](#rejections).
+- `alert` is the latest route alert the car raised, such as "Route accepted", "Rerouting" or a rejection. Turn prompts and skips are not written there; a skip that asks for a reroute shows as a `request` with `reason` `skippedTurn`.
+- `abandoned` lists up to 8 route ids the car gave up on, oldest first, each 1-128 characters. A restarted navd reads it back and keeps refusing them.
+- `request_seq` is the last `request.seq` the car issued, open or not: an integer of 0 or more, 0 before the first request. A restarted navd continues the numbering, so a seq never repeats within a boot. `status.v1.json` states both fields.
+- With no turn timing profile on the car, a route is accepted and shown but not executed, and the driver takes the turns. `route.state` stays `active`. Once per route and drive, when the car starts following it onroad, `alert` reads `{"event":"tpNavHandback","text":"Turn timing profile unreadable: you take the turns"}`. `alert` keeps only the latest route alert, so a later one ("Rerouting", "Phone disconnected") replaces it.
 - The write on the tick a waiting replacement (`replace_pending`) takes over carries `progress` and `next` as null: navd has not yet tracked the new route. The next write carries them.
 
 Mapping to the app (`Car.kt`, `RoutePlan.kt`):

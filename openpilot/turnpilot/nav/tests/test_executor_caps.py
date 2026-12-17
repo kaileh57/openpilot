@@ -1,6 +1,9 @@
 """Stage 3b (exec-caps): the speed cap never stands on a position the executor cannot use (EX-1), maneuvers close after a
 manual one are handed to the driver with it (EX-6), the plan never raises the corner speed before turn-in (EX-7), and
-the published command never accelerates the car past what it can still shed (EX-3, EX-4).
+the published command never accelerates the car past what it can still shed (EX-3, EX-4). Stage 3c: a fix that becomes
+usable inside the pulse window never commits a pulse at speed (EX1-UNPLACED-COMMIT), and a coarse estimate is capped on
+its near edge, so such turns are turned rather than skipped (EX1-SKIPS-WHERE-BASE-TURNED); the approach hold moves with
+the law and never restarts from the floor.
 
 Driven through test_executor's simulated model and car.
 """
@@ -10,11 +13,12 @@ import unittest
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
+from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.turnpilot.intent import NO_CAP
 from openpilot.turnpilot.nav import speed_model
-from openpilot.turnpilot.nav.executor import POSITION_UNTRUSTED, SKIPPED_TURN, Executor
+from openpilot.turnpilot.nav.executor import FIRST_TRIGGERS, POSITION_UNTRUSTED, SKIPPED_TURN, TOO_FAST, Executor
 from openpilot.turnpilot.nav.position import Progress
-from openpilot.turnpilot.nav.speed_model import command, turn_speed
+from openpilot.turnpilot.nav.speed_model import command, skip_tolerance, turn_speed
 from openpilot.turnpilot.nav.tests.test_executor import (APPROACH, D_TI, DT, LIMITS, NO_COUNTS, PROFILE, T, Sim, curb_right, far_left,
                                                           make_model, maneuver, route, services, xyzt)
 
@@ -392,6 +396,223 @@ class TestApproachHold(unittest.TestCase):
     # on or above the curve there is no hold: plan 5.8's approach is unchanged
     self.assertEqual(speed_model.approach_hold(8.94, 0., 0., [speed_model.Cap(200., v_turn, v_turn)], 0, aim, 8.94, APPROACH,
                                                D_TI), math.inf)
+
+  def test_hold_moves_with_the_law(self):
+    # stage3b review: a far-side left approached below the curve, the car not following vTarget (a driver on the pedal,
+    # or the planner's own lag), accelerating with aEgo/aTarget exact or noisy. On the 25 m corner (0.5 m/s^2) a warm
+    # start that failed restarted the search from the floor and published floor + 3.1 m/s for a tick: 38 one-tick drops
+    # of the held vTarget over 0.5 m/s, up to 4 m/s under the hold the law itself gives (an unbudgeted search from
+    # scratch). On the 12 m corner (1.5 m/s^2) the hold starts with the law 7 m/s under the command: found to 0.1 m/s
+    from unittest import mock
+    import openpilot.turnpilot.nav.executor as executor_module
+    real = speed_model.approach_hold
+
+    for R, v0, accel, noise in ((25., 3., 0.5, 0.), (25., 3., 0.5, 0.3), (12., 2., 1.5, 0.)):
+      with self.subTest(R=R, accel=accel, noise=noise):
+        ticks = []
+
+        def spy(*args, ticks=ticks):
+          out = real(*args)
+          ticks.append((out, real(*args[:-1], math.inf, 10_000)))  # the law's own hold: from scratch, no budget
+          return out
+        sim = Sim(far_left(s=110., R=R), v=v0, v_set=15., follow_cap=False)
+        rng = np.random.default_rng(0)
+        prev = None
+        drops, under = [], []
+        with mock.patch.object(executor_module, 'approach_hold', spy):
+          while sim.ex.tracks[1].phase not in ('done', 'skipped', 'missed') and sim.d > D_TI:
+            a = accel if sim.v < 12. else 0.
+            sim.a, sim.a_target = a + rng.normal(0., noise), a + rng.normal(0., noise)
+            sim.v += a * DT
+            ticks.clear()
+            g = sim.tick()
+            held, law = ticks[-1] if ticks else (math.inf, math.inf)
+            if math.isfinite(held):
+              under.append(min(law, NO_CAP) - held)
+              if prev is not None and math.isfinite(prev[0]) and prev[1] - g.v_target > 0.5:
+                drops.append((round(sim.d, 1), round(prev[1], 2), round(g.v_target, 2), round(law, 2)))
+            prev = (held, g.v_target)
+        self.assertGreater(len(under), 0)  # the hold was engaged on this approach
+        self.assertLess(max(under), 0.5, drops)  # never more than the search's resolution under the law
+        if R == 25. and noise == 0.:
+          self.assertGreater(len(under), 100)
+          self.assertEqual(drops, [])  # the law moves smoothly here, and so does the held command
+
+
+# the demo drive's first approach (stage3b review r1b/r1c): est_std against metres driven from a cold first fix
+COLD_DRIVEN = [0., 1., 2.3, 3.6, 5.4, 7.3, 9.0, 11.2, 13.3, 15.2, 16.4, 17.9, 20.]
+COLD_STD = [22.98, 19.06, 14.1, 11.1, 9.15, 7.94, 7.03, 6.33, 5.77, 5.4, 5.07, 2.13, 1.8]
+
+
+def reachable(d: float, v_turn: float, tol: float) -> float:
+  """The highest speed at d m from the vertex from which braking at the binding cruise law's a_cruise_min (1.5 m/s^2)
+  still reaches turn-in at v_turn + tol. A first pulse sent faster commits the car to a corner it cannot slow for."""
+  return math.sqrt((v_turn + tol) ** 2 + 2. * abs(APPROACH.a_cruise_min_mps2) * max(d - D_TI, 0.))
+
+
+def late_fix(sim: Sim, idx: int = 1, setup=lambda sim: None, limit_s: float = 120.):
+  """Drive until maneuver idx ends, calling setup(sim) before each tick. Returns (phase, the first pulse as (d, v, the
+  skip count on that tick) or None, speed at turn-in, whether a skip was said)."""
+  t = sim.ex.tracks[idx]
+  at, first, v_ti = {}, None, None
+  for _ in range(int(limit_s / DT)):
+    setup(sim)
+    at[round(sim.now, 3)] = (sim.d, sim.v)
+    sim.tick()
+    if first is None:
+      pulse = next((e for e in sim.pulses() if e.get('idx') == idx and e['trigger'] in FIRST_TRIGGERS), None)
+      if pulse is not None:
+        first = (*at[round(pulse['t'], 3)], t.fast_frames)
+    if v_ti is None and sim.d <= D_TI:
+      v_ti = sim.v
+    if t.phase in ('done', 'skipped', 'missed'):
+      break
+  said = any(text.startswith("Turn skipped") for text in texts(sim))
+  return t.phase, first, v_ti, said
+
+
+class TestLateFix(unittest.TestCase):
+  """EX1-UNPLACED-COMMIT and EX1-SKIPS-WHERE-BASE-TURNED (stage3b review r1c-r1f, r2-r2d). The Sim is kinematic: it
+  turns the car at any speed once the model has the pulse, so these assert on the speed at the first pulse and at
+  turn-in, not on the outcome label."""
+
+  def assertNoPulseAtSpeed(self, run, R: float) -> None:
+    phase, first, v_ti, said = run
+    speed = turn_speed(R, LIMITS)
+    tol = skip_tolerance(speed, APPROACH)
+    if first is None:
+      self.assertTrue(said or phase == 'done', run)  # no pulse: a skip is said (or the driver took it unpulsed)
+      return
+    d, v, counted = first
+    self.assertLessEqual(v, reachable(d, speed.v_turn, tol), run)
+    self.assertEqual(counted, 0, run)  # a tick that counts toward the skip never also commits
+    self.assertLessEqual(v_ti, speed.v_turn + tol, run)
+
+  def test_placed_inside_the_window_at_speed_is_never_pulsed(self):
+    # the invariant at the commit point, with no cap to help: the estimate is beyond any cap (s_std 30) until the fix
+    # comes good inside the far lead (20 m) or the curb window, at 11-13 m/s. The tree pulsed the left at cruise speed
+    for maker, R, anchor in ((far_left, 12., None), (curb_right, 8., 2.)):
+      for v0 in (11.2, 13.4):
+        for d_back in (19.5, 17.5, 16.):
+          with self.subTest(side=maker(s=1.)[1].side, v0=v0, d_back=d_back):
+            sim = Sim(maker(s=400., R=R), v=v0, v_set=v0, s_std=30., anchor_before=anchor)
+
+            def setup(sim, d_back=d_back):
+              sim.s_std, sim.trusted = (30., False) if sim.d > d_back else (1.5, True)
+            run = late_fix(sim, setup=setup)
+            self.assertNoPulseAtSpeed(run, R)
+            self.assertIsNone(run[1])
+            self.assertIn(TOO_FAST, [e['cause'] for e in sim.events if e['event'] == 'skipped'])
+
+  def test_cold_start_before_a_turn(self):
+    # r1c, r1d: a route started from a stop d0 m before the turn, the first fix cold (est_std 23 m decaying with distance
+    # driven). The tree pulsed the 35 m left at 8.2 m/s (turn-in 10.1, v_turn 2.71) and skipped the rest too fast
+    for side, R in (('right', 7.), ('left', 12.)):
+      for v_set in (11.2, 15.6):
+        for d0 in (35., 45., 58.5, 70., 90.):
+          with self.subTest(side=side, v_set=v_set, d0=d0):
+            sim = Sim(route(maneuver('turn', side, s=d0, R=R)), v=0., v_set=v_set, s_std=COLD_STD[0])
+
+            def setup(sim):
+              sim.s_std = float(np.interp(sim.s, COLD_DRIVEN, COLD_STD))
+            run = late_fix(sim, setup=setup)
+            self.assertNoPulseAtSpeed(run, R)
+            self.assertEqual(run[0], 'done', run)  # slowed on the near edge while coarse, and turned
+
+  def test_gps_gap_ending_in_the_window(self):
+    # r2, r2b: dead reckoning (s_std rising 5 % of the distance, to 6 m, untrusted) from 200 m until the fix is back
+    # d_back m before a far-side left (R 12) or a curb right whose edge opens 6-8 m before the vertex
+    cases = [(far_left, 12., None, d_back) for d_back in (19., 17., 16.)]
+    cases += [(curb_right, 8., anchor, d_back) for anchor in (6., 8.) for d_back in (19., 14., 11.)]
+    for maker, R, anchor, d_back in cases:
+      for v0 in (11.2, 13.4):
+        with self.subTest(side=maker(s=1.)[1].side, anchor=anchor, d_back=d_back, v0=v0):
+          sim = Sim(maker(s=400., R=R), v=v0, v_set=v0, anchor_before=anchor)
+
+          def setup(sim, d_back=d_back):
+            lost = d_back < sim.d <= 200.
+            sim.trusted = not lost
+            sim.s_std = 1. + (min(5., 0.05 * (200. - sim.d)) if lost else 0.)
+          run = late_fix(sim, setup=setup)
+          self.assertNoPulseAtSpeed(run, R)
+          if d_back > 12.5:  # usable again before the curb window's centre: turned (at 11 m the gate skips it, loudly)
+            self.assertEqual(run[0], 'done', run)
+
+  def test_fix_improves_inside_the_window(self):
+    # r1e, r1_coarse_then_good: a trusted but coarse fix (s_std 6 m) on the approach, good (1 m) from d_good on
+    for maker, R, anchor in ((far_left, 12., None), (curb_right, 8., 2.)):
+      for v0 in (11.2, 13.4):
+        for d_good in (60., 45., 30., 19.5, 16.5):
+          with self.subTest(side=maker(s=1.)[1].side, v0=v0, d_good=d_good):
+            sim = Sim(maker(s=400., R=R), v=v0, v_set=v0, s_std=6., anchor_before=anchor)
+
+            def setup(sim, d_good=d_good):
+              if sim.d <= d_good:
+                sim.s_std = 1.
+            run = late_fix(sim, setup=setup)
+            self.assertNoPulseAtSpeed(run, R)
+            self.assertEqual(run[0], 'done', run)
+
+  def test_gps_gap_with_the_tracker(self):
+    # r2c, r2d: position.py in the loop. No fix from d_lost to d_back before a left after a 500 m leg: the tracker dead
+    # reckons (est_std to 15.6 m over 300 m), then the fixes resume. The tree pulsed at 9.8-13.4 m/s after gaps of 110 m
+    # and more (turn-in 10.5-13.1 m/s, v_turn 2.71)
+    from openpilot.turnpilot.nav.tests.test_executor_phases import PositionSim, route_doc
+
+    class DropSim(PositionSim):
+      lost = (math.inf, math.inf)
+
+      def progress(self):
+        if self.lost[1] < self.d <= self.lost[0]:
+          self.frames = 1  # odd: no fix this tick
+        return super().progress()
+
+    for v0 in (11.2, 13.4):
+      for d_lost, d_back in ((300., 19.), (200., 18.), (110., 18.)):
+        with self.subTest(v0=v0, d_lost=d_lost, d_back=d_back), OpenpilotPrefix():
+          sim = DropSim(route_doc([(0., 500.), (270., 300.)], ['Ahead', 'Left']), 1., v=v0, v_set=v0)
+          sim.lost = (d_lost, d_back)
+          idx = sim.target = next(i for i, m in enumerate(sim.maneuvers) if m.kind == 'turn')
+          run = late_fix(sim, idx)
+          self.assertNoPulseAtSpeed(run, sim.maneuvers[idx].R)
+          self.assertEqual(run[0], 'done', run)
+
+  def test_accepted_at_speed_is_skipped(self):
+    # r1f, control: a route placed from its first tick at 11-13 m/s, the turn 30 or 50 m ahead: skipped too fast with no
+    # pulse, as before; 80 m ahead it is slowed for and turned
+    from openpilot.turnpilot.nav.tests.test_executor_phases import PositionSim, route_doc
+    for side in ('Left', 'Right'):
+      for v0 in (11.2, 13.4):
+        for lead in (30., 50., 80.):
+          with self.subTest(side=side, v0=v0, lead=lead), OpenpilotPrefix():
+            sim = PositionSim(route_doc([(0., lead), (270. if side == 'Left' else 90., 300.)], ['Ahead', side]), 1., v=v0,
+                              v_set=v0)
+            idx = sim.target = next(i for i, m in enumerate(sim.maneuvers) if m.kind == 'turn')
+            run = late_fix(sim, idx)
+            self.assertNoPulseAtSpeed(run, sim.maneuvers[idx].R)
+            if lead < 80.:
+              self.assertIsNone(run[1], run)
+              self.assertEqual([e['cause'] for e in sim.events if e['event'] == 'skipped'], [TOO_FAST])
+            else:
+              self.assertEqual(run[0], 'done', run)
+
+  def test_coarse_cap_reaches_only_a_window(self):
+    # a coarse estimate that never comes good is capped on its near edge and skipped at the gate, loudly, the cap released
+    # with the skip; an estimate beyond COARSE_STD_M (here 25 m, a cold first fix) is not capped at all (EX-1)
+    for coarse, capped in ((10., True), (19.5, True), (25., False)):
+      with self.subTest(coarse=coarse):
+        sim = Sim(curb_right(s=300.), v=11.2, v_set=11.2, s_std=coarse)
+        g = sim.until(ended)
+        self.assertEqual(g.phase, 'skipped')
+        self.assertEqual([e['cause'] for e in sim.events if e['event'] == 'skipped'], [POSITION_UNTRUSTED])
+        self.assertEqual(sim.pulses(), [])
+        self.assertEqual(any(g.v_target < NO_CAP for _, _, g in sim.log), capped)
+        self.assertEqual(g.v_target, NO_CAP)  # released with the skip
+        # near edge: d less the std beyond the gate, never the estimate itself
+        before = [(d, g.v_target) for _, d, g in sim.log if g.phase != 'skipped' and g.v_target < NO_CAP]
+        v_turn = turn_speed(8., LIMITS).v_turn
+        for d, cap in before:
+          self.assertAlmostEqual(cap, command(d - (coarse - GATE), v_turn, APPROACH, D_TI), delta=0.25)
 
 
 if __name__ == '__main__':

@@ -955,5 +955,112 @@ class TestRestart(LinkCase):
     self.assertFalse(self.offer(route('C', answers=seq)))
 
 
+NESTED = ('[' * 30_000 + ']' * 30_000).encode()  # 60,000 bytes of route param, nested deeper than json reads
+
+
+class TestRefusedIds(LinkCase):
+  """NAV-2, NAV-13: status names a refused document only by an id parse() would take (1 to 128 characters, valid Unicode),
+  and no document raises out of prepare() or the link."""
+
+  def refuse(self, data: bytes) -> dict:
+    prepared = prepare(data)  # the route param's bytes, as navd's worker hands them over
+    self.assertIsInstance(prepared.result, Reject)
+    self.assertFalse(self.link.offer(prepared, self.ctx()))
+    self.tick()
+    return self.link.status.last
+
+  def test_nested_document_is_refused_as_format(self):
+    self.accept()
+    status = self.refuse(NESTED)
+    self.assertEqual((status['route']['id'], status['route']['state'], status['route']['reason']), (None, 'rejected', 'format'))
+    self.assertEqual(self.texts(), ['Route rejected: format'])
+    self.assertEqual(self.link.current_id, 'A')
+
+  def test_route_ends_after_a_nested_document(self):
+    """The nested document is the last one offered: ending the route compares it with the param, and must not raise."""
+    self.accept()
+    self.params.store[ROUTE_KEY] = route('A')  # navd put A back after the refusal
+    self.refuse(NESTED)
+    self.tick(Guidance(arrived=True))
+    self.progress = progress(self.link.route.doc.length - 5.)
+    self.tick()
+    self.assertEqual((self.status_route()['id'], self.status_route()['state'], self.link.route), ('A', 'arrived', None))
+    self.assertNotIn(ROUTE_KEY, self.params.store)
+
+  def test_route_ends_with_a_nested_document_in_the_param(self):
+    """Real Params decodes a JSON param itself. A nested document refused while the route was abandoned has nothing put back
+    in its place, so it stays; navigation that ends later must not raise reading it. No status write here: those are
+    non-blocking, and the prefix goes at the end of the test."""
+    with OpenpilotPrefix():
+      self.params = Params()
+      self.link = Link(self.params, 'boot-1')
+      self.assertTrue(self.link.offer(prepare(raw(route('A'))), self.ctx()))
+      self.link.update(self.ctx(), Guidance())
+      self.link.request_reroute('missedTurn', self.ctx())
+      self.assertIsNone(self.link.kept)
+      path = self.params.get_param_path(ROUTE_KEY)
+      with open(path, 'wb') as f:
+        f.write(NESTED)
+      self.assertFalse(self.link.offer(prepare(NESTED), self.ctx()))
+      self.onroad = False
+      self.now += EXPIRY_S + 1.
+      self.link.update(self.ctx(), Guidance())  # Params.get(ROUTE_KEY) raises RecursionError on this param (json.loads)
+      self.assertEqual((self.link.state, self.link.reason, self.link.route, self.link.request), ('ended', 'expired', None, None))
+      texts = self.texts()
+      self.assertIn('Route rejected: format', texts)
+      self.assertEqual(texts[-1], 'Previous route expired')
+      with open(path, 'rb') as f:
+        self.assertEqual(f.read(), NESTED)  # kept: a restarted navd refuses it again, loudly, and never drives it
+
+  def test_ids_parse_refused_never_reach_status(self):
+    for label, route_id in (('50,000 characters', 'x' * 50_000), ('lone surrogate', '\ud800'), ('129 characters', 'i' * 129)):
+      with self.subTest(label):
+        self.setUp()
+        status = self.refuse(raw(route(route_id)))  # json.dumps escapes the surrogate, as a phone would send it
+        self.assertEqual((status['route']['id'], status['route']['state'], status['route']['reason']), (None, 'rejected', 'format'))
+        text = json.dumps(status, ensure_ascii=False)
+        text.encode('utf-8')  # raises on a lone surrogate
+        self.assertNotIn(route_id, text)
+        self.assertLess(len(text), 1024)
+        self.assertEqual(self.texts(), ['Route rejected: format'])
+
+  def test_refused_documents_still_name_their_id(self):
+    bad_line = route('R-2')
+    bad_line['route']['steps'][0]['line'] = 5
+    for doc, route_id, cause in (({'v': 9, 'id': 'future'}, 'future', 'version'), (bad_line, 'R-2', 'format'),
+                                 ({'v': 9, 'id': 'i' * 128}, 'i' * 128, 'version'), ({'v': 9, 'id': 'i' * 129}, None, 'version')):
+      with self.subTest(route_id=str(route_id)[:12], cause=cause):
+        self.setUp()
+        status = self.refuse(raw(doc))
+        self.assertEqual((status['route']['id'], status['route']['state'], status['route']['reason']), (route_id, 'rejected', cause))
+
+
+class TestStatusSchema(LinkCase):
+  """status.v1.json describes the restart fields the link writes (NAV-5): `abandoned` and `request_seq`."""
+
+  def test_restart_fields(self):
+    self.accept()
+    for n in range(10):  # ten reroutes, spread out so the cap never ends navigation: A and R0..R8 are abandoned
+      self.odometer = 2500. * (n + 1)
+      self.link.request_reroute('missedTurn', self.ctx())
+      self.offer(route(f'R{n}', answers=self.link.request_seq))
+      self.tick()  # validates against the schema
+    status = self.link.status.last
+    self.assertEqual((status['abandoned'], status['request_seq']), ([f'R{n}' for n in range(1, 9)], 10))
+    mini_schema.validate(status, STATUS_SCHEMA)
+    for field, value in (('abandoned', status['abandoned'] + ['R9']), ('abandoned', ['R1', 7]), ('abandoned', ['']),
+                         ('abandoned', 'R1'), ('request_seq', -1), ('request_seq', 1.5), ('request_seq', True)):
+      with self.subTest(field=field, value=value):
+        self.assertTrue(mini_schema.errors(dict(status, **{field: value}), STATUS_SCHEMA))
+
+  def test_route_id_is_one_parse_takes(self):
+    self.accept('i' * 128)
+    status = self.link.status.last
+    self.assertEqual(status['route']['id'], 'i' * 128)
+    for route_id in ('i' * 129, ''):
+      with self.subTest(length=len(route_id)):
+        self.assertTrue(mini_schema.errors(dict(status, route=dict(status['route'], id=route_id)), STATUS_SCHEMA))
+
+
 if __name__ == "__main__":
   unittest.main()

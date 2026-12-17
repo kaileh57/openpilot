@@ -4,6 +4,7 @@ The simulated model takes a turn pulse the way WP0 measured on the 1.0 small mod
 latActive, its plan curves toward the side through the corner for Q frames, until a clear. The car turns on the arc
 once it reaches it, and follows vTarget with the stock cruise law when `follow_cap` is set.
 """
+import dataclasses
 import itertools
 import math
 import shutil
@@ -906,6 +907,24 @@ class TestManeuvers(unittest.TestCase):
     self.assertEqual(sim.pulses(), [])
     self.assertTrue(all(g.v_target == NO_CAP and g.desire == 'none' for _, _, g in sim.log))
     self.assertIn("Navigation resumed", [a.text1 for _, _, g in sim.log for a in g.alerts])
+
+  def test_manual_named_by_what_was_measured(self):
+    # EX-13: a turn handed to the driver because a side of its vertex had too little road for a bearing (theta 0,
+    # unmeasured) was announced as a "Sharp turn"; only a measured corner past MANUAL_ANGLE is one
+    def handback(*manuals: Maneuver) -> str:
+      sim = Sim(route(*manuals), v=10., v_set=10.)
+      g = sim.until(lambda g: g.phase == 'manual')
+      return next(a.text1 for a in g.alerts if a.event == 'tpNavHandback')
+
+    def manual(s: float, theta: float, measured: bool = True, step: int = 1) -> Maneuver:
+      m = maneuver('manual', 'right', s=s, theta=theta, R=None, road='Elm St', step=step)
+      return m if measured else dataclasses.replace(m, bearing_out=None)
+    self.assertEqual(handback(manual(400., 150.)), "Sharp turn ahead: you take it")
+    self.assertEqual(handback(manual(400., 0., measured=False)), "Turn ahead: you take it")
+    self.assertEqual(handback(manual(400., 150.), manual(420., 0., measured=False, step=2)),
+                     "Sharp turn ahead, then turn: you take it")
+    self.assertEqual(handback(manual(400., 0., measured=False), manual(420., 150., step=2)),
+                     "Turn ahead, then sharp turn: you take it")
 
   def test_arrival_at_40m(self):
     sim = Sim(route(maneuver('turn', 'right', s=150.)), target=2, v=10., v_set=10.)

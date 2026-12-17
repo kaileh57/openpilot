@@ -101,14 +101,6 @@ def _scrub(doc: RouteDoc) -> None:
   doc.destination = replace(doc.destination, name=None)
 
 
-def _top_id(raw: bytes | str | dict) -> str | None:
-  try:
-    doc = json.loads(raw) if isinstance(raw, (bytes, str)) else raw
-  except ValueError:
-    return None
-  return doc.get('id') if isinstance(doc, dict) and isinstance(doc.get('id'), str) else None
-
-
 def _control_parent(result: Control, raw: bytes | str | dict) -> str | None:
   """A bare destination's `parent`, read from the document (a gz one included): route_doc's Control does not carry it. Any
   value that is not a string counts as none, so rule 5 fails closed."""
@@ -126,9 +118,11 @@ def _control_parent(result: Control, raw: bytes | str | dict) -> str | None:
 
 
 def _loads(raw: bytes) -> object:
+  """A document the link has read, for comparing with the route param; None when json cannot read it, such as nesting
+  deeper than it goes (NAV-13: a refused document stays the last one offered)."""
   try:
     return json.loads(raw)
-  except ValueError:
+  except (ValueError, RecursionError, MemoryError):
     return None
 
 
@@ -145,8 +139,9 @@ def prepare(raw: bytes | str | dict, pose: Pose | None = None) -> Prepared:
   kept = raw if isinstance(raw, bytes) else None
   if not isinstance(result, RouteDoc):
     parent = _control_parent(result, raw) if isinstance(result, Control) and result.kind == DESTINATION else None
-    return Prepared(result, [], None, [], providers.WITHHOLD_NOTHING, getattr(result, 'id', None) or _top_id(raw), raw=kept,
-                    parent=parent)
+    # A refused document is named only by an id parse() would take (NAV-2, NAV-13); its raw read never raises
+    return Prepared(result, [], None, [], providers.WITHHOLD_NOTHING, getattr(result, 'id', None) or route_doc.top_id(raw),
+                    raw=kept, parent=parent)
   rules = providers.withhold(result)
   if rules.road_names:
     _scrub(result)
@@ -486,13 +481,19 @@ class Link:
   def _remove_route_param(self, candidates: tuple[bytes | None, ...], why: str) -> None:
     """Compare-and-remove (NAV-9): the route param goes only while it holds one of these documents, compared by content
     because Params and BLE re-serialize. Anything else is a write the link has not read yet; the next poll reads it."""
-    value = self.params.get(ROUTE_KEY)
+    try:
+      value = self.params.get(ROUTE_KEY)
+    except (RecursionError, MemoryError):
+      # NAV-13: Params decodes the JSON itself, and a document nested deeper than json reads raises. parse refused it
+      # (format, with its alert) and nothing drives it, so it stays, and navigation still ends.
+      cloudlog.event('turnpilot.route_param_kept', why=why, route_id=None, unreadable=True, error=True)
+      return
     if value is None:
       return
     if any(raw is not None and _loads(raw) == value for raw in candidates):
       self.params.remove(ROUTE_KEY)
     else:
-      cloudlog.event('turnpilot.route_param_kept', why=why, route_id=_top_id(value))
+      cloudlog.event('turnpilot.route_param_kept', why=why, route_id=route_doc.top_id(value))
 
   def _restore(self, ctx: Context) -> None:
     """Once, at a restarted navd's first tick (NAV-5): the ids the last navd abandoned stay refused, and its open reroute

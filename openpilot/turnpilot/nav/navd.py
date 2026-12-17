@@ -27,10 +27,12 @@ Without one (the WP5 seam tests), executor_factory=None publishes idle guidance.
 
 With no route navd behaves as stock (DRV-1): it lists no alert and never sets holdPrompt. While it follows a route it also
 watches TurnPilotModelStatus (an unknown runner layout, a failed clear, or a published clearSeq the desire helper never
-applied: "Turn memory clear unsupported on this model", once per drive) and managerState ("Map display stopped" when mapsd
-should run and does not, once per drive). Every alert, the executor's, the link's and navd's own, goes through one
-AlertList, which takes each event's alerts one at a time and never replaces one waiting (K9). navd's notices are on
-tpNavInfo and wait for a screen free of other TurnPilot alerts (_post_notice), so they never hold a turn prompt back.
+applied: "Turn memory clear unsupported on this model", once per drive), and managerState while it follows a route or
+NavDestination is set ("Map display stopped" when mapsd should run and does not, once per stop). mapsd starting gets the
+route at once and every second for a while (Outputs.mapsd_started). Without a turn timing profile a route is shown but not
+executed, with a handback that names the cause (_no_profile). Every alert, the executor's, the link's and navd's own, goes
+through one AlertList, which takes each event's alerts one at a time and never replaces one waiting (K9). navd's notices are
+on tpNavInfo and wait for a screen free of other TurnPilot alerts (_post_notice), so they never hold a turn prompt back.
 
 A tick that raises, an output that cannot be built, or a message `safe_send` refuses, is logged; three in a row set the
 intent's `fault` with the cause, which every consumer treats as navd stopped. An intent that cannot be built is replaced by
@@ -111,6 +113,9 @@ RES_PROMPT = Alert(PROMPT, RES_TEXT)
 CAP_LOST = Alert(HANDBACK, 'Turn speed control lost: you take the turns')
 CAP_LOST_MID_TURN = Alert(TAKE_CONTROL, 'TAKE CONTROL', 'Turn speed control lost')
 CAP_BACK = Alert(INFO, 'Turn speed control back')
+# No turn timing profile loaded: a route is shown but not executed. A handback, raised through the link so that status.alert
+# names the cause for the phone (status carries text1 only), and held for a free screen like a notice (_no_profile)
+NO_PROFILE = Alert(HANDBACK, 'Turn timing profile unreadable: you take the turns')
 # the link's notices that navd lists on tpNavInfo too (link.py raises them on tpNavPrompt)
 LINK_NOTICES = (PHONE_DISCONNECTED.text1,)
 
@@ -268,6 +273,10 @@ class NavD:
     self.clear_check: tuple[int, float] | None = None  # (clearSeq, deadline) the desire helper must report applied
     self.told: set[Alert] = set()  # once-per-drive prompts already raised this drive
     self.notices: list[tuple[Alert, float]] = []  # (notice, when queued) waiting for a free screen (_post_notice)
+    self.unprofiled: Route | None = None  # the route told this drive that it runs without a turn timing profile (_no_profile)
+    self.destination_set = False  # NavDestination is set (2 Hz poll): mapsd's gate is open (DRV-4)
+    self.mapsd_running = False  # managerState last showed mapsd running
+    self.mapsd_told = False  # this stop of mapsd has been announced: until it runs again, or the next drive
     self.onroad = False
     self.onroad_since = -math.inf
     self.selfdrive_at = -math.inf
@@ -382,6 +391,8 @@ class NavD:
     for alert in self.link.take_alerts():
       if alert.text1 in LINK_NOTICES:
         self._notice(replace(alert, event=INFO), now)
+      elif alert == NO_PROFILE:  # navd's own, raised through the link for status: it waits for a free screen
+        self._notice(alert, now)
       else:
         self.alerts.raise_alert(alert, now)
     self._post_notice(now)
@@ -403,6 +414,10 @@ class NavD:
     self.alerts = AlertList()  # an alert raised on the other side of the transition is no longer news
     self.told = set()
     self.notices = []
+    self.unprofiled = None
+    self.mapsd_told = False
+    if self.onroad:
+      self.mapsd_running = False  # mapsd starts with the drive: its first running state is a start (Outputs.mapsd_started)
     self.drive_status = None
     self.clear_check = None
     self.caps.clear()
@@ -463,6 +478,7 @@ class NavD:
         self._submit(raw, ctx)
     values = {key: self.params.get(key) for key in POLLED}
     self.lane_timer = values[LANE_TIMER_KEY]
+    self.destination_set = values[DESTINATION_KEY] is not None
     if (destination := self.link.poll(ctx, values)) is not None:
       self.link.offer(destination, ctx)
     if self.car is not None:
@@ -605,7 +621,8 @@ class NavD:
     if self.executor_factory is None:
       return
     if self.profiles is None:
-      raise RuntimeError(f'no turn timing profile: {self.profile_error}')
+      self._no_profile(route)
+      return
     if self.car is not None and (missing := self._missing(now)):
       if now - self.following_since >= START_WAIT_S:
         self._degraded(missing, now)
@@ -613,6 +630,21 @@ class NavD:
     self.executor = self.executor_factory(route, self.profiles.profile, self.counters)
     if self.car is not None and not self.car.long_control:
       self._once(NO_SPEED_CONTROL, now)
+
+  def _no_profile(self, route: Route) -> None:
+    """No turn timing profile loaded (ProfileTracker failed when navd started): the route is shown (navRoute,
+    navInstruction, status) but never executed, so the car runs as with no route (no desire, no cap, no RES prompt, _idle),
+    and the driver takes the turns. Once per route and drive, the driver hears NO_PROFILE (tpNavHandback), and status.alert
+    names the cause for the phone: it is raised through the link, and navd holds it, like a notice, for a screen free of
+    other TurnPilot alerts, or the link's "Route accepted", listed on the same tick, could hide it and its chime. The intent
+    does not fault: a faulted intent shows every alert as "navd not responding", never the cause. The car shows it only
+    while plannerd's NavSpeed relays navd's alerts, which it does not when it failed on the same profile at drive start
+    (provisional.json broken); its own drive-start handback names the cause then, and status still does."""
+    if self.unprofiled is route:
+      return
+    self.unprofiled = route
+    cloudlog.error(f'navd: route {route.doc.id} not executed, no turn timing profile: {self.profile_error}')
+    self.link.raise_alert(NO_PROFILE)
 
   def _degraded(self, missing: list[str], now: float) -> None:
     self._once(degraded(missing[0]), now, f'missing {missing}')
@@ -636,12 +668,29 @@ class NavD:
       self._once(UNCALIBRATED, now)
 
   def _watch_mapsd(self, now: float) -> None:
-    """mapsd draws the panel map from navRoute; selfdrived ignores its death (U17), so navd says so (plan 2, D7)."""
-    if not self.onroad or not self.sm.updated['managerState']:
+    """mapsd draws the panel map from navRoute; selfdrived ignores its death (U17), so navd says so (plan 2, D7).
+
+    mapsd runs while NavDestination is set (DRV-4). It stopped when the manager means it to run (shouldBeRunning) and it
+    does not, whatever its exit code: the manager's own stop when the gate closes shows shouldBeRunning false, with a
+    nonzero exit code until it is reaped, and is not a stop. "Map display stopped" goes out once per stop, onroad, while
+    navd follows a route or NavDestination is set, so also before following starts (an athena destination waiting for the
+    phone's route). With neither, nothing is listed, as stock (DRV-1). A stop is announced again only after mapsd ran again,
+    or in the next drive. mapsd seen running after it was not has just started: it gets the route now (Outputs.mapsd_started)."""
+    if not self.sm.updated['managerState']:
       return
     for proc in self.sm['managerState'].processes:
-      if proc.name == MAPSD and proc.shouldBeRunning and not proc.running:
-        self._once(MAP_STOPPED, now, f'exit code {proc.exitCode}')
+      if proc.name != MAPSD:
+        continue
+      if proc.running and not self.mapsd_running:
+        self.outputs.mapsd_started(now)
+      self.mapsd_running = proc.running
+      if proc.running:
+        self.mapsd_told = False
+      elif (proc.shouldBeRunning and self.onroad and not self.mapsd_told and
+            (self.tracking is not None or self.destination_set)):
+        self.mapsd_told = True
+        cloudlog.error(f'navd: {MAP_STOPPED.text1}: exit code {proc.exitCode}, following {self.tracking is not None}')
+        self._notice(MAP_STOPPED, now)
 
   def _check_cap(self, now: float) -> None:
     """Whether plannerd applies navd's cap; while it does not, the executor sends no edge (LateralOff), and the driver hears
@@ -728,10 +777,11 @@ class NavD:
   def _idle(self, now: float) -> Guidance:
     """No executor steps: no desire and no cap. The RES prompt still runs, with openpilot longitudinal, while navd follows a
     route the link executes (plan 5.10), e.g. before the executor is built or while the resume prompt finishes. With no
-    route it never does (DRV-1): holdPrompt stays false, so U19 leaves stock's silent resumeRequired banner as it is."""
+    route it never does (DRV-1): holdPrompt stays false, so U19 leaves stock's silent resumeRequired banner as it is. Nor
+    with no turn timing profile, which no route can be executed without (_no_profile): the car then runs as with no route."""
     guidance = idle_guidance(self.counters)
     wants_go = self.onroad and self.car is not None and self.car.long_control and self.car.resume.update(self.sm, now)
-    if wants_go and self.tracking is not None and self.link.executing:
+    if wants_go and self.tracking is not None and self.link.executing and self.profiles is not None:
       return replace(guidance, hold_prompt=True, alerts=(RES_PROMPT,))
     return guidance
 

@@ -157,9 +157,17 @@ def approach_hold(v_ego: float, a_ego: float, a_target_prev: float, caps: list[C
   turn's cap, would otherwise be pulled up toward v_cmd(d) at up to ACCEL_MAX and reach the turn too fast to shed it; held
   at H it is pulled no faster than it can still slow. math.inf (no hold) for a car on or above that curve, which gets plan
   5.8's approach unchanged; when the caps' own law already meets aim; and when no hold down to the turn's command floor
-  does (the skip test then decides). A hold that met aim last tick meets it again from where it led (receding horizon), so
-  h_prev warm-starts the search and the hold only rises. At most `budget` predictions; the best hold found so far stands
-  when they run out, and the next tick goes on from there."""
+  does (the skip test then decides).
+
+  The search starts from where the hold was (receding horizon). With a hold last tick (h_prev, from the floor up to
+  caps[k]'s own command) it gallops up from there while that still meets aim, releasing the hold once caps[k]'s own
+  command does, and down from there while it does not, in steps that double from 2 x HOLD_TOL, then halves the bracket:
+  the hold moves by what the law needs from tick to tick. Without one (h_prev at or over that command: no hold, as no
+  command of caps[k] ahead is higher) it checks the command and the floor, then halves the range between them. A warm
+  start that failed on noisy aEgo/aTarget used to restart the search from the floor and publish floor + 3.1 m/s for a
+  tick, up to 4 m/s under the law's own value (38 such one-tick drops on an open-loop far-side left with a 25 m corner).
+  At most `budget` predictions: when they run out, the best hold proven to meet aim stands, or, with none proven yet,
+  the lowest one proven not to (the law's value is below it, the search goes on from there next tick)."""
   hi = command(caps[k].d, caps[k].v_turn, approach, d_ti)  # no caps[k] command ahead is higher: H >= hi is no hold
   if v_ego >= hi:
     return math.inf
@@ -167,33 +175,42 @@ def approach_hold(v_ego: float, a_ego: float, a_target_prev: float, caps: list[C
   def ok(h: float) -> bool:
     return predict(v_ego, a_ego, a_target_prev, caps, k, v_set, h, approach, d_ti) <= aim
 
-  if ok(math.inf):
-    return math.inf
   floor = caps[k].v_turn - approach.command_floor_mps
   budget -= 1
-  if floor < h_prev < hi:
-    budget -= 1
-    if ok(h_prev):
-      lo = h_prev
-    else:
-      hi = h_prev
-      lo = None
-  else:
-    lo = None
-  if lo is None:
+  step = 2. * HOLD_TOL
+  if not h_prev < hi:  # no hold last tick: the whole range, from the command down to the floor
+    if ok(hi):
+      return math.inf  # the caps' own law already meets aim
     budget -= 1
     if not ok(floor):
-      return math.inf
+      return math.inf  # no hold down to the turn's command floor meets aim: the skip test decides
     lo = floor
-  step = 2. * HOLD_TOL
-  while budget > 0 and lo + step < hi:  # gallop up from the last hold: it moves little from tick to tick
-    budget -= 1
-    if ok(lo + step):
-      lo += step
-      step *= 2.
-    else:
-      hi = lo + step
-      break
+  elif ok(max(h_prev, floor)):
+    lo = max(h_prev, floor)
+    while budget > 0:  # gallop up from the last hold: it moves little from tick to tick
+      budget -= 1
+      h = min(lo + step, hi)
+      if not ok(h):
+        hi = h
+        break
+      if h >= hi:
+        return math.inf  # the caps' own law meets aim again: the hold ends
+      lo, step = h, 2. * step
+  elif h_prev <= floor:
+    return math.inf  # no hold down to the turn's command floor meets aim: the skip test decides
+  else:
+    hi = h_prev
+    while True:  # gallop down from the last hold
+      if budget <= 0:
+        return hi
+      budget -= 1
+      h = max(hi - step, floor)
+      if ok(h):
+        lo = h
+        break
+      if h <= floor:
+        return math.inf  # no hold down to the turn's command floor meets aim: the skip test decides
+      hi, step = h, 2. * step
   while budget > 0 and hi - lo > HOLD_TOL:
     budget -= 1
     mid = 0.5 * (lo + hi)
