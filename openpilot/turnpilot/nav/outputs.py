@@ -36,6 +36,9 @@ RAW_ID_MAX = 200  # characters of the route id repeated in each part header; the
 NAV_ROUTE_MAX_POINTS = 5_000
 NAV_ROUTE_BEHIND = 500  # points of the navRoute window kept behind the car
 SIMPLIFY_M = 1.  # Douglas-Peucker tolerance for navRoute
+SIMPLIFY_WORK = 8.  # x n log2 n point distances Douglas-Peucker may spend before it splits the rest in the middle (real routes: < 1)
+ALERT_TEXT_MAX = 512  # characters of an alert text in the intent: above any text a legal document makes ('Resuming route to'
+# plus a 256-character name), and small enough that five alerts of four-byte characters keep the intent under MAX_MSG_BYTES
 NAV_INSTRUCTION_PERIOD = 1.  # s; the mici panel needs navInstruction alive at 1 Hz
 NAV_ROUTE_PERIOD = 10.  # s; a restarted mapsd gets the route within this
 ALL_MANEUVERS_MAX = 100
@@ -169,12 +172,17 @@ def intent_msg(guidance: Guidance, *, route_id: str, state: str, gps: str, posit
   entries = intent.init('alerts', len(alerts))
   for entry, alert in zip(entries, alerts, strict=True):
     entry.event = EVENT_IDS[alert.event]
-    entry.text1 = alert.text1
-    entry.text2 = alert.text2
+    entry.text1 = _clip(alert.text1)
+    entry.text2 = _clip(alert.text2)
   intent.requestSeq = request_seq
   intent.turnInDistance = float(guidance.turn_in_distance)
   intent.holdPrompt = guidance.hold_prompt
   return msg
+
+
+def _clip(text: str) -> str:
+  """An alert text cut to ALERT_TEXT_MAX characters, ending in an ellipsis when cut."""
+  return text if len(text) <= ALERT_TEXT_MAX else text[:ALERT_TEXT_MAX - 1] + '…'
 
 
 @dataclass(eq=False)
@@ -340,22 +348,30 @@ def _segment_distance(points: np.ndarray, a: np.ndarray, b: np.ndarray) -> np.nd
 
 def simplify(path: np.ndarray, tolerance: float = SIMPLIFY_M) -> np.ndarray:
   """Indices of the (longitude, latitude) points Douglas-Peucker keeps at `tolerance` meters. Iterative, so a long route
-  cannot hit the recursion limit."""
+  cannot hit the recursion limit.
+
+  Douglas-Peucker costs n^2 point distances when each split peels off one point (a zigzag every point of which lies off
+  its chord), which held the parse worker for a minute on an 80,000-point document. So it may spend SIMPLIFY_WORK x n log2 n
+  distances, about eight times what real routes take; past that, every range still open is split at its middle point
+  instead of its farthest, which costs n log2 n more at most. Every dropped point still lies within `tolerance` of the line
+  kept around it, and a route that stays within the budget keeps exactly the points Douglas-Peucker keeps."""
   n = len(path)
   if n <= 2:
     return np.arange(n)
   xy = local_meters(path, path[0])
   keep = np.zeros(n, dtype=bool)
   keep[[0, -1]] = True
+  budget = SIMPLIFY_WORK * n * math.log2(n)
   stack = [(0, n - 1)]
   while stack:
     a, b = stack.pop()
     if b - a < 2:
       continue
     distance = _segment_distance(xy[a + 1:b], xy[a], xy[b])
+    budget -= b - a - 1
     i = int(distance.argmax())
     if distance[i] > tolerance:
-      k = a + 1 + i
+      k = a + 1 + i if budget >= 0 else (a + b) // 2
       keep[k] = True
       stack += [(a, k), (k, b)]
   return np.flatnonzero(keep)

@@ -27,6 +27,7 @@ from opendbc.car.structs import car
 from openpilot.cereal import custom
 from openpilot.common.params import Params
 from openpilot.common.prefix import OpenpilotPrefix
+from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
 from openpilot.selfdrive.navigation.route import cumulative_distance, local_meters
 from openpilot.sunnypilot.selfdrive.locationd.gps_fuser import GpsFuser
 from openpilot.tools.turnpilot.track_to_doc import build as track_doc
@@ -37,18 +38,21 @@ from openpilot.turnpilot.intent import INTENT_VERSION, NO_CAP, TP_INTENT, Intent
 from openpilot.turnpilot.nav import navd as navd_module
 from openpilot.turnpilot.nav.executor import CHIME_GAP_S, DEFAULT_Q, PRIUS, Executor
 from openpilot.turnpilot.nav.link import ROUTE_KEY
-from openpilot.turnpilot.nav.navd import (CAR_PARAMS_KEY, CAR_PARAMS_WAIT_S, CLEAR_CONFIRM_S, CLEAR_UNSUPPORTED, EXECUTOR_INPUTS,
+from openpilot.turnpilot.nav.navd import (CAP_BACK, CAP_LOST, CAP_LOST_MID_TURN, CAR_PARAMS_KEY, CAR_PARAMS_WAIT_S, CLEAR_CONFIRM_S,
+                                          CLEAR_UNSUPPORTED, EXECUTOR_INPUTS,
                                           LANE_TIMER_KEY, MAP_STOPPED, MAPSD, MODEL_CHANGED, MODEL_STATUS_KEY, NO_SPEED_CONTROL,
+                                          NOTICE_WAIT_MAX_S,
                                           RHD_KEY, START_WAIT_S, WIND_HOLD_S, SUBSCRIBES, UNCALIBRATED, UNKNOWN_LAYOUT, Car,
                                           NavD, degraded)
 from openpilot.turnpilot.nav.outputs import CHIME_MARGIN_S, EVENT_IDS, Counters, Guidance
 from openpilot.turnpilot.nav.position import Progress
 from openpilot.turnpilot.nav.resume import RES_TEXT
-from openpilot.turnpilot.nav.tests.test_executor import Sim, make_model, services
+from openpilot.turnpilot.nav.tests.test_executor import PROFILE, Sim, make_model, services
 from openpilot.turnpilot.nav.tests.test_navd import REPO, Recorder, device_state, route_doc, selfdrive_state
 from openpilot.turnpilot.nav.tests.test_position import (EXTERNAL, FUSER_PHASE, LATENCY, YAW_SPEED_MIN, demo_fixes, demo_route, fused_message,
                                                          gps_message, route_s)
 from openpilot.turnpilot.nav.tests.test_route_doc import DEMO_OSM, PLANO, app_doc, gz, load
+from openpilot.turnpilot.tests.test_nav_speed import feed, plan_model, planner_sm, toyota_params
 
 DT = 0.05
 CLOCK = 1000.
@@ -62,6 +66,7 @@ READY_S = CAR_PARAMS_WAIT_S + 1.  # onroad this long, navd has read CarParams an
 CPU_WINDOW_S = 15.
 CPU_WARMUP_S = 4.
 CPU_LIMIT = 0.05  # of one core
+RELEASE_M = PROFILE.approach.release_past_vertex_m  # a turn's cap releases this far past its vertex
 
 
 def car_params(long_control: bool = True, max_lateral_accel: float = PRIUS.max_lateral_accel) -> bytes:
@@ -558,6 +563,137 @@ class TestClosedLoop(Case):
     self.assertFalse(rig.navd.executor.long_control)
     self.assertEqual(rising(rig.intents(), NO_SPEED_CONTROL.text1), 1)
 
+  def test_unpulsed_turn_cap_outlives_a_replacement(self):
+    """Openpilot lateral off: the driver takes the corner, no pulse goes out, and the turn ends done unpulsed (ladder K6),
+    its cap held by odometry to 10 m past the vertex (executor.passing). A new route that arrives then waits for that cap
+    as for a committed turn's."""
+    rig, _, sim = self.drive()
+    sim.lat_active, sim.driver_turn_at = False, 6.
+    sim.until(lambda g: rig.navd.executor is not None and rig.navd.executor.passing is not None, limit_s=60.)
+    self.assertIsNone(rig.navd.executor.watch)  # nothing was committed
+    old = rig.navd.link.route
+    rig.params.put(ROUTE_KEY, route_doc('next', parent='corner'), block=True)
+    rig.navd.next_poll = -math.inf
+    held = []
+    while sim.d > -RELEASE_M - 2.:
+      d = sim.d
+      sim.tick()
+      held.append((d, rig.navd.link.route is old, rig.navd.stepped, rig.intents()[-1].vTarget))
+    capped = [h for h in held if h[0] > -RELEASE_M + 1.]
+    self.assertGreater(len(capped), 3)
+    self.assertTrue(all(same and stepped for _, same, stepped, _ in capped))
+    self.assertTrue(all(v < sim.m.v_turn + 1. for _, _, _, v in capped))  # the turn's cap, the replacement waiting
+    sim.tick(2)
+    self.assertEqual(rig.navd.link.route.doc.id, 'next')
+
+
+class Plannerd:
+  """plannerd on the closed loop: the longitudinal planner (NavSpeed in it, U13) reads navd's last intent and the simulated
+  car each navd tick, and its longitudinalPlanSP (source and vTarget, as publish_longitudinal_plan_sp writes them) goes to
+  navd with the next tick's inputs."""
+
+  def __init__(self, rig: Rig, v_cruise: float = 12.) -> None:
+    self.rig, self.v_cruise = rig, v_cruise
+    self.planner = LongitudinalPlanner(*toyota_params(), init_v=v_cruise)
+    self.sim: Sim | None = None
+    self.seen = 0  # navd intents already handed to the planner
+
+  def fault(self) -> None:
+    """A NavSpeed fault until restore(): its outputs are stock (no cap, no clip)."""
+    self.profile, self.planner.nav_speed.profile = self.planner.nav_speed.profile, None
+
+  def restore(self) -> None:
+    """The fault clears: NavSpeed applies the cap again after RECOVER_FRAMES clean frames."""
+    self.planner.nav_speed.profile = self.profile
+
+  def __call__(self, t: float) -> list:
+    sent = self.rig.pm.sent
+    for service, data in sent[self.seen:]:
+      if service == TP_INTENT:
+        feed(self.planner, messaging.log_from_bytes(data))
+    self.seen = len(sent)
+    sim = self.sim
+    self.planner.update(planner_sm(sim.v, self.v_cruise, a=sim.a, model=plan_model(max(sim.v, 0.1), 0.), enabled=True))
+    plan = custom.LongitudinalPlanSP.new_message()
+    plan.longitudinalPlanSource = self.planner.source
+    plan.vTarget = float(self.planner.output_v_target)
+    return [event('longitudinalPlanSP', t, plan)]
+
+
+class TestCapLost(Case):
+  """navd stops pulsing, loudly, while plannerd does not apply its cap (a NavSpeed fault): the driver takes the turns."""
+
+  def drive(self, fault_at=None, keep_speed: bool = False, fault_s: float = math.inf):
+    """The corner with plannerd in the loop, NavSpeed faulting once fault_at(rig) holds. Then the car keeps its speed
+    (keep_speed: the planner's target is the set speed again), or slows for the corner all the same, as behind a car that
+    turns there too: the case where the skip test cannot tell that no cap is applied."""
+    rig = self.rig()
+    plannerd = Plannerd(rig)
+    seat = Seat(rig, lambda t: [manager_state(t)] + plannerd(t))
+    rig.navd.tracker_factory = lambda doc, start_s: seat
+    sim = plannerd.sim = corner(rig, seat)
+    lost, faulted = [], None
+
+    def step(g) -> bool:
+      nonlocal faulted
+      if faulted is None and fault_at is not None and fault_at(rig):
+        faulted = sim.now
+        plannerd.fault()
+        sim.follow_cap = not keep_speed
+        lost.append(('fault', len(sim.edges)))
+      elif faulted is not None and sim.now - faulted >= fault_s:
+        plannerd.restore()
+        faulted = math.inf
+      lost.append(rig.navd.cap_lost)
+      return sim.d < -RELEASE_M - 5.
+    sim.until(step, limit_s=60.)
+    return rig, sim, lost
+
+  def test_fault_stops_the_pulses(self):
+    rig, sim, _ = self.drive(fault_at=lambda rig: True)
+    self.assertTrue(rig.navd.cap_lost)
+    self.assertEqual(sim.edges, [])  # no edge went out: openpilot did not steer into the corner on navd's word
+    intents = rig.intents()
+    self.assertEqual(rising(intents, CAP_LOST.text1), 1)
+    self.assertIn((EVENT_IDS['tpNavHandback'], CAP_LOST.text1), {(a.event, a.text1) for i in intents for a in i.alerts})
+    self.assertEqual(rising(intents, CAP_LOST_MID_TURN.text2), 0)
+    whats = [e['what'] for e in rig.maneuver_events()]
+    self.assertNotIn('pulse', whats)
+    self.assertIn('missed', whats)  # the driver did not turn, the car went straight on: the missed path reroutes, loudly
+
+  def test_healthy_planner_keeps_the_cap(self):
+    rig, sim, lost = self.drive()
+    self.assertFalse(any(lost))  # the planner's target never stood above navd's cap
+    self.assertGreater(len(sim.edges), 0)
+    self.assertEqual(rising(rig.intents(), CAP_LOST.text1), 0)
+    self.assertIn('done', [e['what'] for e in rig.maneuver_events()])
+
+  def test_short_fault_recovers(self):
+    """A NavSpeed fault of half a second as the cap starts to bind, 80 m out: navd suspends the edges, says so, and takes
+    them up again once turnPilot is seen binding at its cap, so the turn is pulsed and taken."""
+    rig, sim, lost = self.drive(fault_at=lambda rig: rig.intents()[-1].vTarget < 11.5, fault_s=0.5)
+    flags = [x for x in lost if not isinstance(x, tuple)]
+    self.assertTrue(any(flags))
+    self.assertFalse(flags[-1])  # back before the corner
+    self.assertGreater(len(sim.edges), 0)
+    sim.tick(round(NOTICE_WAIT_MAX_S / DT))
+    intents = rig.intents()
+    self.assertEqual((rising(intents, CAP_LOST.text1), rising(intents, CAP_BACK.text1)), (1, 1))
+    self.assertIn('done', [e['what'] for e in rig.maneuver_events()])
+
+  def test_fault_mid_turn_takes_control(self):
+    """A fault after the pulse: no further edge, and TAKE CONTROL, since the car is in the turn with no cap."""
+    rig, sim, lost = self.drive(fault_at=lambda rig: isinstance(rig.navd.executor, Executor) and rig.navd.executor.committed,
+                                keep_speed=True)
+    edges = next(n for x, n in (e for e in lost if isinstance(e, tuple)))
+    self.assertGreater(edges, 0)
+    self.assertEqual(len(sim.edges), edges)
+    intents = rig.intents()
+    self.assertEqual(rising(intents, CAP_LOST_MID_TURN.text1), 1)
+    self.assertIn((EVENT_IDS['tpNavTakeControl'], CAP_LOST_MID_TURN.text2),
+                  {(a.event, a.text2) for i in intents for a in i.alerts})
+    self.assertEqual(rising(intents, CAP_LOST.text1), 0)
+
 
 @functools.cache
 def corner_intents() -> list[bytes]:
@@ -572,14 +708,28 @@ def corner_intents() -> list[bytes]:
     return [bytes(m.as_builder().to_bytes()) for m in rig.intents()]
 
 
+def hold(rig: Rig) -> None:
+  """Openpilot longitudinal: moving, then held at standstill while the model wants to go, then off again. The hold outlasts
+  a turn prompt listed as it starts, which the RES prompt waits for on the prompt event (K9)."""
+  rig.run(READY_S, lambda t: inputs(t, 5.))
+  rig.run(4., lambda t: inputs(t, 0., standstill=True, cruise_standstill=True, model=make_model(v=0.1, accel=0.5)))
+  rig.run(1., lambda t: inputs(t, 1.))
+
+
+def follow(rig: Rig, route_id: str) -> None:
+  """Send a route parked and follow it from its start (Seat's tracker) once onroad."""
+  rig.t = CLOCK - 5.
+  rig.send(route_doc(route_id))
+  rig.navd.tracker_factory = lambda doc, start_s: Seat(rig)
+
+
 @functools.cache
 def holding_intents() -> list[bytes]:
-  """No route, openpilot longitudinal: the car holds at standstill while the model wants to go."""
+  """A route followed with openpilot longitudinal: the car holds at standstill while the model wants to go (plan 5.10)."""
   with OpenpilotPrefix(), patch.object(navd_module.cloudlog, 'event'):
     rig = Rig()
-    rig.run(READY_S, lambda t: inputs(t, 5.))
-    rig.run(1.5, lambda t: inputs(t, 0., standstill=True, cruise_standstill=True, model=make_model(v=0.1, accel=0.5)))
-    rig.run(1., lambda t: inputs(t, 1.))
+    follow(rig, 'hold')
+    hold(rig)
     rig.close()
     return [bytes(m.as_builder().to_bytes()) for m in rig.intents()]
 
@@ -604,7 +754,7 @@ class TestIntentFields(unittest.TestCase):
 # Resume, the car's facts, freshness
 
 class TestResume(Case):
-  def test_hold_prompt_without_route(self):
+  def test_hold_prompt_with_route(self):
     intents = [messaging.log_from_bytes(b, custom.CustomReserved19) for b in holding_intents()]
     held = [i.holdPrompt for i in intents]
     self.assertTrue(any(held))
@@ -612,6 +762,15 @@ class TestResume(Case):
       self.assertEqual(i.holdPrompt, any(a.text1 == RES_TEXT for a in i.alerts))
     self.assertFalse(held[-1])
     self.assertEqual(rising(intents, RES_TEXT), 1)
+
+  def test_no_hold_prompt_without_route(self):
+    """DRV-1: with no route navd behaves as stock. The same hold raises no RES prompt and leaves holdPrompt false, so U19
+    keeps stock's resumeRequired as it is (test_no_route_parity runs the whole chain)."""
+    rig = self.rig()
+    hold(rig)
+    self.assertFalse(any(i.holdPrompt for i in rig.intents()))
+    self.assertEqual(rising(rig.intents(), RES_TEXT), 0)
+    self.assertFalse(any(len(i.alerts) for i in rig.intents()))
 
   def test_no_hold_prompt_without_long_control(self):
     rig = self.rig(long_control=False)
@@ -633,7 +792,8 @@ class TestCarFacts(Case):
     self.onroad_route(rig)
     ex = rig.navd.executor
     self.assertIsInstance(ex, Executor)
-    self.assertEqual((ex.q, ex.curb, ex.long_control, ex.lane_changes), (100, 'left', True, False))
+    self.assertEqual((ex.q, ex.car_curb, ex.long_control, ex.lane_changes), (100, 'left', True, False))
+    self.assertEqual(ex.curb, 'right')  # lanes are read from the route's own driving side, the mismatch said (EX-17)
     self.assertAlmostEqual(ex.max_lateral_accel, 2.2, places=5)  # Float32 in CarParams
     self.assertIs(ex.resume, rig.navd.car.resume)
     rig.params.put(MODEL_STATUS_KEY, model_status(q=120), block=True)
@@ -686,9 +846,9 @@ class TestCarFacts(Case):
 
 class TestStartPrompts(Case):
   def test_simultaneous_prompts_all_listed(self):
-    """Prompts raised together at the start of a drive all go out, one after another, each once, and each chimes: each
-    prompt on one event takes about ALERT_DURATION + CHIME_MARGIN_S (K9). The executor's turn prompt, raised after navd's
-    notices, goes ahead of them, right after "Resuming route to destination"."""
+    """Notices raised together at the start of a drive all go out, one after another, each once, and none cut: each alert
+    on one event takes about ALERT_DURATION + CHIME_MARGIN_S (K9). navd's notices are on tpNavInfo, so the prompt event
+    carries only what the driver acts on: "Resuming route to destination", then the executor's turn prompt."""
     rig = self.rig(long_control=False, status=model_status(layout='unknown'))
     rig.t = CLOCK - 5.
     rig.send(route_doc('start'))
@@ -696,13 +856,30 @@ class TestStartPrompts(Case):
     start = len(rig.intents())
     rig.run(16., lambda t: inputs(t) + [manager_state(t, running=False)])
     intents = rig.intents()[start:]
+    notices = [text for text, _, _ in listings(intents)[EVENT_IDS['tpNavInfo']]]
     for alert in (NO_SPEED_CONTROL, CLEAR_UNSUPPORTED, MAP_STOPPED, UNCALIBRATED):
       self.assertEqual(rising(intents, alert.text1), 1, alert.text1)
+      self.assertIn(alert.text1, notices)
     prompts = [text for text, _, _ in listings(intents)[EVENT_IDS['tpNavPrompt']]]
     self.assertEqual(prompts[0], 'Resuming route to destination')
     self.assertTrue(prompts[1].endswith('turn ahead'), prompts)  # the executor's, raised last
-    self.assertEqual(len(prompts), 6)
+    self.assertEqual(len(prompts), 2)
     assert_each_chimes(self, intents)
+    # each notice starts on a screen free of other TurnPilot alerts: selfdrived shows the alert that started last among
+    # equal priorities, so a notice listed with a prompt would never show
+    runs = listings(intents)
+    others = [run for event, event_runs in runs.items() if event != EVENT_IDS['tpNavInfo'] for run in event_runs]
+    for text, start, _ in runs[EVENT_IDS['tpNavInfo']]:
+      for other, first, last in others:
+        if first <= start:
+          self.assertGreaterEqual(start * DT + 1e-6, max(first * DT + ALERT_DURATION, last * DT) + CHIME_MARGIN_S,
+                                  f'{text!r} listed at tick {start} under {other!r}')
+
+  def test_without_route_nothing_listed(self):
+    """DRV-1: the same drive with no route lists nothing, as stock: the notices wait until a route is followed."""
+    rig = self.rig(long_control=False, status=model_status(layout='unknown'))
+    rig.run(16., lambda t: inputs(t) + [manager_state(t, running=False)])
+    self.assertFalse(any(len(i.alerts) for i in rig.intents()))
 
 
 # The model status poll
@@ -721,6 +898,12 @@ class StepStub:
 
 
 class TestModelStatus(Case):
+  def routed(self, **kw) -> Rig:
+    """A followed route: navd announces a clear that cannot work only then (DRV-1)."""
+    rig = self.rig(**kw)
+    follow(rig, 'status')
+    return rig
+
   def drives(self, rig: Rig, n: int = 2, seconds: float = 6.) -> list[int]:
     counts = []
     for _ in range(n):
@@ -731,12 +914,16 @@ class TestModelStatus(Case):
     return counts
 
   def test_unknown_layout_prompts_once_per_drive(self):
-    rig = self.rig(status=model_status(layout='unknown'))
+    rig = self.routed(status=model_status(layout='unknown'))
     self.assertEqual(self.drives(rig), [1, 1])
+
+  def test_unknown_layout_quiet_without_route(self):
+    rig = self.rig(status=model_status(layout='unknown'))
+    self.assertEqual(self.drives(rig), [0, 0])
 
   def test_failed_clear_prompts_once_per_drive(self):
     """A failed clear reported this drive prompts once; the last drive's, still in the param at the start, does not."""
-    rig = self.rig()
+    rig = self.routed()
     counts = []
     for applied in (3, 4):
       start = len(rig.intents())
@@ -815,6 +1002,7 @@ class TestModelStatus(Case):
 class TestMapsd(Case):
   def test_stopped_prompts_once_per_drive(self):
     rig = self.rig()
+    follow(rig, 'mapsd')
     counts = []
     for _ in range(2):
       start = len(rig.intents())
@@ -823,8 +1011,15 @@ class TestMapsd(Case):
       rig.run(1., lambda t: [manager_state(t, running=False)], started=False, dt=0.5)
     self.assertEqual(counts, [1, 1])
 
+  def test_without_route_quiet(self):
+    """DRV-1: no route, no map to draw: nothing is listed, as stock."""
+    rig = self.rig()
+    rig.run(8., lambda t: [manager_state(t, running=False)])
+    self.assertEqual(rising(rig.intents(), MAP_STOPPED.text1), 0)
+
   def test_running_or_not_started_is_quiet(self):
     rig = self.rig()
+    follow(rig, 'mapsd')
     rig.run(3., lambda t: [manager_state(t)])
     rig.run(3., lambda t: [manager_state(t, running=False, should_run=False)])  # NavigationEnabled off: not started
     rig.run(3., lambda t: [manager_state(t, running=False)], started=False, dt=0.5)

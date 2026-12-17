@@ -4,13 +4,17 @@ import json
 import unittest
 from unittest.mock import patch
 
-from openpilot.turnpilot.nav.link import (DESTINATION_KEY, EXPIRY_S, REROUTE_TIMEOUT_S, ROUTE_KEY, ROUTE_PROMPT_S, STATUS_KEY,
-                                          STATUS_REFRESH_S, Context, Link, describe, phone_presence, prepare)
+from openpilot.common.params import Params
+from openpilot.common.prefix import OpenpilotPrefix
+from openpilot.sunnypilot.sunnylink.athena.params_guard import BLOCKED_PARAMS
+from openpilot.sunnypilot.system.ble.rpc import Rpc
+from openpilot.turnpilot.nav.link import (DESTINATION_KEY, EXPIRY_S, REJECT_SHOW_S, REROUTE_TIMEOUT_S, ROUTE_KEY, ROUTE_PROMPT_S,
+                                          STATUS_KEY, STATUS_REFRESH_S, Context, Link, describe, phone_presence, prepare)
 from openpilot.turnpilot.nav.outputs import Alert, Guidance, Reroute
 from openpilot.turnpilot.nav.position import LATERAL, LOST, OK, Progress
-from openpilot.turnpilot.nav.route_doc import NOT_PARENT, Pose, Reject
+from openpilot.turnpilot.nav.route_doc import NOT_PARENT, PROVIDER, Pose, Reject
 from openpilot.turnpilot.nav.tests import mini_schema
-from openpilot.turnpilot.nav.tests.test_route_doc import ORIGIN, app_doc
+from openpilot.turnpilot.nav.tests.test_route_doc import METERS_PER_DEGREE, ORIGIN, app_doc, gz
 
 STATUS_SCHEMA = mini_schema.load('status.v1.json')
 LEGS_RIGHT = [(0, 300), (90, 300), (0, 300)]
@@ -43,6 +47,15 @@ def progress(s: float = 0., gps: str = OK, off_route: str | None = None) -> Prog
   return Progress(s, 3., 0., 0., gps, gps == OK, off_route)
 
 
+def raw(doc: dict) -> bytes:
+  """A document as navd hands it to prepare(): the route param's bytes."""
+  return json.dumps(doc).encode()
+
+
+NEAR = Pose(*ORIGIN, 0., 10.)  # at the start of every test route, heading along it
+FAR = Pose(ORIGIN[0] - 5000. / METERS_PER_DEGREE, ORIGIN[1], 0., 0.)  # 5 km south of it, parked
+
+
 class LinkCase(unittest.TestCase):
   def setUp(self):
     self.params = FakeParams()
@@ -50,16 +63,16 @@ class LinkCase(unittest.TestCase):
     self.now = 100.
     self.onroad = True
     self.odometer = 0.
+    self.pose: Pose | None = NEAR
     self.progress: Progress | None = progress()
     self.events: list[tuple[str, dict]] = []
     self.enterContext(patch('openpilot.turnpilot.nav.link.cloudlog.event', lambda name, **kw: self.events.append((name, kw))))
 
   def ctx(self) -> Context:
-    pose = Pose(*ORIGIN, 0., 10.)
-    return Context(self.now, self.onroad, pose, 3., self.progress if self.onroad else None, self.odometer)
+    return Context(self.now, self.onroad, self.pose, 3., self.progress if self.onroad else None, self.odometer)
 
-  def offer(self, doc: dict) -> None:
-    self.link.offer(prepare(doc), self.ctx())
+  def offer(self, doc: dict) -> bool:
+    return self.link.offer(prepare(raw(doc)), self.ctx())  # as navd offers: the route param's bytes, parsed without a pose
 
   def tick(self, guidance: Guidance | None = None, seconds: float = 0.05) -> None:
     self.now += seconds
@@ -485,6 +498,461 @@ class TestStatus(LinkCase):
     self.assertEqual(status['lane'], {'need': 'right', 'why': 'turn', 'stage': 'Waiting', 'by': 'nav'})
     self.assertAlmostEqual(status['progress']['m_to_next'], 50., delta=1.)
     self.assertEqual(describe(self.link.route.maneuvers[1]), 'Turn right: Road 1')
+
+
+ATHENA_IGNORED = Alert('tpNavSkip', 'New destination ignored: cancel the route first')
+
+
+def bare(**envelope) -> dict:
+  return {'v': 1, 'id': 'trip-2', 'destination': {'lat': 32.71, 'lon': -117.1, 'name': 'Home'}, **envelope}
+
+
+class TestBareDestinationOnroad(LinkCase):
+  """NAV-6: handshake rule 5 covers a bare destination too, and comma connect never drops a running route."""
+
+  def test_needs_the_current_id_as_parent(self):
+    self.accept()
+    for doc in (bare(), bare(parent='other'), gz(bare()), gz(bare(parent='other'))):
+      with self.subTest(doc=doc):
+        self.assertFalse(self.offer(doc))
+        self.tick()
+        self.assertEqual((self.link.current_id, self.link.state, self.link.request), ('A', 'active', None))
+        self.assertTrue(self.link.executing)
+        self.assertEqual((self.status_route()['state'], self.status_route()['reason']), ('rejected', 'notParent'))
+        self.assertEqual(self.alerts(), [Alert('tpNavSkip', Reject(NOT_PARENT).text)])
+        self.assertEqual(self.link.kept.doc_id, 'A')  # navd puts the running route back
+
+  def test_parent_replaces_the_route(self):
+    for doc in (bare(parent='A'), gz(bare(parent='A'))):
+      with self.subTest(gz='gz' in doc):
+        self.setUp()
+        self.accept()
+        self.assertTrue(self.offer(doc))
+        self.tick()
+        self.assertEqual((self.link.current_id, self.link.state, self.link.request.kind), (None, 'pending', 'route'))
+        self.assertEqual(self.texts(), ['Route needed from phone'])
+
+  def test_no_parent_needed_offroad_or_without_a_route(self):
+    self.onroad = False
+    self.accept()
+    self.assertTrue(self.offer(bare()))
+    self.assertEqual(self.link.state, 'pending')
+    self.onroad = True
+    self.assertTrue(self.offer(bare(id='trip-3')))  # a pending destination is no running route
+    self.assertEqual((self.link.destination.id, self.link.state), ('trip-3', 'pending'))
+
+  def test_athena_destination_never_drops_a_running_route(self):
+    """comma connect's setNavDestination while a route runs: loud, the route keeps running, and NavDestination names it
+    again. 10 s of 2 Hz polls give one alert and one refusal."""
+    self.accept()
+    self.params.store[DESTINATION_KEY] = {'latitude': 32.71, 'longitude': -117.1}
+    alerts, offers = [], 0
+    for _ in range(20):
+      found = self.link.poll(self.ctx(), {DESTINATION_KEY: self.params.get(DESTINATION_KEY)})
+      if found is not None:
+        offers += 1
+        self.assertFalse(self.link.offer(found, self.ctx()))
+      self.tick(seconds=0.5)
+      alerts += self.alerts()
+      self.assertTrue(self.link.executing)
+    self.assertEqual((self.link.current_id, self.link.state, self.link.request), ('A', 'active', None))
+    self.assertEqual((offers, alerts), (1, [ATHENA_IGNORED]))
+    self.assertEqual(self.params.store[DESTINATION_KEY], {'tpRouteId': 'A'})
+
+  def test_athena_destination_offroad_still_asks_the_phone(self):
+    self.onroad = False
+    self.accept()
+    found = self.link.poll(self.ctx(), {DESTINATION_KEY: {'latitude': 32.71, 'longitude': -117.1}})
+    self.assertTrue(self.link.offer(found, self.ctx()))
+    self.assertEqual((self.link.current_id, self.link.state), (None, 'pending'))
+
+
+class TestAthenaValues(LinkCase):
+  """NAV-17: an athena NavDestination is offered once per value, whatever it holds."""
+
+  def test_bad_values_are_offered_once(self):
+    for value in ({'latitude': '32.71', 'longitude': '-117.1'}, {'latitude': None, 'longitude': None}, {'latitude': 91., 'longitude': 0.}):
+      with self.subTest(value=value):
+        self.setUp()
+        offers, writes, alerts = 0, self.link.status.seq, []
+        for _ in range(20):  # 10 s of 2 Hz polls
+          found = self.link.poll(self.ctx(), {DESTINATION_KEY: value})
+          if found is not None:
+            offers += 1
+            self.link.offer(found, self.ctx())
+          self.tick(seconds=0.5)
+          alerts += self.alerts()
+        self.assertEqual(offers, 1)
+        self.assertLessEqual(self.link.request_seq, 1)
+        self.assertEqual(len(alerts), 1)
+        self.assertLessEqual(self.link.status.seq - writes, 3)
+
+  def test_a_new_value_is_offered(self):
+    first, second = {'latitude': 32.71, 'longitude': -117.1}, {'latitude': 32.72, 'longitude': -117.1}
+    self.assertIsNotNone(self.link.poll(self.ctx(), {DESTINATION_KEY: first}))
+    self.assertIsNone(self.link.poll(self.ctx(), {DESTINATION_KEY: first}))
+    self.assertIsNotNone(self.link.poll(self.ctx(), {DESTINATION_KEY: second}))
+    self.assertIsNone(self.link.poll(self.ctx(), {DESTINATION_KEY: None}))
+    self.assertIsNotNone(self.link.poll(self.ctx(), {DESTINATION_KEY: second}))  # set again after it was cleared
+
+
+class TestParamRemoval(LinkCase):
+  """NAV-9 and NAV-5: the link removes the route param only while it holds a document the link was offered, and never leaves
+  a document it refused there for a restarted navd to drive."""
+
+  def arrive(self) -> None:
+    self.accept()
+    self.params.store[ROUTE_KEY] = route('A')
+    self.tick(Guidance(arrived=True))
+
+  def test_parking_keeps_a_document_written_since(self):
+    self.arrive()
+    self.params.store[ROUTE_KEY] = route('NEXT')  # the phone's next leg, written after navd's last poll
+    self.link.on_offroad()
+    self.assertEqual((self.status_route()['id'], self.link.route), ('A', None))
+    self.assertEqual(self.params.store[ROUTE_KEY], route('NEXT'))
+
+  def test_parking_removes_the_route_it_followed(self):
+    self.arrive()
+    self.params.store[ROUTE_KEY] = json.loads(json.dumps(route('A')))  # navd's put-back: re-serialized, not the same bytes
+    self.link.on_offroad()
+    self.assertNotIn(ROUTE_KEY, self.params.store)
+
+  def test_expiry_keeps_a_document_written_since(self):
+    self.onroad = False
+    self.accept()
+    self.params.store[ROUTE_KEY] = route('NEXT')
+    self.tick(seconds=EXPIRY_S)
+    self.assertEqual((self.status_route()['state'], self.status_route()['reason']), ('ended', 'expired'))
+    self.assertEqual(self.params.store[ROUTE_KEY], route('NEXT'))
+
+  def test_cancel_removes_the_cancel(self):
+    self.accept()
+    cancel = {'v': 1, 'cancel': True, 'id': 'A'}
+    self.params.store[ROUTE_KEY] = cancel
+    self.offer(cancel)
+    self.tick()
+    self.assertNotIn(ROUTE_KEY, self.params.store)
+
+  def test_refused_route_is_removed_when_nothing_is_put_back(self):
+    """While the link reroutes from A (abandoned, so not put back), a stale queued route is refused: it leaves the param."""
+    self.accept()
+    self.link.request_reroute('missedTurn', self.ctx())
+    for doc in (route('B', parent='other'), route('A', answers=1), bare(parent='other')):
+      with self.subTest(doc=doc['id']):
+        self.params.store[ROUTE_KEY] = doc
+        self.assertFalse(self.offer(doc))
+        self.assertIsNone(self.link.kept)
+        self.assertNotIn(ROUTE_KEY, self.params.store)
+    future = {'v': 9, 'id': 'future'}  # nothing drives this one, so it stays
+    self.params.store[ROUTE_KEY] = future
+    self.assertFalse(self.offer(future))
+    self.assertEqual(self.params.store[ROUTE_KEY], future)
+
+  def test_pending_destination_is_kept(self):
+    self.offer(bare())
+    self.tick()
+    self.assertFalse(self.offer(route('B', answers=7)))
+    self.assertEqual((self.link.state, self.link.kept.doc_id), ('pending', 'trip-2'))
+    self.assertEqual(json.loads(self.link.kept.raw), bare())
+
+
+class TestGateOffroad(LinkCase):
+  """NAV-14: offroad, a document the car may not drive does not replace a stored route it may drive (D1 still holds)."""
+
+  def test_gated_document_does_not_replace_a_stored_route(self):
+    self.onroad = False
+    self.accept()
+    for doc in (route('G', provider='google_routes_v2'), {'steps': route('V')['route']['steps'], 'seconds': 60}):  # Google, v0
+      with self.subTest(doc=doc.get('id')):
+        self.assertFalse(self.offer(doc))
+        self.tick()
+        self.assertEqual((self.link.current_id, self.link.state), ('A', 'active'))
+        self.assertEqual((self.status_route()['state'], self.status_route()['reason']), ('rejected', PROVIDER))
+        self.assertEqual(self.link.kept.doc_id, 'A')
+    self.onroad = True
+    self.assertEqual(self.link.on_onroad(self.ctx()), Alert('tpNavPrompt', 'Resuming route to destination'))
+    self.assertTrue(self.link.executing)
+
+  def test_gated_document_is_held_without_a_stored_route(self):
+    self.onroad = False
+    self.assertTrue(self.offer(route('G', provider='google_routes_v2')))
+    self.assertEqual((self.link.current_id, self.link.state, self.link.executing), ('G', 'held', False))
+
+
+class TestPrevious(LinkCase):
+  """NAV-7: what TurnPilotNavStatus held when navd started is checked before the link trusts it."""
+
+  def test_malformed_status_never_blocks_a_route(self):
+    nan = float('nan')
+    for status in ([1], 'x', {'route': [1]}, {'route': {'id': 'A', 'received_mono': 'x'}, 'last_active_mono': 'x'},
+                   {'route': {'id': 'A', 'received_mono': nan}, 'last_active_mono': nan},
+                   {'route': {'id': 'A', 'received_mono': 1e12}, 'last_active_mono': 1e12},
+                   {'route': {'id': 'A', 'received_mono': True}, 'last_active_mono': -5},
+                   {'route': {'id': 'A', 'received_mono': 10 ** 400}, 'request_seq': 'x', 'abandoned': 'A',
+                    'request': {'seq': 3, 'kind': 'reroute', 'pose': {'lat': 10 ** 400, 'lon': 0}, 'avoid': [1]}}):
+      with self.subTest(status=status):
+        self.setUp()
+        self.onroad = False  # no activity: receipt and activity stay as the link set them
+        self.params.store[STATUS_KEY] = status
+        self.link = Link(self.params, 'boot-2')
+        received = self.now
+        self.accept()
+        self.assertEqual((self.link.route.received, self.link.route.last_active), (received, received))
+        self.assertEqual(self.status_route()['received_mono'], received)
+
+  def test_valid_status_keeps_receipt_and_activity(self):
+    self.onroad = False
+    self.params.store[STATUS_KEY] = {'route': {'id': 'A', 'received_mono': 40.}, 'last_active_mono': 60.}
+    self.link = Link(self.params, 'boot-2')
+    self.accept()
+    self.assertEqual((self.link.route.received, self.link.route.last_active), (40., 60.))
+
+  def test_status_is_navd_only(self):
+    """No phone or sunnylink write reaches TurnPilotNavStatus; BLE still reads it."""
+    self.assertIn(STATUS_KEY, BLOCKED_PARAMS)
+    with OpenpilotPrefix():
+      params = Params()
+      params.put(STATUS_KEY, {'v': 1, 'seq': 3}, block=True)
+      rpc = Rpc(params)
+
+      def call(method: str, args: dict) -> dict:
+        response, _ = rpc.handle('token', json.dumps({'id': 1, 'method': method, 'params': args}).encode(), [], None, 0.)
+        return response
+
+      self.assertIn('error', call('params.set', {'values': {STATUS_KEY: [1]}}))
+      self.assertEqual(params.get(STATUS_KEY), {'v': 1, 'seq': 3})
+      self.assertEqual(call('params.get', {'keys': [STATUS_KEY]})['result']['values'][STATUS_KEY], {'v': 1, 'seq': 3})
+
+
+class TestRelease(LinkCase):
+  """NAV-16: on the tick a waiting replacement takes over, the progress and guidance navd computed belong to the route it
+  replaces."""
+
+  def wait_behind_a_turn(self) -> None:
+    self.accept()
+    self.progress = progress(250.)
+    self.tick(Guidance(committed=True, phase='committed', maneuver_idx=1))
+    self.offer(route('B', legs=LEGS_LEFT, parent='A'))
+    self.tick(Guidance(committed=True, phase='executing', maneuver_idx=1))
+    self.assertEqual(self.link.state, 'replace_pending')
+
+  def test_status_carries_the_new_routes_progress(self):
+    self.wait_behind_a_turn()
+    self.tick(Guidance(phase='done', maneuver_idx=1))  # released: ctx.progress is still A's
+    self.assertEqual(self.status_route()['id'], 'B')
+    self.assertIsNone(self.link.status.last['progress'])
+    self.progress = progress(0.)  # navd's tracker on B
+    seq = self.link.status.seq
+    self.tick()
+    self.assertEqual(self.link.status.seq, seq + 1)
+    self.assertEqual((self.link.status.last['progress']['s'], self.link.status.last['progress']['m_left']),
+                     (0., round(self.link.route.doc.length, 1)))
+
+  def test_the_old_routes_guidance_never_judges_the_new_route(self):
+    for guidance, off_route in ((Guidance(phase='missed', maneuver_idx=1, reroute=Reroute('missedTurn', avoid=1)), None),
+                                (Guidance(phase='done', maneuver_idx=1, arrived=True), None),
+                                (Guidance(phase='done', maneuver_idx=1), LATERAL)):
+      with self.subTest(guidance=guidance, off_route=off_route):
+        self.setUp()
+        self.wait_behind_a_turn()
+        self.progress = progress(250., off_route=off_route)
+        self.tick(guidance)
+        self.assertEqual((self.link.current_id, self.link.state, self.link.request), ('B', 'active', None))
+        self.assertNotIn('B', self.link.abandoned)
+
+
+class TestNearCar(LinkCase):
+  """NAV-12: a route that was not checked against the car's pose onroad is checked at the first fix, and one far from the car
+  turns into a reroute request from the car's pose instead of running."""
+
+  def far(self) -> None:
+    self.assertEqual((self.link.state, self.link.reason), ('rerouting', 'farFromCar'))
+    self.assertFalse(self.link.executing)
+    self.assertIn('A', self.link.abandoned)
+    self.assertEqual(self.texts(), ['Route rejected: farFromCar', 'Rerouting'])
+    pose = self.link.status.last['request']['pose']
+    self.assertEqual((pose['lat'], pose['lon'], self.link.status.last['request']['kind']), (FAR.lat, FAR.lon, 'reroute'))
+
+  def test_stored_route_far_at_the_transition(self):
+    self.onroad = False
+    self.accept()
+    self.onroad, self.pose = True, FAR
+    self.assertIsNone(self.link.on_onroad(self.ctx()))  # no "Resuming route"
+    self.tick()
+    self.far()
+
+  def test_stored_route_checked_at_the_first_fix(self):
+    self.onroad = False
+    self.accept()
+    self.onroad, self.pose = True, None
+    self.assertIsNotNone(self.link.on_onroad(self.ctx()))
+    self.tick()
+    self.assertEqual(self.link.state, 'active')
+    self.pose = FAR
+    self.tick()
+    self.far()
+
+  def test_route_parsed_without_a_pose_collected_onroad(self):
+    self.pose = FAR
+    self.offer(route('A'))  # parsed offroad, collected after the onroad transition
+    self.tick()
+    self.far()
+
+  def test_near_route_runs_and_is_checked_once(self):
+    self.onroad = False
+    self.accept()
+    self.onroad = True
+    self.assertIsNotNone(self.link.on_onroad(self.ctx()))
+    self.tick()
+    self.pose = FAR  # later fixes are the tracker's business (off route), not this check
+    self.tick()
+    self.assertEqual((self.link.current_id, self.link.state), ('A', 'active'))
+
+  def test_parked_again_and_driven_checks_again(self):
+    self.accept()
+    self.onroad = False
+    self.link.on_offroad()
+    self.tick()
+    self.onroad, self.pose = True, FAR
+    self.assertIsNone(self.link.on_onroad(self.ctx()))
+    self.tick()
+    self.far()
+
+  def test_stored_route_against_the_heading(self):
+    """At the start of the route at 10 m/s, heading the other way: route_doc's startsBehind, at the first fix."""
+    self.onroad = False
+    self.accept()
+    self.onroad, self.pose = True, None
+    self.assertIsNotNone(self.link.on_onroad(self.ctx()))
+    self.pose = Pose(*ORIGIN, 180., 10.)
+    self.tick()
+    self.assertEqual((self.link.state, self.link.reason, self.link.executing), ('rerouting', 'startsBehind', False))
+    self.assertEqual(self.texts(), ['Route rejected: startsBehind', 'Rerouting'])
+    self.assertEqual(self.link.status.last['request']['pose']['bearing'], 180.)
+
+
+class TestRestart(LinkCase):
+  """NAV-5: navd restarted within the boot (NavigationEnabled off and on, or a crash) reads its last status back. An
+  abandoned route stays abandoned, its reroute request stays open with the same seq, and the answer is accepted."""
+
+  def restart(self) -> None:
+    self.params.store[STATUS_KEY] = copy.deepcopy(self.link.status.last)  # as it reached Params
+    self.link = Link(self.params, 'boot-2')
+
+  def rerouting(self) -> int:
+    self.accept()
+    self.tick(Guidance(reroute=Reroute('missedTurn', avoid=1)))
+    self.alerts()
+    return self.link.request.seq
+
+  def test_abandoned_route_is_not_driven_and_its_answer_is_taken(self):
+    seq = self.rerouting()
+    self.restart()
+    self.assertTrue(self.offer(route('A')))  # the route param still holds A: the phone routes to its destination
+    self.tick()
+    self.assertFalse(self.link.executing)
+    self.assertEqual((self.link.current_id, self.link.state, self.link.request.seq), ('A', 'rerouting', seq))
+    self.assertEqual((self.status_route()['id'], self.status_route()['state'], self.link.status.last['request']['seq']),
+                     ('A', 'rerouting', seq))
+    self.assertEqual(self.alerts(), [])
+    self.assertTrue(self.offer(route('B', answers=seq, parent='A')))
+    self.tick()
+    self.assertEqual((self.link.current_id, self.link.state, self.link.request), ('B', 'active', None))
+
+  def test_answer_read_first(self):
+    seq = self.rerouting()
+    self.restart()
+    self.tick()
+    self.assertEqual((self.status_route()['id'], self.status_route()['state'], self.link.status.last['request']['seq']),
+                     ('A', 'rerouting', seq))
+    self.assertFalse(self.offer(route('C', answers=seq + 5)))  # stale
+    self.assertTrue(self.offer(route('B', answers=seq, parent='A')))
+    self.tick()
+    self.assertEqual((self.link.current_id, self.link.state), ('B', 'active'))
+
+  def test_timeout_and_abandoned_ids_survive(self):
+    seq = self.rerouting()
+    self.tick(seconds=REROUTE_TIMEOUT_S + 0.1)
+    self.assertEqual(self.texts(), ['No new route'])
+    self.restart()
+    self.offer(route('A'))
+    self.tick(seconds=REROUTE_TIMEOUT_S + 0.1)
+    self.assertEqual((self.link.state, self.link.reason, self.link.request.seq), ('suspended', 'noNewRoute', seq))
+    self.assertEqual(self.alerts(), [])  # the handback was heard before the restart
+    self.assertFalse(self.offer(route('A', answers=seq)))
+    self.tick()
+    self.assertEqual(self.status_route()['reason'], 'abandoned')
+    self.assertTrue(self.offer(route('B', answers=seq)))
+    self.assertEqual(self.link.current_id, 'B')
+
+  def test_a_restart_during_the_rejection_window_keeps_the_request(self):
+    seq = self.rerouting()
+    self.offer(route('S', parent='other'))  # refused: status shows it for REJECT_SHOW_S
+    self.tick()
+    self.assertEqual(self.status_route()['id'], 'S')
+    self.restart()
+    self.offer(route('A'))
+    self.tick()
+    self.assertFalse(self.link.executing)
+    self.assertEqual((self.link.state, self.link.request.seq), ('rerouting', seq))
+    self.tick(seconds=REJECT_SHOW_S)
+    self.assertEqual(self.link.status.last['request']['seq'], seq)
+
+  def test_rule_5_holds_before_the_route_is_read_back(self):
+    """The param lost the abandoned route (a refused document removed in its place): the reopened request still guards it."""
+    seq = self.rerouting()
+    self.restart()
+    self.tick()
+    self.assertEqual((self.link.current_id, self.link.state, self.status_route()['id']), (None, 'rerouting', 'A'))
+    self.assertFalse(self.offer(route('S')))
+    self.assertFalse(self.offer(bare()))
+    self.assertEqual(self.link.request.seq, seq)
+    self.assertTrue(self.offer(route('B', parent='A')))
+    self.assertEqual(self.link.current_id, 'B')
+
+  def test_cancel_before_the_route_is_read_back(self):
+    self.rerouting()
+    self.restart()
+    self.tick()
+    self.assertTrue(self.offer({'v': 1, 'cancel': True, 'id': 'A'}))
+    self.tick()
+    self.assertEqual((self.link.state, self.link.request, self.status_route()['id']), ('ended', None, 'A'))
+    self.restart()  # from the ended status: nothing reopens
+    self.tick()
+    self.assertEqual((self.link.state, self.link.request), ('idle', None))
+
+  def test_expiry_before_the_route_is_read_back(self):
+    self.rerouting()
+    self.restart()
+    self.tick()
+    self.tick(seconds=REROUTE_TIMEOUT_S + 0.1)
+    self.tick(seconds=EXPIRY_S)  # onroad, the request is in use
+    self.assertEqual((self.link.state, self.link.reason), ('suspended', 'noNewRoute'))
+    self.onroad = False
+    self.tick(seconds=EXPIRY_S)
+    self.assertEqual((self.link.state, self.link.reason, self.link.request), ('ended', 'expired', None))
+
+  def test_requests_continue_the_old_numbering(self):
+    seq = self.rerouting()
+    self.restart()
+    self.offer(route('B', answers=seq))
+    self.tick()
+    self.link.request_reroute('offRoute', self.ctx())
+    self.assertEqual(self.link.request.seq, seq + 1)
+
+  def test_numbering_continues_with_no_request_open(self):
+    """A stale answer queued before the restart must not answer a new request that reuses its seq."""
+    seq = self.rerouting()
+    self.offer(route('B', answers=seq))
+    self.tick()
+    self.assertIsNone(self.link.status.last['request'])
+    self.restart()
+    self.offer(route('B'))
+    self.tick()
+    self.link.request_reroute('offRoute', self.ctx())
+    self.assertEqual(self.link.request.seq, seq + 1)
+    self.assertFalse(self.offer(route('C', answers=seq)))
 
 
 if __name__ == "__main__":

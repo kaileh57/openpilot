@@ -12,9 +12,21 @@ the blinker on the owned side is off.
 
 DesireHelper's subclass keeps its own BlinkerMask (it also owns the side of a nav lane change under way and of a local
 finish). Processes that only read intent, such as controlsd for U18, call blinker_view().
+
+blinker_view() never raises, because an exception would crash controlsd (DRV-2). A blinker that fails to build (a broken
+turn timing profile, which navd and plannerd also load and report) gives stock's view, the raw carState, and is not
+rebuilt every frame. An intent read that fails is no intent for that frame, as a stale one is, and so is an intent with an
+enum raw outside the schema (intent.unknown_raws, as in modeld, plannerd and selfdrived). Each failure is logged at most
+once per LOG_EVERY_S.
 """
-from openpilot.turnpilot.intent import IntentReader, Side
+import math
+import time
+
+from openpilot.common.swaglog import cloudlog
+from openpilot.turnpilot.intent import IntentReader, Side, unknown_raws
 from openpilot.turnpilot.nav import tuning
+
+LOG_EVERY_S = 60.  # s: a failing step is logged at most this often (controlsd runs at 100 Hz)
 
 
 class BlinkerView:
@@ -66,18 +78,47 @@ class IntentBlinker:
     self.mask = BlinkerMask()
 
   def view(self, car_state):
-    self.reader.update()
-    own = (False, False) if self.reader.stopped(self.stale_s) else owned_sides(self.reader.last)
+    own = (False, False)
+    try:
+      self.reader.update()
+      if not self.reader.stopped(self.stale_s) and not unknown_raws(self.reader.last):  # unreadable: navd stopped (DRV-3)
+        own = owned_sides(self.reader.last)
+    except Exception:  # no intent this frame: a side owned earlier stays hidden only while its blinker is on
+      _failed('read')
     self.mask.update(car_state, *own)
     return self.mask.view(car_state)
 
 
 _intent_blinker: IntentBlinker | None = None  # created on first use, inside the caller's process
+_build_failed = False  # building it raised once: it is not rebuilt every frame
+_logged: dict[str, float] = {}  # failing step -> time of its last log
+
+
+def _failed(where: str) -> None:
+  """Called from an except block: log the exception, at most once per LOG_EVERY_S for each step."""
+  try:
+    now = time.monotonic()
+    if now - _logged.get(where, -math.inf) >= LOG_EVERY_S:
+      _logged[where] = now
+      cloudlog.exception(f"turnpilot.blinker: {where} failed, stock blinker view")
+  except Exception:
+    pass
 
 
 def blinker_view(car_state):
-  """carState with the blinker on the side TurnPilot owns hidden (U18: BlinkerPauseLateral in controlsd)."""
-  global _intent_blinker
-  if _intent_blinker is None:
-    _intent_blinker = IntentBlinker()
-  return _intent_blinker.view(car_state)
+  """carState with the blinker on the side TurnPilot owns hidden (U18: BlinkerPauseLateral in controlsd). Never raises."""
+  global _intent_blinker, _build_failed
+  try:
+    if _intent_blinker is None:
+      if _build_failed:
+        _failed('build')
+        return car_state
+      try:
+        _intent_blinker = IntentBlinker()
+      except Exception:
+        _build_failed = True
+        raise
+    return _intent_blinker.view(car_state)
+  except Exception:
+    _failed('build' if _intent_blinker is None else 'view')
+    return car_state

@@ -73,12 +73,13 @@ def route_s(route: RouteDoc, lat: float, lon: float) -> float:
   return float(route.path_s[i] + along * (route.path_s[i + 1] - route.path_s[i]))
 
 
-def gps_message(service: str, t: float, lat: float, lon: float, speed: float = 10., bearing: float = 0., accuracy: float = 1.):
+def gps_message(service: str, t: float, lat: float, lon: float, speed: float = 10., bearing: float = 0., accuracy: float = 1.,
+                bearing_accuracy: float = BEARING_ACCURACY):
   msg = messaging.new_message(service, valid=True)
   gps = getattr(msg, service)
   gps.hasFix = True
   gps.latitude, gps.longitude, gps.speed, gps.bearingDeg, gps.horizontalAccuracy = lat, lon, speed, bearing, accuracy
-  gps.speedAccuracy, gps.bearingAccuracyDeg = SPEED_ACCURACY, BEARING_ACCURACY
+  gps.speedAccuracy, gps.bearingAccuracyDeg = SPEED_ACCURACY, bearing_accuracy
   msg.logMonoTime = int(t * 1e9)
   return msg.as_reader()
 
@@ -355,8 +356,10 @@ class Synthetic(unittest.TestCase):
     self.sm.update_msgs(self.t, [car_state(self.t, v), *msgs])
     return position.update(self.sm, self.t)
 
-  def fix(self, s: float, service: str = EXTERNAL, right: float = 0., accuracy: float = 1., bearing: float = 0.):
-    return gps_message(service, self.t + DT, *point(self.route, s, right), bearing=bearing, accuracy=accuracy)
+  def fix(self, s: float, service: str = EXTERNAL, right: float = 0., accuracy: float = 1., bearing: float = 0.,
+          bearing_accuracy: float = BEARING_ACCURACY):
+    return gps_message(service, self.t + DT, *point(self.route, s, right), bearing=bearing, accuracy=accuracy,
+                       bearing_accuracy=bearing_accuracy)
 
 
 class TestSynthetic(Synthetic):
@@ -525,8 +528,24 @@ class TestSynthetic(Synthetic):
     self.assertAlmostEqual(progress.heading_err, 20., delta=0.5)
     progress = self.tick(position, 10., self.fix(101., bearing=340.))
     self.assertAlmostEqual(progress.heading_err, -20., delta=0.5)
-    progress = self.tick(position, 2., self.fix(102.))
-    self.assertIsNone(progress.heading_err)  # under 3 m/s
+    progress = self.tick(position, 2., self.fix(102., bearing_accuracy=20.))
+    self.assertIsNone(progress.heading_err)  # under 3 m/s, a bearing no better than a raw receiver's at walking pace
+
+  def test_slow_heading_from_an_accurate_bearing(self):
+    # EX-11: a route (or a reroute) that starts in a queue a few metres before its first turn. The speed cap keeps the car
+    # under 3 m/s there, so a heading that needs 3 m/s is never verified and the executor sends no pulse. The fuser holds its
+    # heading by gyro (bearing accuracy a degree or two): from 1 m/s that bearing is the car's heading. A raw receiver's
+    # bearing at walking pace (no accuracy, or tens of degrees) is not, and nothing is said below 1 m/s.
+    position = Position(self.route, start_s=100.)
+    for v, accuracy, expected in ((2., 1., 25.), (1.2, 4., 25.), (2., 20., None), (2., math.inf, None), (0.5, 1., None)):
+      with self.subTest(v=v, bearing_accuracy=accuracy):
+        progress = self.tick(position, v, self.fix(100., bearing=25., bearing_accuracy=accuracy))
+        if expected is None:
+          self.assertIsNone(progress.heading_err)
+        else:
+          self.assertIsNotNone(progress.heading_err)
+          self.assertAlmostEqual(progress.heading_err, expected, delta=0.5)
+        self.assertEqual(self.tick(position, v).heading_err, progress.heading_err)  # still the newest fix's, until it ages
 
   def test_route_turns_ignore_jogs(self):
     jog = parse(app_doc([(0., 100.), (90., 0.3), (0., 100.)], turns=['Ahead'] * 3, precision=6))

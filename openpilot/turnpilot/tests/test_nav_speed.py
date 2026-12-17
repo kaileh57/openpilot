@@ -33,7 +33,7 @@ from openpilot.turnpilot import nav_speed
 from openpilot.sunnypilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlannerSP
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import ET
-from openpilot.turnpilot.events import NAVD_STOPPED, STOPPED_MID_TURN, TP_ALERTS
+from openpilot.turnpilot.events import NAV_STOPPED, NAVD_STOPPED, NAVD_UNREADABLE, PROFILE_UNREADABLE, STOPPED_MID_TURN, TP_ALERTS
 from openpilot.turnpilot.intent import INTENT_VERSION, NO_CAP, TP_INTENT
 from openpilot.turnpilot.nav import tuning
 from openpilot.turnpilot.nav.speed_model import command
@@ -500,6 +500,64 @@ class TestNavSpeed(OpenpilotTestCase):
     self.assertEqual(bench.nav.v_target, NO_CAP)
 
 
+class TestUnreadableIntent(OpenpilotTestCase):
+  """DRV-3: modeld treats an intent with an enum raw outside the schema as no intent (desire.py), so NavSpeed counts it as
+  navd stopped too: one handback, the cap released (or a committed maneuver's cap kept, with TAKE CONTROL), navd's listed
+  events not relayed. selfdrived's text names the cause (test_events.TestUnreadableIntent)."""
+  RAWS = {'desire 5': {'desire': 5}, 'laneNeed 3': {'laneNeed': 3}, 'maneuverSide 3': {'maneuverSide': 3},
+          'phase 9': {'phase': 9}, 'state 7': {'state': 7}, 'maneuverKind 5': {'maneuverKind': 5}, 'gps 3': {'gps': 3}}
+  ALERTS = ((EventNameSP.tpNavPrompt, "Signal left: Main St", ""),)
+
+  def test_unreadable_intent_is_navd_stopped(self):
+    for name, raws in self.RAWS.items():
+      with self.subTest(name):
+        bench = Bench()
+        bench.send(intent(self.ALERTS, state='active', vTarget=8.))
+        self.assertEqual(bench.step(), [EventNameSP.tpNavPrompt])
+        self.assertEqual(bench.nav.v_target, 8.)
+        frames = []
+        with mock.patch.object(nav_speed.cloudlog, 'event') as log:
+          for _ in range(10):  # fresh every frame
+            bench.send(intent(self.ALERTS, **{'state': 'active', 'vTarget': 8., **raws}))
+            frames.append(bench.step())
+        self.assertEqual([HANDBACK in f for f in frames], [True] * HANDBACK_FRAMES + [False] * (10 - HANDBACK_FRAMES))
+        self.assertFalse(any(EventNameSP.tpNavPrompt in f or TAKE_CONTROL in f for f in frames))
+        self.assertEqual(bench.nav.v_target, NO_CAP)
+        (stop,) = log.call_args_list
+        self.assertEqual((stop.kwargs['cause'], stop.kwargs['unknown_raws']), ('unreadable', raws))
+        bench.send(intent(self.ALERTS, state='active', vTarget=8.))  # readable again: followed again
+        self.assertEqual(bench.step(), [EventNameSP.tpNavPrompt])
+        self.assertEqual(bench.nav.v_target, 8.)
+
+  def test_unreadable_mid_turn_keeps_the_committed_cap(self):
+    bench = Bench()
+    bench.send(committed(12.))
+    bench.step(3.)
+    frames = []
+    for k in range(5):
+      bench.send(committed(12. - 0.15 * (k + 1), desire=7))
+      frames.append(bench.step(3.))
+    self.assertEqual([HANDBACK in f for f in frames], [True] * HANDBACK_FRAMES + [False] * (5 - HANDBACK_FRAMES))
+    self.assertTrue(all(TAKE_CONTROL in f for f in frames))
+    self.assertLess(bench.nav.v_target, NO_CAP)
+
+  def test_selfdrived_text_names_the_cause(self):
+    bench = Bench()
+    bench.send(intent(state='active', phase=9))
+    self.assertIn(HANDBACK, bench.step())
+    pm = messaging.PubMaster([TP_INTENT])  # before the reader: a new publisher resets msgq's readers
+    with mock.patch.object(tp_events, '_view', None):
+      view = tp_events.intent_alerts()
+      data = intent_bytes(state='active', phase=9)
+      deadline = time.monotonic() + 2.
+      while view.reader.last is None:
+        pm.send(TP_INTENT, data)
+        view.poll(time.monotonic())
+        self.assertLess(time.monotonic(), deadline, "intent never arrived")
+        time.sleep(0.002)
+      self.assertEqual(view.text(HANDBACK, time.monotonic()), NAVD_UNREADABLE)
+
+
 class Boom(Exception):
   """The injected fault."""
 
@@ -884,7 +942,7 @@ class TestAnnouncements(OpenpilotTestCase):
       car_ = Selfdrive(self)
       car_.sd.initialized = False
       car_.sd.startup_event = EventName.startup
-      alert_type, current, sounds, listed = '', [], [], []
+      alert_type, current, sounds, listed, texts = '', [], [], [], set()
       for k in range(1500):
         if k == 300:
           car_.sd.initialized = True
@@ -899,10 +957,13 @@ class TestAnnouncements(OpenpilotTestCase):
         ss = car_.step()
         alert_type = ss.alertType
         current.append(alert_type)
+        if alert_type == SHOWN[HANDBACK]:
+          texts.add((ss.alertText1, ss.alertText2))
         sounds.append(ss.alertSound.raw == AudibleAlertSP.tpHandback)
     chimes = sum(now and not before for before, now in zip([False, *sounds], sounds, strict=False))
     shown = [k for k, a in enumerate(current) if a == SHOWN[HANDBACK]]
-    return {'shown': shown, 'chimes': chimes, 'listed': [k for k, x in enumerate(listed) if x], 'startup': current[0]}
+    return {'shown': shown, 'chimes': chimes, 'listed': [k for k, x in enumerate(listed) if x], 'startup': current[0],
+            'texts': texts}
 
   def test_handback_at_drive_start_reaches_the_driver(self):
     cases = {
@@ -924,6 +985,17 @@ class TestAnnouncements(OpenpilotTestCase):
       r = self.drive_start(Bench(), (True, False), echo=False)
       self.assertEqual(len(r['listed']), HANDBACK_FRAMES)
       self.assertEqual((r['shown'], r['chimes']), ([], 0))  # under the startup alert: never shown
+
+  def test_broken_profile_handback_gives_the_cause(self):
+    """DRV-2: with provisional.json broken, NavSpeed faults at init and selfdrived's view fails to build on the same file.
+    The handback still reaches the driver once, and its second line says why."""
+    bad = mock.Mock(side_effect=tuning.ProfileError('provisional.json: not a profile'))
+    with mock.patch.object(tuning, 'load', bad), mock.patch.object(tp_events, '_view_failed', False), \
+         mock.patch.object(tp_events, '_profile_broken', False), mock.patch.object(tp_events, 'cloudlog'):
+      r = self.drive_start(Bench(faults=1), None)
+    self.assertTrue(r['shown'])
+    self.assertEqual(r['chimes'], 1)
+    self.assertEqual(r['texts'], {(NAV_STOPPED[0], PROFILE_UNREADABLE)})
 
   def faulty_bench(self) -> Bench:
     with mock.patch.object(nav_speed.tuning, 'load', mock.Mock(side_effect=Boom('profile'))):

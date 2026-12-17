@@ -14,9 +14,15 @@ Times are drive times: seconds after the first gpsLocationExternal fix with hasF
 demo_gps.json, check_fixture and the plan's 850 s and 855 s.
 
 It reports, against the plan's R3 pass criteria:
-- along-route error: navd's s against a reference built from the raw fixes alone (each fix projected onto the route near
-  the previous one, at the time it describes, interpolated between fixes), at every tick before 850 s where the reference
-  lies within 15 m of the route;
+- along-route error (information, no criterion): navd's s against a reference built from the raw fixes alone (each fix
+  projected onto the route near the previous one, at the time it describes, interpolated between fixes), at every tick
+  before 850 s where the reference lies within 15 m of the route. Two numbers, both kept:
+  - along_error_all (the stage 2 metric, unchanged): every such tick;
+  - along_error_outside_turns (stage 3b): the same ticks less those from 30 m before to 40 m past each turn vertex by the
+    true distance (Truth: odometry there). Inside a curb-side corner the raw fix projects onto the next leg up to 13 m
+    ahead of the car, while the crossing truth is odometry, so no tracker can meet both there. The excluded ticks' along
+    error, and navd's d against the odometry truth over the window's part before the vertex, are reported beside it
+    (along_turn_windows);
 - the crossing error: navd's distance to each turn or keep vertex the drive reaches against the true distance, over the
   last 100 m. The truth is the raw-fix reference until 30 m before the vertex and the logged odometry (carState.vEgo) from
   there: nearer the vertex a car offset from the route's centreline projects onto the next leg, a jump of about twice the
@@ -76,6 +82,11 @@ REF_JUMP_M = 1.  # and only when their projections are this consistent with the 
                  # car cuts, or on a parallel lane, the projection jumps and the reference is undefined there
 REF_BACK_M, REF_AHEAD_M = 150., 400.  # each fix is projected onto the route this far around the previous projection
 TRUTH_ODO_M = 30.  # m before a vertex from which the true distance is carried by odometry
+# The along-route error leaves out each turn's corner, from CORNER_BEFORE_M before its vertex to CORNER_AFTER_M past it by the
+# true distance, where the raw-fix reference projects onto the next leg ahead of the car (ladder stage 3a, position fixer)
+CORNER_BEFORE_M, CORNER_AFTER_M = 30., 40.
+CORNER_NEAR_M = 150.  # a tick whose navd s is farther than this from a vertex is not looked up (speed only)
+ALONG_DIGITS = 4  # the along numbers differ between stages in the third decimal
 GATE_SHARE_TARGET = 0.10
 
 
@@ -376,14 +387,15 @@ class Tick:
   request: tuple[int, str | None, float] | None  # (seq, reason, drive time opened)
   fault: bool
   fix_age: float | None  # s since the newest trusted raw fix arrived
+  residual: float = 0.  # Progress.residual (P-1): the tracker puts the car at s + residual, with std s_std less |residual|
 
 
-def percentiles(values: Sequence[float]) -> dict:
+def percentiles(values: Sequence[float], digits: int = 2) -> dict:
   if not len(values):
     return {'n': 0}
   a = np.abs(np.asarray(values, dtype=float))
-  return {'n': len(a), 'p50': round(float(np.percentile(a, 50)), 2), 'p95': round(float(np.percentile(a, 95)), 2),
-          'max': round(float(a.max()), 2), 'mean_signed': round(float(np.mean(values)), 2)}
+  return {'n': len(a), 'p50': round(float(np.percentile(a, 50)), digits), 'p95': round(float(np.percentile(a, 95)), digits),
+          'max': round(float(a.max()), digits), 'mean_signed': round(float(np.mean(values)), digits)}
 
 
 def along_errors(ticks: Sequence[Tick], ref: Sequence[RefFix], until: float, consistent: bool = True) -> list[tuple[float, float, float]]:
@@ -398,10 +410,59 @@ def along_errors(ticks: Sequence[Tick], ref: Sequence[RefFix], until: float, con
   return out
 
 
+def turn_truths(maneuvers: Sequence[Maneuver], ref: Sequence[RefFix], odo: Odo) -> list[tuple[Maneuver, Truth]]:
+  """Each turn of the route with its true distance (Truth): the corners the along metric leaves out."""
+  return [(m, Truth(ref, odo, m.s)) for m in maneuvers if m.kind == 'turn']
+
+
+def corner_of(t: float, s: float, truths: Sequence[tuple[Maneuver, Truth]]) -> Maneuver | None:
+  """The turn whose corner window holds drive time t: true d from CORNER_BEFORE_M before the vertex to CORNER_AFTER_M past
+  it. Membership is decided by the truth, never by navd's s (which only skips the lookup far from every vertex)."""
+  for m, truth in truths:
+    if abs(m.s - s) > CORNER_NEAR_M:
+      continue
+    d = truth.d(t)
+    if d is not None and -CORNER_AFTER_M <= d <= CORNER_BEFORE_M:
+      return m
+  return None
+
+
+def along_outside_turns(errors: Sequence[tuple[float, float, float]], truths: Sequence[tuple[Maneuver, Truth]]) -> list[float]:
+  """along_errors less the ticks inside a turn's corner window (corner_of)."""
+  return [e for t, s, e in errors if corner_of(t, s, truths) is None]
+
+
+def turn_windows(errors: Sequence[tuple[float, float, float]], ticks: Sequence[Tick], truths: Sequence[tuple[Maneuver, Truth]],
+                 until: float) -> list[dict]:
+  """Per turn, what the along metric leaves out (information):
+  - excluded: the along errors (against the raw-fix reference, as the old metric counts them) of the ticks in its window;
+  - approach: navd's d against the true d (odometry) over the window's part before the vertex, true d 0..CORNER_BEFORE_M,
+    as the crossing error measures it.
+  Past the vertex odometry is not the route's s: a curb-side car cuts the corner, so its path is shorter than the route's
+  polyline by about 2 x its offset x tan(theta / 2) plus the radius cut (10-15 m at a 90 deg right from the curb lane), and
+  navd's s rightly runs ahead of it. That part has no truth here."""
+  rows = []
+  for m, truth in truths:
+    excluded = [e for t, s, e in errors if abs(m.s - s) <= CORNER_NEAR_M and
+                (d := truth.d(t)) is not None and -CORNER_AFTER_M <= d <= CORNER_BEFORE_M]
+    approach = []
+    for k in ticks:
+      if k.t >= until or k.s is None or abs(m.s - k.s) > CORNER_NEAR_M:
+        continue
+      d = truth.d(k.t)
+      if d is not None and 0. <= d <= CORNER_BEFORE_M:
+        approach.append((m.s - k.s) - d)
+    rows.append({'step': m.step, 'side': m.side, 's': round(m.s, 1), 'excluded': percentiles(excluded, ALONG_DIGITS),
+                 'approach_vs_odometry': percentiles(approach, ALONG_DIGITS)})
+  return rows
+
+
 def crossing(ticks: Sequence[Tick], ref: Sequence[RefFix], odo: Odo, maneuvers: Sequence[Maneuver], until: float) -> dict:
   """The crossing error: navd's d minus the true d (Truth) over the APPROACH_M before each turn or keep vertex the drive
-  reaches (where the executor's triggers and deadline fall), pooled, with its worst tick in the last TRUTH_ODO_M."""
-  rows, pooled = [], []
+  reaches (where the executor's triggers and deadline fall), pooled, with its worst tick in the last TRUTH_ODO_M. The
+  criterion is on navd's published s (unchanged). Since P-1 the executor places a maneuver before commit at s + residual,
+  the tracker's estimate; that error is reported beside it (error_estimate, pooled_estimate) as information."""
+  rows, pooled, pooled_est = [], [], []
   for m in maneuvers:
     if m.kind not in ('turn', 'keep'):
       continue
@@ -412,14 +473,17 @@ def crossing(ticks: Sequence[Tick], ref: Sequence[RefFix], odo: Odo, maneuvers: 
         continue
       d = truth.d(k.t)
       if d is not None and 0. <= d <= APPROACH_M:
-        near.append((d, k.t, (m.s - k.s) - d))
+        near.append((d, k.t, (m.s - k.s) - d, (m.s - k.s - k.residual) - d, k.residual))
     worst = max((x for x in near if x[0] <= TRUTH_ODO_M), key=lambda x: abs(x[2]), default=None)
-    pooled += [e for _, _, e in near]
-    rows.append({'step': m.step, 'kind': m.kind, 'side': m.side, 's': round(m.s, 1), 'error': percentiles([e for _, _, e in near]),
+    pooled += [x[2] for x in near]
+    pooled_est += [x[3] for x in near]
+    rows.append({'step': m.step, 'kind': m.kind, 'side': m.side, 's': round(m.s, 1), 'error': percentiles([x[2] for x in near]),
                  'worst_last_30m': None if worst is None else {'d_true': round(worst[0], 2), 't': round(worst[1], 2),
                                                                'error': round(worst[2], 2)},
-                 's_jump': s_jump(ticks, m.s, until)})
-  return {'maneuvers': rows, 'pooled': percentiles(pooled)}
+                 's_jump': s_jump(ticks, m.s, until),
+                 'error_estimate': percentiles([x[3] for x in near]),
+                 'residual_max': round(max((abs(x[4]) for x in near), default=0.), 2)})
+  return {'maneuvers': rows, 'pooled': percentiles(pooled), 'pooled_estimate': percentiles(pooled_est)}
 
 
 def s_jump(ticks: Sequence[Tick], s_vertex: float, until: float) -> dict | None:
@@ -437,7 +501,8 @@ def s_jump(ticks: Sequence[Tick], s_vertex: float, until: float) -> dict | None:
 def window_centres(maneuvers: list[Maneuver], ticks: Sequence[Tick], profile: tuning.Profile, until: float) -> list[dict]:
   """s_std at the tick where each maneuver's pulse window is centred (Executor._window_centre, the executor's own rule),
   and whether the position gate (s_std over position.gate_std_m) would skip it there. Only ticks before `until` count: after
-  the drive leaves the route navd's s is dead reckoning along a road the car is not on."""
+  the drive leaves the route navd's s is dead reckoning along a road the car is not on. Since P-1 the executor gates on the
+  estimate's std, s_std less |residual| (est_std, gate_would_skip_estimate); the published s_std is kept beside it."""
   ex = Executor(maneuvers, profile, Counters())
   rows = []
   for track in ex.tracks:
@@ -448,9 +513,11 @@ def window_centres(maneuvers: list[Maneuver], ticks: Sequence[Tick], profile: tu
     if hit is None or hit.s - track.m.s > APPROACH_M:
       rows.append({'step': track.m.step, 'kind': track.m.kind, 'side': track.m.side, 'reached': False})
       continue
+    est = hit.s_std - abs(hit.residual)
     rows.append({'step': track.m.step, 'kind': track.m.kind, 'side': track.m.side, 'reached': True, 't': round(hit.t, 2),
                  'centre_m': round(ex._window_centre(track, hit.v), 1), 's_std': round(hit.s_std, 2),
-                 'gate_would_skip': hit.s_std > profile.position.gate_std_m})
+                 'gate_would_skip': hit.s_std > profile.position.gate_std_m,
+                 'est_std': round(est, 2), 'gate_would_skip_estimate': est > profile.position.gate_std_m})
   return rows
 
 
@@ -471,6 +538,7 @@ def verdicts(result: dict, departure: float, until: float) -> dict[str, dict]:
   after = [r for r in reqs if departure <= r['t'] <= departure + REQUEST_WITHIN_S]
   centres = [r for r in result['window_centres'] if r['reached']]
   share = sum(r['gate_would_skip'] for r in centres) / len(centres) if centres else None
+  share_est = sum(r.get('gate_would_skip_estimate', r['gate_would_skip']) for r in centres) / len(centres) if centres else None
   return {
     'crossing_error_p95': {'pass': pooled['n'] > 0 and pooled['p95'] <= CROSSING_P95_M, 'measured': pooled},
     'reroute_after_departure': {'pass': bool(after) and not early, 'measured': {'requests': reqs, 'departure': departure}},
@@ -478,7 +546,8 @@ def verdicts(result: dict, departure: float, until: float) -> dict[str, dict]:
                                                                                 'longest_fix_gap_s': result['longest_fix_gap_s']}},
     'no_faults': {'pass': result['faults'] == 0, 'measured': result['faults']},
     'gate_share_recorded': {'pass': share is not None, 'measured': {'share': share, 'target': GATE_SHARE_TARGET,
-                                                                     'meets_target': share is not None and share < GATE_SHARE_TARGET}},
+                                                                     'meets_target': share is not None and share < GATE_SHARE_TARGET,
+                                                                     'share_estimate': share_est}},
     'cpu_under_5pct': {'pass': result['timing'].get('core_share_at_20hz', 1.) < 0.05, 'measured': result['timing']},
   }
 
@@ -554,7 +623,8 @@ def _tick(rig: NavRig, t: float, t0_ns: int, car_state, last_fix: float | None) 
   return Tick(t - t0, car_state.vEgo if car_state is not None else 0., None if p is None else p.s, None if p is None else p.s_std,
               p.gps_state if p is not None else 'none', p is not None and p.trusted, None if p is None else p.off_route,
               navd.link.state, None if req is None else (req.seq, req.reason, req.since - t0),
-              intent is not None and intent.customReserved19.fault, None if last_fix is None else t - last_fix)
+              intent is not None and intent.customReserved19.fault, None if last_fix is None else t - last_fix,
+              0. if p is None else float(getattr(p, 'residual', 0.)))
 
 
 def summarize(replay: Replay, doc: dict, opts: Options, departure: float = DEPARTURE_S, until: float = UNTIL_S) -> dict:
@@ -563,9 +633,14 @@ def summarize(replay: Replay, doc: dict, opts: Options, departure: float = DEPAR
   maneuvers = derive(parsed)
   ticks, ref = replay.ticks, replay.ref
   gaps = np.diff([r.t for r in ref]) if len(ref) > 1 else np.array([0.])
+  along = along_errors(ticks, ref, until)
+  truths = turn_truths(maneuvers, ref, replay.odo)
   result = {
     'doc': parsed.id, 'fused': opts.fused, 'drop': opts.drop, 'ticks': len(ticks),
-    'along_error_all': percentiles([e for _, _, e in along_errors(ticks, ref, until)]),
+    'along_error_all': percentiles([e for _, _, e in along]),  # the stage 2 metric, unchanged (2 decimals)
+    'along_error_all_4dp': percentiles([e for _, _, e in along], ALONG_DIGITS),  # the same, to 4 decimals
+    'along_error_outside_turns': percentiles(along_outside_turns(along, truths), ALONG_DIGITS),
+    'along_turn_windows': turn_windows(along, ticks, truths, until),
     'crossing': crossing(ticks, ref, replay.odo, maneuvers, until),
     'requests': requests(ticks),
     'off_route_first_t': next((round(k.t, 2) for k in ticks if k.off_route), None),
@@ -585,16 +660,26 @@ def report(result: dict, out=None) -> None:
   mode = 'fused (gps_fuser in process)' if result['fused'] else 'raw gpsLocationExternal only'
   print(f"R3 follower, {mode}, doc {result['doc']}, {result['ticks']} ticks" + (f", GPS dropped {result['drop']}" if result['drop'] else ''),
         file=out)
-  print(f"  along-route error vs raw fixes, all ticks before {UNTIL_S:.0f} s: {result['along_error_all']}", file=out)
+  print(f"  along-route error vs raw fixes, all ticks before {UNTIL_S:.0f} s (old metric): {result['along_error_all']}", file=out)
+  print(f"    the same to {ALONG_DIGITS} decimals: {result['along_error_all_4dp']}", file=out)
+  window = f"{CORNER_BEFORE_M:.0f} m before to {CORNER_AFTER_M:.0f} m past each turn vertex by the true d"
+  print(f"  along-route error outside the turn corners, {window} (new metric): {result['along_error_outside_turns']}", file=out)
+  for row in result['along_turn_windows']:
+    approach = f"approach part, navd d - odometry d {row['approach_vs_odometry']}"
+    print(f"    left out, step {row['step']} turn {row['side']}: along error {row['excluded']}; {approach}", file=out)
   for row in result['crossing']['maneuvers']:
     worst = f"worst in the last {TRUTH_ODO_M:.0f} m {row['worst_last_30m']}"
     print(f"  step {row['step']} {row['kind']} {row['side']}: last {APPROACH_M:.0f} m {row['error']}, {worst}, s jump {row['s_jump']}",
           file=out)
-  print(f"  crossing error pooled {result['crossing']['pooled']}", file=out)
+    print(f"    on the estimate s + residual (information): {row['error_estimate']}, residual max {row['residual_max']}", file=out)
+  print(f"  crossing error pooled {result['crossing']['pooled']}; on the estimate {result['crossing']['pooled_estimate']}", file=out)
   for row in result['window_centres']:
-    print(f"  window centre step {row['step']} {row['kind']} {row['side']}: " +
-          (f"s_std {row['s_std']} m at {row['centre_m']} m (t {row['t']}), gate would skip: {row['gate_would_skip']}"
-           if row['reached'] else 'not reached'), file=out)
+    if row['reached']:
+      published = f"s_std {row['s_std']} m at {row['centre_m']} m (t {row['t']}), gate would skip: {row['gate_would_skip']}"
+      estimate = f"estimate std {row['est_std']}, would skip: {row['gate_would_skip_estimate']}"
+      print(f"  window centre step {row['step']} {row['kind']} {row['side']}: {published}; {estimate}", file=out)
+    else:
+      print(f"  window centre step {row['step']} {row['kind']} {row['side']}: not reached", file=out)
   print(f"  requests {result['requests']}; off route first at {result['off_route_first_t']}; gps states {result['gps_states']}",
         file=out)
   print(f"  timing {result['timing']}", file=out)

@@ -10,8 +10,11 @@ from openpilot.common.params import ParamKeyFlag, ParamKeyType, Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.sunnylink.athena.params_guard import BLOCKED_PARAMS, is_local_param
 from openpilot.sunnypilot.system.ble.rpc import Rpc
+from openpilot.system.manager.process_config import managed_processes
+from openpilot.turnpilot.desire import TurnPilotDesireHelper
 from openpilot.turnpilot.intent import NO_CAP, TP_INTENT
 from openpilot.turnpilot.nav import lanes, tuning
+from openpilot.turnpilot.tests.test_desire import FakeReader
 from opendbc.car.toyota.values import CAR
 
 Intent = custom.CustomReserved19
@@ -69,7 +72,8 @@ KEYS = {
   'TurnPilotRoute': ROUTE,
   'TurnPilotNavStatus': {'v': 1, 'route': {'id': 'r-42'}, 'state': 'active'},
   'TurnPilotPhone': PHONE,
-  'TurnPilotModelStatus': {'layout': 'stock', 'q': 132, 'big': False, 'clear_seq_applied': 0, 'clear_ok': True, 'local_finish': False},
+  'TurnPilotModelStatus': {'layout': 'stock', 'q': 132, 'big': False, 'clear_seq_applied': 0, 'clear_ok': True, 'local_finish': False,
+                           'clear_seq_baseline': 0},
   'TurnPilotNavMigrated': True,
 }
 
@@ -177,7 +181,8 @@ class TestParams(OpenpilotTestCase):
 
   def test_ble_reachable(self):
     for key in KEYS:
-      self.assertNotIn(key, BLOCKED_PARAMS)
+      # navd is TurnPilotNavStatus's only writer: remote writes are blocked, reads stay allowed (test_ble_params_set)
+      self.assertEqual(key in BLOCKED_PARAMS, key == 'TurnPilotNavStatus', key)
       self.assertFalse(is_local_param(key))
 
   def test_ble_params_set(self):
@@ -199,6 +204,32 @@ class TestParams(OpenpilotTestCase):
     params.put('TurnPilotNavStatus', KEYS['TurnPilotNavStatus'], block=True)
     got = call(9, 'params.get', {'keys': ['TurnPilotNavStatus', *phone_writes]})
     self.assertEqual(got['values'], {'TurnPilotNavStatus': KEYS['TurnPilotNavStatus'], **phone_writes})
+
+  def test_model_status_sample_matches_the_writer(self):
+    """The sample above carries every key the desire helper writes to TurnPilotModelStatus."""
+    self.assertEqual(set(KEYS['TurnPilotModelStatus']), set(TurnPilotDesireHelper(reader=FakeReader()).status))
+
+
+class TestProcesses(OpenpilotTestCase):
+  def test_mapsd_runs_only_with_a_destination(self):
+    """DRV-4: NavigationEnabled defaults on, so mapsd is gated on what the mici nav panel shows on (ui_state
+    nav_destination_set: NavDestination is set). A drive with no route or destination runs stock's process set."""
+    mapsd = managed_processes['mapsd']
+    self.assertEqual(mapsd.module, 'openpilot.selfdrive.navigation.mapsd')
+    params = Params()
+    tp_route, athena = {'tpRouteId': 'r-42'}, {'latitude': 32.75, 'longitude': -117.19}
+    for started, enabled, destination, runs in ((True, True, None, False),  # NavigationEnabled on, no route: stock
+                                                (True, True, tp_route, True),  # a TurnPilot route (link mirrors its id)
+                                                (True, True, athena, True),  # a comma connect destination
+                                                (False, True, tp_route, False),  # offroad
+                                                (True, False, tp_route, False)):  # NavigationEnabled off
+      with self.subTest(started=started, enabled=enabled, destination=destination):
+        params.put_bool('NavigationEnabled', enabled, block=True)
+        if destination is None:
+          params.remove('NavDestination')
+        else:
+          params.put('NavDestination', destination, block=True)
+        self.assertEqual(mapsd.should_run(started, params, None), runs)
 
 
 def wheel_angle_deg(radius: float) -> float:

@@ -53,6 +53,7 @@ REMOTE_ROOT = '/data/openpilot'
 REMOTE_PYTHON = '/usr/local/venv/bin/python'  # AGNOS's venv (unverified on Kellen's device: --remote-python overrides it)
 GZ_MODES = ('auto', 'always', 'never')
 ENDED_STATES = ('idle', 'ended', 'arrived', 'rejected')
+HOLDING_STATES = ('pending', 'held', 'active', 'rerouting', 'replace_pending', 'suspended', 'arrived')  # the car holds route.id
 
 # Runs on the car under its own Params: {"put": {key: value}, "get": [key]} on stdin, {"values": {key: value}} on stdout.
 REMOTE_SCRIPT = """\
@@ -364,7 +365,10 @@ class Phone:
     self.link, self.router, self.clock, self.sleep = link, router, clock, sleep
     self.out = out if out is not None else sys.stdout
     self.seq = 0
-    self.answered: set[tuple[str, int]] = set()  # (boot, request seq) this phone has answered or given up on
+    # (request seq, since_ms) this phone has answered or given up on. Not the boot: a restarted navd reopens its open request
+    # with the same seq and since_ms under a new boot, and one answer is enough (CONTRACT.md, restarts)
+    self.answered: set[tuple[int, int]] = set()
+    self.trip: tuple[float, float] | None = None  # the destination of the last trip this phone sent
 
   def say(self, text: str) -> None:
     print(text, file=self.out, flush=True)
@@ -390,13 +394,16 @@ class Phone:
     return status
 
   def send(self, doc: dict, wait: float = TAKE_WAIT_S, gz: str = 'auto') -> dict | None:
-    """Send one document and wait for status to show it. Returns the confirming status (None with wait 0)."""
-    sent = wrap(doc, gz)
+    """Send one document and wait for status to show it. Returns the confirming status (None with wait 0). A new trip names
+    the route the car holds as its parent (handshake rule 5)."""
+    before = self.status()
+    sent = wrap(self._with_parent(doc, before), gz)
     local = parse(sent)
     if isinstance(local, Reject):
       self.say(f'warning: the car will reject this document: {local.cause} ({local.detail})')
     expected = doc_id(sent, local)
-    before = self.status()
+    if isinstance(local, RouteDoc) or (isinstance(local, Control) and local.destination is not None):
+      self.trip = local.destination.lat, local.destination.lon
     self.link.put({PHONE_KEY: self.hello(), 'NavigationEnabled': True, ROUTE_KEY: sent})
     if wait <= 0:
       return None
@@ -413,6 +420,34 @@ class Phone:
       drives = status.get('exec_providers')
       self.say(f'held: the car parsed {expected} but will not drive it (provider {route.get("provider")}); it drives {drives}')
     return status
+
+  def _holding(self, status: dict | None) -> str | None:
+    """The id of the route the car holds: status's, else, while status shows a refused document for 10 s, the id
+    NavDestination mirrors."""
+    route = (status or {}).get('route') or {}
+    if route.get('state') in HOLDING_STATES and isinstance(route.get('id'), str):
+      return route['id']
+    if route.get('state') == 'rejected':
+      mirrored = self.link.get([DESTINATION_KEY])[DESTINATION_KEY]
+      if isinstance(mirrored, dict) and isinstance(mirrored.get('tpRouteId'), str):
+        return mirrored['tpRouteId']
+    return None
+
+  def _with_parent(self, doc: dict, status: dict | None) -> dict:
+    """Handshake rule 5 (NAV-10): onroad, the car replaces the route it holds only with a document naming that route as
+    parent, and it reads the param at 2 Hz, so a cancel followed at once by a new trip may never be read. A new trip (a route
+    or bare destination without answers or parent) therefore names the route the car holds. A reroute answer names its parent
+    in answer(). A gz document cannot take one: its content is opaque here, so the phone says so."""
+    if not isinstance(doc, dict) or doc.get('v') != 1 or doc.get('cancel') is not None or 'answers' in doc or 'parent' in doc:
+      return doc
+    holding = self._holding(status)
+    if holding is None:
+      return doc
+    if 'gz' in doc:
+      if (status or {}).get('onroad'):
+        self.say(f'warning: a gz document carries no parent: the car keeps {holding} while it drives; send it unwrapped')
+      return doc
+    return doc if doc.get('id') == holding else {**doc, 'parent': holding}
 
   def cancel(self, route_id: str | None = None, wait: float = TAKE_WAIT_S) -> dict | None:
     status = self.status()
@@ -442,8 +477,9 @@ class Phone:
 
   # Requests
 
-  def destination(self, to: tuple[float, float] | None) -> tuple[float, float] | None:
-    """Where the trip goes: --to, else the document the car holds, else an athena NavDestination."""
+  def destination(self, to: tuple[float, float] | None, reroute: bool = False) -> tuple[float, float] | None:
+    """Where the trip goes: --to, else the document in the route param, else an athena NavDestination, else, for a reroute,
+    the last trip this phone sent (the car removes a refused document while it keeps no route, NAV-5)."""
     if to is not None:
       return to
     values = self.link.get([ROUTE_KEY, DESTINATION_KEY])
@@ -455,30 +491,30 @@ class Phone:
     athena = values[DESTINATION_KEY]
     if isinstance(athena, dict) and isinstance(athena.get('latitude'), (int, float)) and isinstance(athena.get('longitude'), (int, float)):
       return athena['latitude'], athena['longitude']
-    return None
+    return self.trip if reroute else None
 
   def answer(self, status: dict, to: tuple[float, float] | None = None, wait: float = TAKE_WAIT_S) -> dict | None:
     """Answer the open request in status with a Valhalla route from the car's pose (plan 3.6), once per request."""
     request = status.get('request') or {}
-    key = (status.get('boot'), request.get('seq'))
+    key = (request.get('seq'), request.get('since_ms'))
     if not request or key in self.answered:
       return None
     self.answered.add(key)
     pose, kind = request.get('pose'), request.get('kind')
     if self.router is None:
-      raise PhoneError(f'the car asked for a {kind} (request {key[1]}) and this phone has no router: pass --region')
+      raise PhoneError(f'the car asked for a {kind} (request {key[0]}) and this phone has no router: pass --region')
     if not isinstance(pose, dict):
-      raise PhoneError(f'the car asked for a {kind} (request {key[1]}) without a pose (no GPS fix): cannot route')
-    destination = self.destination(to)
+      raise PhoneError(f'the car asked for a {kind} (request {key[0]}) without a pose (no GPS fix): cannot route')
+    destination = self.destination(to, kind == 'reroute')
     if destination is None:
-      raise PhoneError(f'the car asked for a {kind} (request {key[1]}) and no destination is known: pass --to')
+      raise PhoneError(f'the car asked for a {kind} (request {key[0]}) and no destination is known: pass --to')
     moving = pose.get('bearing') is not None and (pose.get('speed') or 0.) >= HEADING_SPEED_MIN
     avoid = request.get('avoid')
     exclude = ((avoid['lat'], avoid['lon']),) if isinstance(avoid, dict) else ()
     parent = (status.get('route') or {}).get('id') if kind == 'reroute' else None
     doc = valhalla_doc(self.router, (pose['lat'], pose['lon']), pose['bearing'] if moving else None, destination, exclude=exclude,
                        answers=request['seq'], parent=parent)
-    self.say(f'answering request {key[1]} ({kind}, {request.get("reason")}) with {doc["id"]}')
+    self.say(f'answering request {key[0]} ({kind}, {request.get("reason")}) with {doc["id"]}')
     return self.send(doc, wait)
 
   def watch(self, to: tuple[float, float] | None = None, polls: int | None = None) -> None:
@@ -574,7 +610,7 @@ def parser() -> argparse.ArgumentParser:
   return p
 
 
-def build_route(args) -> dict:
+def build_route(args, wrapped: bool = True) -> dict:
   if args.source == 'fixture':
     if not args.path:
       raise PhoneError('route --from fixture needs a file')
@@ -586,7 +622,7 @@ def build_route(args) -> dict:
     lat, lon, heading = args.origin
     doc = valhalla_doc(ValhallaRouter(args.region), (lat, lon), heading, args.to[:2], args.to[2], route_id=args.id,
                        parent=args.parent, answers=args.answers)
-  return wrap(doc, args.gz)
+  return wrap(doc, args.gz) if wrapped else doc
 
 
 def report(phone: Phone, status: dict | None) -> None:
@@ -610,7 +646,7 @@ def run(args) -> int:
       doc = json.loads(sys.stdin.read() if args.doc == '-' else Path(args.doc).read_text())
       report(phone, phone.send(doc, args.wait, args.gz))
     elif args.command == 'route':
-      report(phone, phone.send(build_route(args), args.wait, 'never'))
+      report(phone, phone.send(build_route(args, wrapped=False), args.wait, args.gz))  # send() names the parent, then wraps
     elif args.command == 'cancel':
       report(phone, phone.cancel(args.id, args.wait))
     elif args.command == 'status':

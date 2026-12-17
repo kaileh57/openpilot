@@ -35,7 +35,8 @@ allowance. Each bend the prediction passes since the last correction (CORNER_DRI
 the next fix, which also weighs more after it. The published s_std carries
 that bend term in proportion to the time since the last correction over 2 s, so a bend cannot spike s_std for the frame
 before the next fix but shows in full in dead reckoning. While a correction is being slewed in, s_std includes what is
-left of it.
+left of it, and Progress.residual gives it: the tracker puts the car at s + residual, and a turn just after a turn is placed
+from there, with s_std less |residual| (P-1).
 
 Off route (plan 3.6): trusted fixes more than 30 m from the route window for 3 s, or less than 30 m of progress over 60 m
 of travel. Until a fix first lies within 30 m of the route, the reach is parse()'s near-the-car rule instead
@@ -94,10 +95,14 @@ class Progress:
   s_std: float  # m; inf before the first fix when the start is unknown
   lateral: float | None  # m right of the route window at the newest trusted fix under 2 s old; None without one. Past
                          # the window's ends it is the distance to the nearer end.
-  heading_err: float | None  # deg, that fix's bearing minus the route's, right positive; None without one or under 3 m/s
+  heading_err: float | None  # deg, that fix's bearing minus the route's, right positive; None without one, or under 3 m/s
+                             # unless the bearing is good to 5 deg from 1 m/s (the fuser's gyro-held heading, EX-11)
   gps_state: str  # OK: a trusted fix in the last 2 s; else DEAD_RECKONING, or LOST 480 m or 120 s after the last correction
   trusted: bool  # a trusted fix corrected s in the last 2 s: navInstruction.valid
   off_route: str | None = None  # LATERAL or NO_PROGRESS once the car has left the route (latched); None on it
+  # m of a corner's correction still being slewed into s: the tracker puts the car at s + residual, with std s_std less
+  # |residual|. s itself stays continuous (K1), and s_std, the error of s, includes the residual (P-1)
+  residual: float = 0.
 
 
 @dataclass(frozen=True)
@@ -235,13 +240,16 @@ class Position:
     """A turn lies within CORNER_REACH ahead of s: the car may be swinging toward it."""
     return self._turned(s + CORNER_REACH) - self._turned(s) >= TURN
 
+  def _bearing_ok(self, fix: Fix) -> bool:
+    """The fix's bearing is the car's heading: at 3 m/s or more, or from 1 m/s when it is good to 5 deg (the fuser's
+    gyro-held heading). Slower, or a raw receiver's bearing at walking pace, says nothing about where the car points."""
+    return self.v >= HEADING_SPEED_MIN or (self.v >= SWING_SPEED_MIN and fix.bearing_accuracy <= SWING_BEARING_ACCURACY)
+
   def _correct(self, fix: Fix, t: float) -> None:
     self.fix = fix
     z, self.lateral, tangent = self._project(fix)
     phi = _wrap(fix.bearing - tangent)
-    self.heading_err = phi if self.v >= HEADING_SPEED_MIN else None
-    slow_ok = self.v >= SWING_SPEED_MIN and fix.bearing_accuracy <= SWING_BEARING_ACCURACY
-    self.swing_phi = phi if self.heading_err is not None or slow_ok else None
+    self.heading_err = self.swing_phi = phi if self._bearing_ok(fix) else None
     reach = OFF_ROUTE_LATERAL if self.joined else max(NEAR_CAR_MIN, NEAR_CAR_SECONDS * self.v)
     if abs(self.lateral) > reach:
       if self.far_since is None:
@@ -341,5 +349,5 @@ class Position:
     ramp = min(max(t - self.corrected_t, 0.) / FIX_TIMEOUT, 1.)
     s_std = math.sqrt(self.var) + ramp * self.bend + abs(self.catchup)
     return Progress(s=self.s, s_std=s_std, lateral=self.lateral if fresh else None,
-                    heading_err=self.heading_err if fresh and self.v >= HEADING_SPEED_MIN else None, gps_state=gps_state,
-                    trusted=t - self.corrected_recv <= FIX_TIMEOUT, off_route=self.off_route)
+                    heading_err=self.heading_err if fresh and self._bearing_ok(self.fix) else None, gps_state=gps_state,
+                    trusted=t - self.corrected_recv <= FIX_TIMEOUT, off_route=self.off_route, residual=self.catchup)

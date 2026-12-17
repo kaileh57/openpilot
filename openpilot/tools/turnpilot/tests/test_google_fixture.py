@@ -4,10 +4,12 @@ import contextlib
 import datetime
 import io
 import json
+import os
 import re
 import socket
 import subprocess
 import tempfile
+import threading
 import traceback
 import unittest
 import urllib.error
@@ -108,7 +110,7 @@ class TestGuards(GoogleFixtureCase):
   def test_google_fixture_needs_confirm(self):
     self.assertRefused('fetch', 'demo_main', cause='without --confirm demo_main')
     self.assertRefused('fetch', 'demo_main', '--confirm', 'demo_mian', cause='does not match')
-    self.assertFalse((self.dir / gf.LEDGER).exists())
+    self.assertEqual(list(self.dir.iterdir()), [])  # refused before the ledger lock: nothing written, not even the lock
 
     self.write_fixture('demo_main', gf.now() + datetime.timedelta(days=1))
     self.assertRefused('fetch', 'demo_main', '--confirm', 'demo_main', cause='has not expired')
@@ -226,6 +228,127 @@ class TestKey(GoogleFixtureCase):
     self.assertEqual((record['doc'], record['error']), (None, 'fallbackInfo'))  # the paid response is kept, never used
     with self.assertRaisesRegex(gf.ConvertError, 'downgraded'):
       gf.convert_saved(self.dir / 'demo_main.json')
+
+
+class TestConcurrency(GoogleFixtureCase):
+  """NAV-11: two fetches at once (two shells, or a script that loops). The ledger lock is held from the fixture and ledger
+  checks until a fetch has written its ledger entries and its fixture, so a second fetch reads the ledger only after the
+  first: the cap holds, no ledger entry is lost, a name is fetched once, and a refusal still comes before the Keychain."""
+
+  def setUp(self):
+    super().setUp()
+    self.results: dict[str, object] = {}
+    self.threads: list[threading.Thread] = []
+    self.release = threading.Event()
+    self.addCleanup(self.join)
+
+  def join(self) -> None:
+    self.release.set()  # never leave a parked fetch behind a failed assertion
+    for thread in self.threads:
+      thread.join(10)
+      self.assertFalse(thread.is_alive(), thread.name)
+
+  def start(self, label: str, name: str) -> threading.Thread:
+    def run() -> None:
+      try:
+        self.results[label] = gf.fetch(name, name, self.dir, out=io.StringIO())
+      except Exception as e:
+        self.results[label] = e
+    thread = threading.Thread(target=run, name=label)
+    self.threads.append(thread)
+    thread.start()
+    return thread
+
+  def park_first(self, answer):
+    """A side effect that runs `answer`, but parks the first call until self.release. Returns (side effect, parked, callers)."""
+    parked, callers = threading.Event(), []
+    def call(*args, **kwargs):
+      callers.append(threading.current_thread().name)
+      if len(callers) == 1:
+        parked.set()
+        self.release.wait(10)
+      return answer(*args, **kwargs)
+    return call, parked, callers
+
+  def ledger(self) -> list[tuple[str, str]]:
+    return [(e['name'], e['status']) for e in json.loads((self.dir / gf.LEDGER).read_text())['requests']]
+
+  def assert_no_temp_files(self) -> None:
+    self.assertEqual([p.name for p in self.dir.iterdir() if p.name.endswith('.tmp')], [])
+
+  def test_cap_holds(self):
+    self.write_ledger(2)
+    self.post.side_effect = FakePost()
+    self.security.side_effect, parked, readers = self.park_first(keychain())
+    a = self.start('a', 'race_a')
+    self.assertTrue(parked.wait(5))  # a passed every guard and waits on the Keychain (a prompt can take seconds)
+    b = self.start('b', 'race_b')
+    b.join(0.5)
+    self.assertEqual(readers, ['a'])  # b waits on the ledger lock, before the Keychain
+    self.release.set()
+    a.join(10)
+    b.join(10)
+    self.assertEqual(self.results['a']['name'], 'race_a')
+    self.assertIsInstance(self.results['b'], gf.Refused)
+    self.assertIn('already holds 3 of 3 requests', str(self.results['b']))
+    self.assertEqual((readers, self.post.call_count), (['a'], 1))  # the refusal still came before the Keychain
+    self.assertEqual(self.ledger(), [('old0', 'ok'), ('old1', 'ok'), ('race_a', 'ok')])
+    self.assert_no_temp_files()
+
+  def test_no_ledger_entry_lost(self):
+    self.write_ledger(1)
+    self.security.side_effect = keychain()
+    self.post.side_effect, parked, senders = self.park_first(FakePost())
+    a = self.start('a', 'race_a')
+    self.assertTrue(parked.wait(5))  # a's request is out, its ledger entry 'sending'
+    b = self.start('b', 'race_b')
+    b.join(0.5)
+    self.release.set()
+    a.join(10)
+    b.join(10)
+    self.assertEqual((self.results['a']['name'], self.results['b']['name']), ('race_a', 'race_b'))
+    self.assertEqual(senders, ['a', 'b'])
+    self.assertEqual(self.ledger(), [('old0', 'ok'), ('race_a', 'ok'), ('race_b', 'ok')])
+    self.assert_no_temp_files()
+
+  def test_same_name_fetched_once(self):
+    self.post.side_effect = FakePost()
+    self.security.side_effect, parked, readers = self.park_first(keychain())
+    self.start('a', 'demo_main')
+    self.assertTrue(parked.wait(5))
+    self.start('b', 'demo_main')
+    self.join()
+    self.assertEqual(self.results['a']['name'], 'demo_main')
+    self.assertIsInstance(self.results['b'], gf.Refused)
+    self.assertIn('has not expired', str(self.results['b']))
+    self.assertEqual((readers, self.post.call_count), (['a'], 1))
+    self.assertEqual(self.ledger(), [('demo_main', 'ok')])
+
+  def test_writers_never_share_a_temp_file(self):
+    path = self.dir / gf.LEDGER
+    both_written = threading.Barrier(2, timeout=5)
+    real_replace = os.replace
+    errors = []
+
+    def replace(src, dst):
+      both_written.wait()  # each writer has written its temp file before either renames it
+      real_replace(src, dst)
+
+    def write(i: int) -> None:
+      try:
+        gf.write_json(path, {'requests': [{'name': f'w{i}'}]})
+      except Exception as e:
+        errors.append(e)
+
+    with mock.patch.object(gf.os, 'replace', replace):
+      threads = [threading.Thread(target=write, args=(i,)) for i in range(2)]
+      for thread in threads:
+        thread.start()
+      for thread in threads:
+        thread.join(10)
+    self.assertEqual(errors, [])
+    self.assertIn(json.loads(path.read_text())['requests'][0]['name'], ('w0', 'w1'))
+    self.assert_no_temp_files()
 
 
 class FakeReply:

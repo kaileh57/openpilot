@@ -20,6 +20,7 @@ BLOCKED_PARAMS = {
   "HasAcceptedTermsSP",
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
+  "TurnPilotNavStatus",    # TurnPilot: navd is its only writer; a restarted navd reads it back. Reads stay allowed.
 }
 
 

@@ -28,6 +28,8 @@ PLAN_HORIZON_S = 3.  # the plan radius reads curvature over this much plan time 
 PLAN_MIN_SPEED = 1.  # m/s: slower plan points give no curvature
 MAX_PREDICT_S = 120.  # the skip simulation never runs longer than this
 MIN_PLAN_RADIUS = 5.  # m: about the Prius's turning circle at full lock; a tighter plan radius is noise
+HOLD_TOL = 0.05  # m/s: the approach hold's resolution (EX-3)
+HOLD_BUDGET = 8  # predictions per tick for the approach hold at most
 
 
 def _interp(x: float, xp: list[float], fp: list[float]) -> float:
@@ -79,25 +81,127 @@ def command(d: float, v_turn: float, approach: Approach, d_ti: float) -> float:
   return max(v_turn - approach.command_floor_mps, approach_cap(d, v_turn, approach, d_ti) - approach.command_offset_mps)
 
 
-def turn_in_speed(v_ego: float, a_ego: float, a_target_prev: float, d: float, v_turn: float, v_set: float,
-                  approach: Approach, d_ti: float, dt: float = DT) -> float:
-  """Speed at turn-in (d_ti before the vertex) predicted by integrating the stock cruise law from now.
+def corner_command(d: float, v_turn: float, v_after: float, approach: Approach, d_ti: float) -> float:
+  """v_cmd(d) of a turn whose corner speed is v_turn up to turn-in and v_after from there (EX-7: the plan has shown the
+  whole corner, wider than the route's). Past turn-in the raise climbs the approach curve's mirror image, sqrt(v_turn^2 +
+  2 decel (d_ti - d)) - offset, rather than stepping to v_after - floor: at most there, the car carries no more speed over
+  v_turn than it can shed at a_cruise_min (1.5 m/s^2) within two-thirds of the way it has come since turn-in, so a later,
+  tighter reading of the corner still finds it near v_turn (at the vertex 5 m on: v_turn 1.84 -> 2.66 m/s at most)."""
+  cmd = command(d, v_turn, approach, d_ti)
+  if d >= d_ti or v_after <= v_turn:
+    return cmd
+  rise = math.sqrt(v_turn ** 2 + 2. * approach.decel_mps2 * (d_ti - d)) - approach.command_offset_mps
+  return max(cmd, min(command(d, v_after, approach, d_ti), rise))
 
-  The cruise target is min(v_set, v_cmd(d)). While v_cmd binds the clip is the profile's a_cruise_min (U14), otherwise
-  the stock -0.5. The jerk window carries a_target_prev, and the achieved accel follows the target with a first-order
-  actuator lag. a_ego is the car's achieved accel; a_target_prev seeds both the cruise law's previous output and the
-  planner's previous target, which the planner does not publish separately."""
+
+@dataclass(frozen=True)
+class Cap:
+  """One turn NavSpeed caps on (plan 5.8): d m to its vertex now, the corner speed v_cmd uses up to turn-in, and the one
+  it rises toward from turn-in (corner_command: the plan's whole wide corner, EX-7; else the same)."""
+  d: float
+  v_turn: float
+  v_after: float
+
+
+def predict(v_ego: float, a_ego: float, a_target_prev: float, caps: list[Cap], k: int, v_set: float, hold: float,
+            approach: Approach, d_ti: float, dt: float = DT) -> float:
+  """Speed when caps[k] reaches turn-in (d_ti before its vertex), integrating the stock cruise law from now under exactly
+  what NavSpeed is sent: min(hold, the lowest v_cmd(d) of the caps), each cap released release_past_vertex_m past its
+  vertex. The cruise target is that command, at most v_set. While it binds (command <= v_set) the clip is the profile's
+  a_cruise_min (U14), otherwise the stock -0.5. The jerk window carries a_target_prev, and the achieved accel follows the
+  target with a first-order actuator lag. a_ego is the car's achieved accel; a_target_prev seeds both the cruise law's
+  previous output and the planner's previous target, which the planner does not publish separately. A car at a standstill
+  moves off when the law pulls it (EX-3: the prediction no longer stops at v = 0); it stays put only while nothing does."""
+  ds = [c.d for c in caps]
+  before = [c.v_turn for c in caps]
+  after = [c.v_after for c in caps]
+  n, release = len(caps), -approach.release_past_vertex_m
+  floor, offset, two_decel = approach.command_floor_mps, approach.command_offset_mps, 2. * approach.decel_mps2
+  a_bind, lag = approach.a_cruise_min_mps2, dt / approach.lag_s
   v, a, a_cruise, a_target = max(v_ego, 0.), a_ego, a_target_prev, a_target_prev
   for _ in range(int(MAX_PREDICT_S / dt)):
-    if d <= d_ti or v <= 0.:
+    if ds[k] <= d_ti:
       break
-    v_cmd = command(d, v_turn, approach, d_ti)
-    a_min = approach.a_cruise_min_mps2 if v_cmd <= v_set else A_CRUISE_MIN
+    v_cmd = hold
+    for i in range(n):
+      d = ds[i]
+      if d > release:
+        vt = before[i]
+        c = max(vt - floor, math.sqrt(vt * vt + two_decel * max(d - d_ti, 0.)) - offset)  # corner_command(), inlined
+        if d < d_ti and after[i] > vt:
+          c = max(c, min(after[i] - floor, math.sqrt(vt * vt + two_decel * (d_ti - d)) - offset))
+        if c < v_cmd:
+          v_cmd = c
+    a_min = a_bind if v_cmd <= v_set else A_CRUISE_MIN
     a_cruise = a_target = get_cruise_accel(min(v_cmd, v_set), v, a_cruise, a_target, dt, a_min)
-    a += (a_target - a) * dt / approach.lag_s
+    a += (a_target - a) * lag
     v = max(v + a * dt, 0.)
-    d -= v * dt
+    if v <= 0. and a <= 0. and a_target <= 0.:
+      break  # stopped, and nothing pulls the car on
+    step = v * dt
+    for i in range(n):
+      ds[i] -= step
   return v
+
+
+def turn_in_speed(v_ego: float, a_ego: float, a_target_prev: float, d: float, v_turn: float, v_set: float,
+                  approach: Approach, d_ti: float, dt: float = DT) -> float:
+  """predict() for one turn under its own v_cmd(d): the speed at turn-in under the shipped approach law."""
+  return predict(v_ego, a_ego, a_target_prev, [Cap(d, v_turn, v_turn)], 0, v_set, math.inf, approach, d_ti, dt)
+
+
+def approach_hold(v_ego: float, a_ego: float, a_target_prev: float, caps: list[Cap], k: int, aim: float, v_set: float,
+                  approach: Approach, d_ti: float, h_prev: float = math.inf, budget: int = HOLD_BUDGET) -> float:
+  """EX-3: the highest constant hold H on NavSpeed's command, min(H, the caps' v_cmd), under which predict() reaches caps[k]'s
+  turn-in at no more than aim. A car below caps[k]'s curve, after a stop or a slow start near the turn or behind the last
+  turn's cap, would otherwise be pulled up toward v_cmd(d) at up to ACCEL_MAX and reach the turn too fast to shed it; held
+  at H it is pulled no faster than it can still slow. math.inf (no hold) for a car on or above that curve, which gets plan
+  5.8's approach unchanged; when the caps' own law already meets aim; and when no hold down to the turn's command floor
+  does (the skip test then decides). A hold that met aim last tick meets it again from where it led (receding horizon), so
+  h_prev warm-starts the search and the hold only rises. At most `budget` predictions; the best hold found so far stands
+  when they run out, and the next tick goes on from there."""
+  hi = command(caps[k].d, caps[k].v_turn, approach, d_ti)  # no caps[k] command ahead is higher: H >= hi is no hold
+  if v_ego >= hi:
+    return math.inf
+
+  def ok(h: float) -> bool:
+    return predict(v_ego, a_ego, a_target_prev, caps, k, v_set, h, approach, d_ti) <= aim
+
+  if ok(math.inf):
+    return math.inf
+  floor = caps[k].v_turn - approach.command_floor_mps
+  budget -= 1
+  if floor < h_prev < hi:
+    budget -= 1
+    if ok(h_prev):
+      lo = h_prev
+    else:
+      hi = h_prev
+      lo = None
+  else:
+    lo = None
+  if lo is None:
+    budget -= 1
+    if not ok(floor):
+      return math.inf
+    lo = floor
+  step = 2. * HOLD_TOL
+  while budget > 0 and lo + step < hi:  # gallop up from the last hold: it moves little from tick to tick
+    budget -= 1
+    if ok(lo + step):
+      lo += step
+      step *= 2.
+    else:
+      hi = lo + step
+      break
+  while budget > 0 and hi - lo > HOLD_TOL:
+    budget -= 1
+    mid = 0.5 * (lo + hi)
+    if ok(mid):
+      lo = mid
+    else:
+      hi = mid
+  return lo
 
 
 def braked_speed(v_ego: float, d: float, approach: Approach, d_ti: float) -> float:
@@ -130,3 +234,23 @@ def plan_radius(model_v2, side: float, min_turn_deg: float) -> float | None:
     return None
   kappa = plan_curvature(model_v2, side)
   return max(1. / kappa, MIN_PLAN_RADIUS) if kappa > 0. else None
+
+
+def plan_corner(model_v2, side: float, min_turn_deg: float, angle_deg: float, margin_deg: float) -> tuple[float, bool] | None:
+  """plan_radius, and whether the plan shows the whole corner (EX-7): its heading toward `side` reaches angle_deg less
+  margin_deg anywhere in the plan, the plan's full length and not only PLAN_HORIZON_S. A first reading taken while a
+  clothoid entry is only partly in view is wider than the corner, so only a complete one may raise the corner speed. When
+  complete, the radius is the tightest of plan_radius and the plan's curvature over the corner up to that point, so it is
+  the corner's own. None when plan_radius is None."""
+  radius = plan_radius(model_v2, side, min_turn_deg)
+  if radius is None:
+    return None
+  heading = np.degrees(side * np.asarray(model_v2.orientation.z, dtype=float))
+  rate = np.asarray(model_v2.orientationRate.z, dtype=float)
+  vx = np.asarray(model_v2.velocity.x, dtype=float)
+  reached = np.flatnonzero(heading >= angle_deg - margin_deg)
+  if not len(reached) or not (len(heading) == len(rate) == len(vx)):
+    return radius, False
+  ok = (np.arange(len(vx)) <= reached[0]) & (vx > PLAN_MIN_SPEED)
+  kappa = float(np.max(side * rate[ok] / vx[ok])) if ok.any() else 0.
+  return (min(radius, max(1. / kappa, MIN_PLAN_RADIUS)) if kappa > 0. else radius), True

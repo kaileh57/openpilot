@@ -5,9 +5,10 @@ import numpy as np
 
 from openpilot.cereal import log
 from openpilot.selfdrive.modeld.constants import ModelConstants
-from openpilot.turnpilot.nav.lanes import (KEEP, LANE_COUNT, LANE_NOT_REACHED, LEFT, NO_EDGE, NO_LANE, NO_LANE_DATA, RIGHT, TURN, VIA_MODEL,
-                                           VIA_ROUTE, Allowed, AnchorThresholds, Blocked, RouteLanes, anchor, curb_side, lane_bounds,
-                                           lane_deadline, lane_index, lane_need, lane_ok, lane_request_start, lane_skip)
+from openpilot.turnpilot.nav.lanes import (KEEP, LANE_COUNT, LANE_NOT_REACHED, LEFT, NO_EDGE, NO_LANE, NO_LANE_DATA, RIGHT, TURN, UNLISTED,
+                                           VIA_MODEL, VIA_ROUTE, Allowed, AnchorThresholds, Blocked, RouteLanes, anchor, curb_side,
+                                           lane_bounds, lane_deadline, lane_index, lane_need, lane_ok, lane_request_start, lane_skip,
+                                           lanes_to_cross, waits_for_pocket)
 
 X = np.array(ModelConstants.X_IDXS)
 W = 3.6       # lane width of every synthetic road
@@ -115,18 +116,19 @@ class TestAwayFromCurb(unittest.TestCase):
 
   def test_one_lane_one_way_blocked_even_when_oneway(self):
     step = {'oneway': True, 'divided': False, 'lane_count': 1}
-    self.assertEqual(lane_ok(one_way(1, 0), LEFT, RouteLanes.from_step(step)), Blocked(LANE_COUNT))
+    self.assertEqual(lane_ok(one_way(1, 0), LEFT, RouteLanes.from_step(step)), Blocked(UNLISTED))
 
   def test_divided_one_plus_one_blocked_even_when_divided(self):
     step = {'oneway': True, 'divided': True, 'lane_count': 1, 'lanes': [{'ind': ['straight', 'left'], 'valid': True}]}
     self.assertEqual(lane_ok(two_way(1, 0), LEFT, RouteLanes.from_step(step)), Blocked(LANE_COUNT))
 
-  def test_allowed_with_lane_count_at_least_index_plus_two(self):
-    self.assertEqual(lane_ok(one_way(2, 0), LEFT, RouteLanes(lane_count=2)), Allowed(VIA_ROUTE))
-    self.assertEqual(lane_ok(one_way(3, 1), LEFT, RouteLanes(lane_count=3)), Allowed(VIA_ROUTE))
-    self.assertEqual(lane_ok(two_way(2, 0), LEFT, RouteLanes(lane_count=2)), Allowed(VIA_ROUTE))
-    self.assertEqual(lane_ok(one_way(3, 2), LEFT, RouteLanes(lane_count=3)), Blocked(LANE_COUNT))
-    self.assertEqual(lane_ok(two_way(2, 1), LEFT, RouteLanes(lane_count=2)), Blocked(LANE_COUNT))
+  def test_allowed_with_through_lanes_at_least_index_plus_two(self):
+    two, three = through_lanes(2), through_lanes(3)
+    self.assertEqual(lane_ok(one_way(2, 0), LEFT, two), Allowed(VIA_ROUTE))
+    self.assertEqual(lane_ok(one_way(3, 1), LEFT, three), Allowed(VIA_ROUTE))
+    self.assertEqual(lane_ok(two_way(2, 0), LEFT, two), Allowed(VIA_ROUTE))
+    self.assertEqual(lane_ok(one_way(3, 2), LEFT, three), Blocked(LANE_COUNT))
+    self.assertEqual(lane_ok(two_way(2, 1), LEFT, two), Blocked(LANE_COUNT))
 
   def test_narrow_lanes_never_undercount(self):
     # 2+2 road with 9 ft (2.7 m) lanes, car in the left lane: a left change would cross into oncoming traffic.
@@ -136,12 +138,132 @@ class TestAwayFromCurb(unittest.TestCase):
     for name, model in (('9 ft lanes', narrow), ('10 ft lanes read short', short)):
       with self.subTest(name):
         self.assertEqual(lane_bounds(model), (0, 1))
-        self.assertEqual(lane_ok(model, LEFT, RouteLanes(lane_count=2)), Blocked(LANE_COUNT))
+        self.assertEqual(lane_ok(model, LEFT, through_lanes(2)), Blocked(LANE_COUNT))
 
   def test_unknown_index_blocks(self):
     model = one_way(3, 0)
     model.roadEdgeStds = [SHARP, BLURRED]
     self.assertEqual(lane_ok(model, LEFT, RouteLanes(lane_count=3)), Blocked(NO_EDGE))
+
+
+def through_lanes(n: int) -> RouteLanes:
+  """n lanes the junction carries straight on, the far one valid."""
+  return junction(*((('straight',),) * n), valid=(True,) + (False,) * (n - 1))
+
+
+def junction(*indications, valid=None, lane_count=None) -> RouteLanes:
+  """Route lanes from a v1 step, left to right. valid defaults to the lanes whose indications include 'left'."""
+  valid = valid if valid is not None else tuple('left' in ind for ind in indications)
+  lanes = [{'ind': list(ind), 'valid': ok} for ind, ok in zip(indications, valid, strict=True)]
+  return RouteLanes.from_step({'lanes': lanes, 'lane_count': lane_count or len(lanes)})
+
+
+# EX-2: a 2+2 arterial whose junction adds a left-turn pocket: [left, straight, straight right]
+POCKET = (('left',), ('straight',), ('straight', 'right'))
+
+
+class TestEstablishedLanes(unittest.TestCase):
+  """EX-2. Away from the curb the model cannot tell a same-direction lane from a centre line with oncoming lanes beyond:
+  laneLines carry a position and a probability, no colour or dash pattern, and on an undivided road the left edge lies past
+  the oncoming lanes. The two frames below are the same. The junction's lane list is the only evidence, and it describes the
+  junction: a turn-only lane at the far end of it may be a pocket that opens 30-75 m before the vertex."""
+
+  def test_model_cannot_tell_a_lane_from_oncoming_traffic(self):
+    one_way_right_lane, one_plus_one = one_way(2, 0), two_way(1, 0)
+    self.assertEqual(vars(one_way_right_lane).keys(), vars(one_plus_one).keys())
+    for field in ('laneLineProbs', 'roadEdgeStds'):
+      self.assertEqual(getattr(one_way_right_lane, field), getattr(one_plus_one, field))
+    for field in ('laneLines', 'roadEdges'):
+      for a, b in zip(getattr(one_way_right_lane, field), getattr(one_plus_one, field), strict=True):
+        self.assertEqual((a.x, a.y), (b.x, b.y))
+
+  def test_pocket_is_not_a_lane_upstream(self):
+    route_lanes = junction(*POCKET)
+    # in the left through lane the next lane left is the centre line until the pocket opens
+    self.assertEqual(lane_ok(two_way(2, 1), LEFT, route_lanes), Blocked(LANE_COUNT))
+    self.assertEqual(lane_need(two_way(2, 1), route_lanes), LEFT)  # the lane is wrong; the executor hands the pocket over
+    self.assertTrue(waits_for_pocket(two_way(2, 1), route_lanes))
+    # from the curb lane the left through lane is a lane the junction carries straight on: allowed, and the car asks for it
+    # first; the pocket is still where the turn is taken from
+    self.assertEqual(lane_ok(two_way(2, 0), LEFT, route_lanes), Allowed(VIA_ROUTE))
+    self.assertTrue(waits_for_pocket(two_way(2, 0), route_lanes))
+    self.assertFalse(waits_for_pocket(two_way(2, 0), junction(('left', 'straight'), ('straight',), ('straight', 'right'))))
+
+  def test_one_lane_road_that_widens_at_the_junction(self):
+    # 1+1 road, the junction lists a left pocket beside the through lane: the curb lane frame is one_way(2, 0)'s
+    route_lanes = junction(('left',), ('straight', 'right'))
+    for model in (two_way(1, 0), one_way(2, 0)):
+      self.assertEqual(lane_ok(model, LEFT, route_lanes), Blocked(LANE_COUNT))
+      self.assertTrue(waits_for_pocket(model, route_lanes))
+
+  def test_a_count_alone_establishes_no_lane(self):
+    for model in (two_way(1, 0), one_way(2, 0), two_way(2, 0)):
+      for count in (2, 3):
+        with self.subTest(count=count):
+          self.assertEqual(lane_ok(model, LEFT, RouteLanes(lane_count=count)), Blocked(UNLISTED))
+    # a list without indications cannot tell a through lane from a pocket either
+    self.assertEqual(lane_ok(two_way(2, 1), LEFT, RouteLanes((True, False, False), 3)), Blocked(LANE_COUNT))
+    self.assertEqual(lane_ok(two_way(2, 0), LEFT, RouteLanes((True, False, False), 3)), Blocked(LANE_COUNT))
+
+  def test_through_lanes_are_lanes(self):
+    for indications in ((('none',), ('none',), ('none',)), (('straight',), ('straight',), ('straight', 'right'))):
+      route_lanes = junction(*indications, valid=(True, False, False))
+      self.assertEqual(lane_ok(one_way(3, 1), LEFT, route_lanes), Allowed(VIA_ROUTE))
+      self.assertEqual(lane_ok(one_way(3, 0), LEFT, route_lanes), Allowed(VIA_ROUTE))
+    # a shared left-straight lane at the far end is a through lane
+    self.assertEqual(lane_ok(two_way(2, 0), LEFT, junction(('left', 'straight'), ('straight', 'right'))), Allowed(VIA_ROUTE))
+    # a lane count under the list caps the lanes it establishes
+    self.assertEqual(lane_ok(two_way(2, 0), LEFT, junction(('straight',), ('straight',), ('straight',), lane_count=1,
+                                                         valid=(True, False, False))), Blocked(LANE_COUNT))
+
+  def test_curb_side_pocket_shifts_the_index(self):
+    # [left, left straight, straight, right]: before the right pocket opens the car in the left-straight lane is lane 1
+    # from the curb; once it opens, lane 2. Either way it is in a valid lane.
+    route_lanes = junction(('left',), ('left', 'straight'), ('straight',), ('right',))
+    model = two_way(2, 1)
+    self.assertIsNone(lane_need(model, route_lanes))
+    self.assertIsNone(lane_skip(model, route_lanes, 0., 60.))
+    self.assertEqual(lane_ok(model, LEFT, route_lanes), Blocked(LANE_COUNT))
+    # in the curb through lane it is wrong whichever lane the right pocket makes it
+    self.assertEqual(lane_need(two_way(2, 0), route_lanes), LEFT)
+    self.assertEqual(lane_ok(two_way(2, 0), LEFT, route_lanes), Allowed(VIA_ROUTE))
+
+  def test_in_the_pocket(self):
+    # the pocket open beside the two through lanes, the car in it: the curb edge is two lanes and more away
+    in_pocket = frame((-1.5 * W, -W / 2, W / 2, 1.5 * W), (SEEN, SEEN, SEEN, SEEN), (-W / 2 - 2 * W - 0.8, 2.5 * W + 0.8))
+    route_lanes = junction(*POCKET)
+    self.assertEqual(lane_bounds(in_pocket), (1, 2))
+    self.assertIsNone(lane_need(in_pocket, route_lanes))
+    self.assertIsNone(lane_skip(in_pocket, route_lanes, 0., 60.))
+    self.assertFalse(waits_for_pocket(in_pocket, route_lanes))
+
+  def test_t_junction(self):
+    # [left, right] at the end of a road: only the curb lane is surely there 300 m out
+    route_lanes = junction(('left',), ('right',))
+    self.assertEqual(lane_ok(two_way(1, 0), LEFT, route_lanes), Blocked(LANE_COUNT))
+    self.assertEqual(lane_need(two_way(1, 0), route_lanes), LEFT)
+    self.assertTrue(waits_for_pocket(two_way(1, 0), route_lanes))
+
+
+class TestKeepStart(unittest.TestCase):
+  """EX-10: keep requests start n x max(800 m, 30 s x v) out, n the lanes between the car and the ramp side."""
+
+  def test_scales_with_speed_and_lanes(self):
+    self.assertEqual(lane_request_start(20., KEEP), 800.)
+    self.assertEqual(lane_request_start(30., KEEP), 900.)
+    self.assertEqual(lane_request_start(30., KEEP, 2), 1800.)
+    self.assertEqual(lane_request_start(30., KEEP, 0), 900.)
+    self.assertEqual(lane_request_start(30.), 450.)  # turns are unchanged
+
+  def test_lanes_to_cross(self):
+    self.assertEqual(lanes_to_cross(one_way(2, 1), RIGHT, NO_DATA), 1)
+    self.assertEqual(lanes_to_cross(one_way(3, 2), RIGHT, NO_DATA), 2)
+    self.assertEqual(lanes_to_cross(one_way(2, 0), RIGHT, NO_DATA), 1)  # at least one
+    self.assertEqual(lanes_to_cross(one_way(3, 0), LEFT, RouteLanes(lane_count=3)), 2)
+    self.assertEqual(lanes_to_cross(one_way(3, 0), LEFT, NO_DATA), 1)
+    blurred = one_way(3, 2)
+    blurred.roadEdgeStds = [SHARP, BLURRED]
+    self.assertEqual(lanes_to_cross(blurred, RIGHT, RouteLanes(lane_count=4)), 3)
 
 
 class TestTowardCurb(unittest.TestCase):
@@ -330,7 +452,8 @@ class TestCapnpReader(unittest.TestCase):
     model = msg.as_reader()
     self.assertEqual(lane_index(model), 1)
     self.assertEqual(lane_ok(model, RIGHT, NO_DATA), Allowed(VIA_MODEL))
-    self.assertEqual(lane_ok(model, LEFT, RouteLanes(lane_count=2)), Blocked(LANE_COUNT))
+    self.assertEqual(lane_ok(model, LEFT, through_lanes(2)), Blocked(LANE_COUNT))
+    self.assertEqual(lane_ok(model, LEFT, RouteLanes(lane_count=2)), Blocked(UNLISTED))
     self.assertGreater(anchor(model, RIGHT, AnchorThresholds()), 8.)
 
   def test_empty_message_is_unknown(self):

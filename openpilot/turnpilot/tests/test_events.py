@@ -35,8 +35,10 @@ from openpilot.sunnypilot.mads.state import StateMachine as MadsStateMachine
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EVENT_NAME_SP, EVENTS_SP, EventsSP
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import Alert, Priority
 from openpilot.tools.turnpilot import make_sounds, play_sounds
-from openpilot.turnpilot.events import FALLBACK_ALERTS, NAV_STOPPED, NAVD_STOPPED, STOPPED_MID_TURN, TP_ALERTS, TP_EVENTS_SP
+from openpilot.turnpilot.events import (FALLBACK_ALERTS, NAV_STOPPED, NAVD_STOPPED, NAVD_UNREADABLE, PROFILE_UNREADABLE, STOPPED_MID_TURN,
+                                        TP_ALERTS, TP_EVENTS_SP)
 from openpilot.turnpilot.intent import INTENT_VERSION, TP_INTENT
+from openpilot.turnpilot.nav import tuning
 
 EventName = log.OnroadEvent.EventName
 EventNameSP = custom.OnroadEventSP.EventName
@@ -98,7 +100,7 @@ class IntentFeed:
     self.view = tp_events.intent_alerts()
     self.seq = 0
 
-  def message(self, alerts: Alerts, hold_prompt: bool, fault: bool) -> bytes:
+  def message(self, alerts: Alerts, hold_prompt: bool, fault: bool, **fields) -> bytes:
     entries = list(alerts.items()) if isinstance(alerts, dict) else alerts
     self.seq += 1
     msg = messaging.new_message(TP_INTENT, valid=True)
@@ -107,15 +109,17 @@ class IntentFeed:
     intent.requestSeq = self.seq
     intent.holdPrompt = hold_prompt
     intent.fault = fault
+    for name, value in fields.items():
+      setattr(intent, name, value)
     for entry, (event, (text1, text2)) in zip(intent.init('alerts', len(entries)), entries, strict=True):
       entry.event = event
       entry.text1 = text1
       entry.text2 = text2
     return msg.to_bytes()
 
-  def send(self, alerts: Alerts | None = None, hold_prompt: bool = False, fault: bool = False) -> None:
+  def send(self, alerts: Alerts | None = None, hold_prompt: bool = False, fault: bool = False, **fields) -> None:
     """Publish until the reader holds this message, received fresh (a poll dates a message to the previous poll)."""
-    data = self.message(alerts or {}, hold_prompt, fault)
+    data = self.message(alerts or {}, hold_prompt, fault, **fields)
     deadline = time.monotonic() + 2.
     while True:
       self.pm.send(TP_INTENT, data)
@@ -462,6 +466,10 @@ class TestAlerts(TpEventsTestCase):
       alerts += [(e, callback_alert(e)) for e in TP_EVENTS]
     feed.send(fault=True)
     alerts += [(e, callback_alert(e)) for e in TP_EVENTS]
+    feed.send(desire=5)  # unreadable: NAVD_UNREADABLE
+    alerts += [(e, callback_alert(e)) for e in TP_EVENTS]
+    assert any((a.alert_text_1, a.alert_text_2) == NAVD_UNREADABLE for _, a in alerts)
+    alerts += list(tp_events.PROFILE_ALERTS.items())  # the reader failed on a broken profile
 
     for event, a in alerts:
       (event_type,) = TP_EVENTS_SP[event]
@@ -510,6 +518,24 @@ class TestAlerts(TpEventsTestCase):
     assert car_.sd.AM.current_alert.alert_type == "resumeRequired/warning"
 
 
+class TestUnreadableIntent(TpEventsTestCase):
+  """DRV-3: an intent with an enum raw outside the schema is navd stopped in modeld and NavSpeed (which hands back), so
+  selfdrived reads nothing from it: not navd's texts, not the hold prompt. Its events say why."""
+
+  def test_unreadable_intent(self):
+    feed = IntentFeed()
+    for raws in ({'desire': 5}, {'laneNeed': 3}, {'phase': 9}, {'state': 7}, {'gps': 3}):
+      feed.send(NAVD_TEXTS, hold_prompt=True)
+      assert tp_events.tp_hold_prompt()
+      assert callback_alert(EventNameSP.tpNavPrompt).alert_text_1 == NAVD_TEXTS[EventNameSP.tpNavPrompt][0]
+      feed.send(NAVD_TEXTS, hold_prompt=True, **raws)
+      assert tp_events.tp_hold_prompt() is False, raws  # stock's resumeRequired banner stays
+      for event, spec in TP_ALERTS.items():
+        alert = callback_alert(event)
+        expected = NAVD_UNREADABLE if spec.stale == NAVD_STOPPED else spec.stale
+        assert (alert.alert_text_1, alert.alert_text_2) == expected, (raws, EVENT_NAME_SP[event])
+
+
 class Boom(Exception):
   """The injected fault."""
 
@@ -520,7 +546,7 @@ class TestFaults(TpEventsTestCase):
   text, and each failing entry point is logged at most once per LOG_EVERY_S."""
 
   def setup_method(self):
-    for name, value in (('_view_failed', False), ('_logged', {})):
+    for name, value in (('_view_failed', False), ('_profile_broken', False), ('_logged', {})):
       patcher = mock.patch.object(tp_events, name, value)
       patcher.start()
       self.addCleanup(patcher.stop)
@@ -545,6 +571,22 @@ class TestFaults(TpEventsTestCase):
     with mock.patch.object(tp_events.time, 'monotonic', return_value=time.monotonic() + tp_events.LOG_EVERY_S + 1.):
       self.assert_fallbacks()
     assert self.log.exception.call_count == 4
+
+  def test_reader_that_fails_on_a_broken_profile(self):
+    """DRV-2: provisional.json broken. NavSpeed hands back on its own fault (test_nav_speed), and every alert names the
+    cause on its free second line; the reader is not rebuilt every frame."""
+    bad = mock.Mock(side_effect=tuning.ProfileError("provisional.json: not a profile"))
+    with mock.patch.object(tuning, 'load', bad):
+      for _ in range(100):
+        assert tp_events.tp_hold_prompt() is False
+        for event, spec in TP_ALERTS.items():
+          alert = callback_alert(event)
+          assert (alert.alert_text_1, alert.alert_text_2) == (spec.unlisted[0], spec.unlisted[1] or PROFILE_UNREADABLE)
+          assert alert.alert_size == AlertSize.mid
+          assert (alert.priority, alert.audible_alert, alert.alert_status) == \
+                 (FALLBACK_ALERTS[event].priority, spec.sound, spec.status)
+    assert bad.call_count == 1
+    assert self.log.exception.call_count == 2
 
   def test_reader_that_fails_to_read(self):
     feed = IntentFeed()

@@ -17,8 +17,15 @@ before_run() runs once per frame just ahead of model.run (U10, U12): it watches 
 from carState.vEgo and controlsState.curvature, and clears the model's turn memory on a new clearSeq or when the local
 finish reaches its clear point. When navd stops (stale or faulted intent) during a committed maneuver, the helper drops
 the desire and finishes locally: clear at max(25 deg, angle - 10 deg) turned, or at once at standstill under 5 deg.
+
+modeld must not crash on TurnPilot input. An intent with an enum raw outside this build's schema (intent.unknown_raws:
+another publisher on the service, or schema skew between the writer and modeld) is no intent, as if navd had stopped, and is
+logged at most once per LOG_EVERY_S (DRV-3); plannerd's NavSpeed hands back on the same message. With no turn timing profile
+at all (provisional.json broken), the helper is the stock DesireHelper and reads no intent (DRV-2); plannerd loads the same
+file and hands back, and selfdrived shows the cause.
 """
 import math
+import time
 
 from openpilot.cereal import log
 from openpilot.common.params import Params
@@ -27,7 +34,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeDirection, LaneChangeState, TurnDirection
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
 from openpilot.turnpilot.blinker import BlinkerMask, owned_sides
-from openpilot.turnpilot.intent import Intent, IntentReader, Phase, Side
+from openpilot.turnpilot.intent import Intent, IntentReader, Phase, Side, unknown_raws
 from openpilot.turnpilot.modeld_hooks import clear_turn_memory, distinct, queue_frames, runners_layout
 from openpilot.turnpilot.nav import tuning
 
@@ -39,16 +46,21 @@ INTENT_DESIRES = {raw: log.Desire.schema.enumerants[name] for name, raw in Inten
 COMMITTED = (Phase.committed, Phase.executing)
 LANE_CHANGE_DIRECTIONS = {Side.left: LaneChangeDirection.left, Side.right: LaneChangeDirection.right}
 NONE = log.Desire.none
+LOG_EVERY_S = 60.  # s: an intent with unknown enum raws is logged at most this often (modeld runs at 20 Hz)
 
 
-def _load_profiles(params: Params) -> tuple[tuning.ProfileTracker | None, tuning.Profile]:
+def _load_profiles(params: Params) -> tuple[tuning.ProfileTracker | None, tuning.Profile | None]:
   # a bad profile must not take modeld down; navd loads the same file and reports the error
   try:
     tracker = tuning.ProfileTracker(params)
     return tracker, tracker.profile
   except tuning.ProfileError:
     cloudlog.exception("turnpilot: model profile failed to load, the desire helper runs on the provisional profile")
+  try:
     return None, tuning.load(tuning.PROVISIONAL)
+  except tuning.ProfileError:
+    cloudlog.exception("turnpilot: provisional profile failed to load, the desire helper runs as stock DesireHelper")
+    return None, None
 
 
 class TurnPilotDesireHelper(DesireHelper):
@@ -83,6 +95,8 @@ class TurnPilotDesireHelper(DesireHelper):
     self.prev_left = False
     self.prev_right = False
 
+    self.unknown_logged = -math.inf  # time.monotonic() of the last log of an intent with unknown enum raws
+
     self.runners: tuple = ()
     # clear_seq_baseline: the clearSeq of the first intent this helper followed. navd bumped it before this modeld could
     # hold any pulse of navd's, so it is not a clear to apply, and navd reads it as taken, not as not applied (K10)
@@ -103,8 +117,13 @@ class TurnPilotDesireHelper(DesireHelper):
   # --- frame update (after model.run) ---
 
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False):
+    if self.profile is None:  # no turn timing profile at all: stock, and no intent is read
+      super().update(carstate, lateral_active, lane_change_prob, left_edge_detected, right_edge_detected)
+      return
     self.reader.update()
     intent = None if self.reader.stopped(self.profile.intent.stale_s) else self.reader.last
+    if intent is not None and not self._known(intent):
+      intent = None
     fresh = intent is not None and self.reader.fresh(self.profile.intent.fresh_s)
 
     if self.edge_desire != NONE:  # the edge's none frame went out last frame
@@ -130,6 +149,16 @@ class TurnPilotDesireHelper(DesireHelper):
       self.lane_turn_direction = TurnDirection.none
     self.edge_age += 1
     self.prev_left, self.prev_right = bool(carstate.leftBlinker), bool(carstate.rightBlinker)
+
+  def _known(self, intent) -> bool:
+    """False, logged at most once per LOG_EVERY_S, when an enum field of the intent holds a raw outside the schema."""
+    unknown = unknown_raws(intent)
+    if unknown:
+      now = time.monotonic()
+      if now - self.unknown_logged >= LOG_EVERY_S:
+        self.unknown_logged = now
+        cloudlog.error(f"turnpilot: intent with enum raws outside the schema {unknown}, treated as no intent")
+    return not unknown
 
   def _drop(self) -> None:
     self.nav_desire = self.edge_desire = NONE
@@ -202,6 +231,8 @@ class TurnPilotDesireHelper(DesireHelper):
   # --- once per frame, before model.run (U10, U12) ---
 
   def before_run(self, sm, runners) -> None:
+    if self.profile is None:  # stock: no clears, no status
+      return
     runners = distinct(runners)
     if len(runners) != len(self.runners) or any(a is not b for a, b in zip(runners, self.runners, strict=False)):
       self._runners_changed(runners)

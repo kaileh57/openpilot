@@ -17,8 +17,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from openpilot.selfdrive.navigation.route import cumulative_distance, local_meters, nearest_segment
-from openpilot.turnpilot.nav.adapters import (FormatError, PolylineError, Step, app_steps, checked_points, encode_polyline, osrm_steps,
-                                              synthesize_banners)
+from openpilot.turnpilot.nav.adapters import (NAME_MAX, TEXT_MAX, FormatError, PolylineError, Step, TooLarge, app_steps, checked_points,
+                                              encode_polyline, finite, osrm_steps, synthesize_banners)
 
 VERSIONS = (0, 1)
 MAX_DOC_BYTES = 60_000  # every document, gz wrapper included; one BLE message carries at most 65,518 bytes of JSON
@@ -28,6 +28,9 @@ SHARED_VERTEX = 0.5  # m: a next step starting this close to the last point shar
 LENGTH_TOLERANCE = 0.05  # a step's geometry is within 5% of its stated meters
 LENGTH_FLOOR = 5.  # m: and within this, so rounded meters on a short step do not reject a good route
 MIN_ROUTE_LENGTH = 1.  # m
+MAX_ROUTE_LENGTH = 2_000_000.  # m: Position samples the route every 5 m, so a route's length is memory on navd's main thread
+ID_MAX = 128  # characters of an id or a parent: an id rides in every intent message and the status document
+DETAIL_MAX = 200  # characters of a reject's detail, which is logged
 NEAR_CAR_MIN = 50.  # m: onroad, the car lies within max(50 m, 10 s x v) of the route
 NEAR_CAR_SECONDS = 10.
 HEADING_SPEED_MIN = 3.  # m/s: below this the car's bearing is not trusted
@@ -186,13 +189,27 @@ def _content_id(doc: dict) -> str:
   return 'v1-' + hashlib.sha1(json.dumps(doc, separators=(',', ':'), ensure_ascii=False).encode('utf-8')).hexdigest()[:16]
 
 
+def top_id(raw: bytes | str | dict) -> str | None:
+  """The top-level id of a document parse() refused, so status can name it: only an id parse() itself would take (a string
+  of 1 to ID_MAX characters, valid Unicode), else None. Never raises, whatever the document holds."""
+  try:
+    doc = _load(raw)
+    value = doc.get('id') if isinstance(doc, dict) else None
+    if isinstance(value, str) and 0 < len(value) <= ID_MAX:
+      value.encode('utf-8')
+      return value
+  except (_Refused, ValueError, RecursionError, MemoryError):  # UnicodeEncodeError is a ValueError
+    pass
+  return None
+
+
 def parse(raw: bytes | str | dict, pose: Pose | None = None) -> RouteDoc | Control | Reject:
   """A route, a control document, or the reason the document was refused. With a pose (onroad), the car must lie near the route."""
   try:
     doc = _load(raw)
     if not isinstance(doc, dict):
       raise _Refused(FORMAT, 'the document is not a JSON object')
-    size = doc_size(doc)
+    size = _encoded_size(doc, 'the document')
     if size > MAX_DOC_BYTES:
       raise _Refused(SIZE, f'{size} bytes, at most {MAX_DOC_BYTES}')
     if 'gz' in doc:
@@ -201,13 +218,30 @@ def parse(raw: bytes | str | dict, pose: Pose | None = None) -> RouteDoc | Contr
       return _body(_gunzip(doc['gz']), pose, size, gz=True)
     return _body(doc, pose, size, gz=False)
   except _Refused as e:
-    return e.reject
+    return _clipped(e.reject.cause, e.reject.detail)
   except FormatError as e:
-    return Reject(FORMAT, str(e))
+    return _clipped(FORMAT, str(e))
   except PolylineError as e:
-    return Reject(POLYLINE, str(e))
-  except (TypeError, ValueError, KeyError, IndexError, AttributeError) as e:
-    return Reject(FORMAT, f'{type(e).__name__}: {e}')
+    return _clipped(POLYLINE, str(e))
+  except TooLarge as e:
+    return _clipped(SIZE, str(e))
+  except (TypeError, ValueError, KeyError, IndexError, AttributeError, ArithmeticError, RecursionError, MemoryError) as e:
+    # ArithmeticError: an integer too large for a float. RecursionError: nesting deeper than json and its encoder go.
+    return _clipped(FORMAT, f'{type(e).__name__}: {e}')
+
+
+def _clipped(cause: str, detail: str) -> Reject:
+  """A reject whose detail, which can echo a value from the document, stays one short log line."""
+  return Reject(cause, detail if len(detail) <= DETAIL_MAX else detail[:DETAIL_MAX - 1] + '…')
+
+
+def _encoded_size(doc: dict, what: str) -> int:
+  """doc_size, refusing a document with a string that is not valid Unicode: a JSON escape can decode to a lone surrogate,
+  which no consumer (capnp Text, Params, the RawData0 log) can encode."""
+  try:
+    return doc_size(doc)
+  except UnicodeEncodeError as e:
+    raise _Refused(FORMAT, f'{what} holds a string that is not valid Unicode (a lone surrogate)') from e
 
 
 def _no_constants(name: str):
@@ -256,6 +290,7 @@ def _gunzip(text: object) -> dict:
     raise _Refused(FORMAT, 'the gz document is not a JSON object')
   if 'gz' in inner:
     raise _Refused(FORMAT, 'a gz document inside a gz document')
+  _encoded_size(inner, 'the gz document')
   return inner
 
 
@@ -306,7 +341,8 @@ def _route(doc: dict, shape: str, raw_steps: object, totals: dict, pose: Pose | 
     steps=steps, destination=destination, path=path, path_s=path_s, step_s=step_s,
     seconds=_total(totals, 'seconds') or sum(s.seconds for s in steps), meters=_total(totals, 'meters') or sum(s.meters for s in steps),
     size=size, gz=gz, precision=precision, origin=None if shape == 'v0' else _origin(doc.get('origin')),
-    seq=_count(doc, 'seq'), answers=_count(doc, 'answers'), parent=_optional_text(doc, 'parent'), created_ms=_count(doc, 'created_ms'))
+    seq=_count(doc, 'seq'), answers=_count(doc, 'answers'), parent=_optional_text(doc, 'parent', ID_MAX),
+    created_ms=_count(doc, 'created_ms'))
   if pose is not None:
     route.start_s = _start(route, pose)
   return route
@@ -340,6 +376,8 @@ def _check_lengths(steps: list[Step], total: float | None) -> None:
     if abs(step.length - step.meters) > max(LENGTH_TOLERANCE * step.meters, LENGTH_FLOOR):
       raise _Refused(POLYLINE, f'step {i} line is {step.length:.1f} m, the step says {step.meters:.1f} m')
   length = sum(step.length for step in steps)
+  if length > MAX_ROUTE_LENGTH:
+    raise _Refused(FORMAT, f'the lines add up to {length / 1000:,.0f} km, at most {MAX_ROUTE_LENGTH / 1000:,.0f} km')
   if total is not None and abs(length - total) > max(LENGTH_TOLERANCE * total, LENGTH_FLOOR):
     raise _Refused(POLYLINE, f'the lines add up to {length:.1f} m, the route says {total:.1f} m')
 
@@ -370,13 +408,15 @@ def _id(doc: dict) -> str | None:
   value = doc.get('id')
   if value is not None and (not isinstance(value, str) or not value):
     raise _Refused(FORMAT, 'id is not a non-empty string')
+  if value is not None and len(value) > ID_MAX:
+    raise _Refused(FORMAT, f'id is {len(value)} characters, at most {ID_MAX}')
   return value
 
 
 def _provider(doc: dict) -> str:
   value = doc.get('provider', UNKNOWN_PROVIDER)
-  if not isinstance(value, str) or not value:
-    raise _Refused(FORMAT, 'provider is not a non-empty string')
+  if not isinstance(value, str) or not value or len(value) > TEXT_MAX:
+    raise _Refused(FORMAT, f'provider is not a non-empty string of at most {TEXT_MAX} characters')
   return value
 
 
@@ -387,10 +427,12 @@ def _count(doc: dict, key: str) -> int | None:
   return value
 
 
-def _optional_text(doc: dict, key: str) -> str | None:
+def _optional_text(doc: dict, key: str, limit: int) -> str | None:
   value = doc.get(key)
   if value is not None and not isinstance(value, str):
     raise _Refused(FORMAT, f'{key} is not a string')
+  if value is not None and len(value) > limit:
+    raise _Refused(FORMAT, f'{key} is {len(value)} characters, at most {limit}')
   return value
 
 
@@ -398,9 +440,10 @@ def _total(totals: dict, key: str) -> float | None:
   value = totals.get(key)
   if value is None:
     return None
-  if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+  number = finite(value)
+  if number is None or number < 0:
     raise _Refused(FORMAT, f'{key} is not a non-negative number')
-  return float(value)
+  return number
 
 
 def _coordinate(obj: object, name: str) -> tuple[float, float]:
@@ -415,7 +458,7 @@ def _coordinate(obj: object, name: str) -> tuple[float, float]:
 
 def _destination(obj: object) -> Destination:
   lat, lon = _coordinate(obj, 'destination')
-  return Destination(lat, lon, _optional_text(obj, 'name'))
+  return Destination(lat, lon, _optional_text(obj, 'name', NAME_MAX))
 
 
 def _origin(obj: object) -> Origin | None:
@@ -423,7 +466,7 @@ def _origin(obj: object) -> Origin | None:
     return None
   lat, lon = _coordinate(obj, 'origin')
   heading = obj.get('heading')
-  if heading is not None and (isinstance(heading, bool) or not isinstance(heading, (int, float)) or not math.isfinite(heading)):
+  if heading is not None and finite(heading) is None:
     raise _Refused(FORMAT, 'origin heading is not a finite number')
-  return Origin(lat, lon, None if heading is None else float(heading))
+  return Origin(lat, lon, None if heading is None else finite(heading))
 

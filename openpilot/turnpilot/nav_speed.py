@@ -6,7 +6,8 @@ While that target binds, the cruise clip drops to the profile's a_cruise_min_mps
 assumes (U14). NavSpeed also relays the alert events navd lists into longitudinalPlanSP.events. It raises event names
 only; selfdrived resolves each text from the same intent (turnpilot/events.py).
 
-When navd stops (its intent is older than the stale threshold, or navd reports its own fault), NavSpeed:
+When navd stops (its intent is older than the stale threshold, navd reports its own fault, or the intent holds an enum
+raw outside this build's schema, which modeld also treats as no intent: intent.unknown_raws), NavSpeed:
 - raises tpNavHandback once per stop, in any state, idle included (see Announcements);
 - if the last fresh intent had a maneuver at committed or executing, keeps that maneuver's cap. It dead-reckons the distance
   to the vertex with carState.vEgo, publishes v_cmd(d) until 10 m past the vertex, and raises tpNavTakeControl meanwhile;
@@ -55,7 +56,7 @@ from openpilot.cereal import custom
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import EventsBase
 from openpilot.turnpilot.events import ALERT_DURATION, TP_ALERTS
-from openpilot.turnpilot.intent import NO_CAP, IntentReader, Phase
+from openpilot.turnpilot.intent import NO_CAP, IntentReader, Phase, unknown_raws
 from openpilot.turnpilot.nav import tuning
 from openpilot.turnpilot.nav.speed_model import command
 
@@ -78,6 +79,7 @@ RECOVER_FRAMES = 20  # planner frames in a row without a fault (1 s) that end a 
 
 NAVD = 'navd'
 MANAGER_STATE = 'managerState'
+UNREADABLE = 'unreadable'  # stop cause: an enum raw outside the schema
 MANAGER_FRESH_S = 1.5  # the manager publishes at 2 Hz: an older managerState says nothing about navd now
 NOT_RUNNING_S = 2.  # navd meant to run and not running this long (over MANAGER_FRESH_S, so not one message): it crashed
 SILENT_S = 10.  # navd running this long while no intent ever arrived: hung before its first publish
@@ -190,6 +192,19 @@ class Announcement:
         return False
     self.frames += 1
     return True
+
+
+def stop_cause(intent) -> str | None:
+  """Why intent (fresh, or None when stale) counts as navd stopped, or None to follow it."""
+  if intent is None:
+    return 'stale'
+  if intent.fault:
+    return 'fault'
+  if unknown_raws(intent):
+    return UNREADABLE
+  if not math.isfinite(intent.vTarget):
+    return 'vTarget'
+  return None
 
 
 class NavSpeed:
@@ -323,10 +338,11 @@ class NavSpeed:
     self.reader.update()
     down = self.watch.update(now)
     intent = self.reader.get(self.profile.intent.stale_s, now)
-    if intent is not None and not intent.fault and math.isfinite(intent.vTarget):
+    cause = stop_cause(intent)
+    if cause is None:
       self._follow(intent, events_sp)
     elif self.reader.seen:
-      self._stopped(intent, events_sp, 'stale' if intent is None else ('fault' if intent.fault else 'vTarget'))
+      self._stopped(intent, events_sp, cause)
     elif down is not None:  # navd never published since plannerd started: the manager says why
       self._stopped(None, events_sp, down)
 
@@ -355,7 +371,8 @@ class NavSpeed:
       c = self.committed
       cloudlog.event('turnpilot.navd_stopped', cause=cause, fault_cause=intent.faultCause if intent is not None else '',
                      exit_code=self.watch.exit_code if cause == NOT_RUNNING else 0,
-                     committed=None if c is None else {'route': c.route_id, 'idx': c.idx, 'd': c.distance(self.odometer)})
+                     committed=None if c is None else {'route': c.route_id, 'idx': c.idx, 'd': c.distance(self.odometer)},
+                     **({'unknown_raws': unknown_raws(intent)} if cause == UNREADABLE else {}))
     c = self.committed
     if c is not None and c.distance(self.odometer) <= -self.profile.approach.release_past_vertex_m:
       self.committed = c = None

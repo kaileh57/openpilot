@@ -20,6 +20,7 @@ from openpilot.turnpilot import desire as desire_module
 from openpilot.turnpilot.desire import INTENT_DESIRES, STOCK_Q, TurnPilotDesireHelper
 from openpilot.turnpilot.intent import INTENT_VERSION, TP_INTENT, Intent, IntentReader
 from openpilot.turnpilot.modeld_hooks import clear_turn_memory, turn_memory
+from openpilot.turnpilot.nav import tuning
 from openpilot.turnpilot.tests.test_modeld_hooks import fill, stock_runner, stockdep_runner, wait_status
 
 MPH = 0.44704
@@ -581,6 +582,103 @@ class TestStockWhenIdle(DesireTestCase):
       d.step(cs, lane_change_prob=prob)
       self.assertEqual((d.dh.desire, d.dh.lane_change_state, d.dh.lane_change_direction, d.dh.lane_turn_direction),
                        (stock.desire, stock.lane_change_state, stock.lane_change_direction, stock.lane_turn_direction))
+
+  def test_no_profile_is_stock(self):
+    """DRV-2: provisional.json is broken, so no turn timing profile loads at all. modeld's helper then never raises: it is
+    the stock DesireHelper frame for frame and ignores intent, clears nothing and writes no status. navd and plannerd load
+    the same file and report it."""
+    bad = mock.Mock(side_effect=tuning.ProfileError('provisional.json: schema must be 1, got 2'))
+    runner = stock_runner()
+    queue = turn_memory(runner)[1][0]
+    fill(queue)
+    navd = turn_left(laneNeed='right', laneNeedId=1, laneOk=True)
+    with mock.patch.object(desire_module.tuning, 'load', bad), mock.patch.object(desire_module, 'cloudlog') as log:
+      d = self.drive(navd, runner=runner)
+      self.assertIsNone(d.dh.profile)
+      self.assertEqual(log.exception.call_count, 2)  # the running model's profile, then the provisional one
+      stock = DesireHelper()
+      rng = np.random.default_rng(5)
+      cs = CarState(vEgo=12.)
+      with mock.patch.object(d.dh, '_write_status') as write:
+        for frame in range(600):
+          if frame % 50 == 0:  # navd pulses and clears a committed turn, and asks for a lane change on the right
+            if frame % 100:
+              navd.clear()
+            else:
+              navd.pulse(phase='committed')
+          if rng.random() < 0.05:
+            cs.leftBlinker, cs.rightBlinker = [(False, False), (True, False), (False, True)][rng.integers(3)]
+          prob = float(rng.random())
+          stock.update(cs, True, prob)
+          d.step(cs, lane_change_prob=prob, curvature=0.05)
+          self.assertEqual((d.dh.desire, d.dh.lane_change_state, d.dh.lane_change_direction, d.dh.lane_turn_direction),
+                           (stock.desire, stock.lane_change_state, stock.lane_change_direction, stock.lane_turn_direction))
+        write.assert_not_called()
+    self.assertEqual(bad.call_count, 2)  # loaded once at start, never retried per frame
+    np.testing.assert_array_equal(queue.numpy(), 1)  # no clear
+
+
+class TestUnknownEnumRaws(DesireTestCase):
+  """DRV-3: an intent whose enum raws fall outside this build's schema (another publisher on the service, or schema skew
+  between the writer and modeld) is no intent. modeld never raises on it: the helper acts as when navd stops, logs one
+  cloudlog error per LOG_EVERY_S, and with nothing held is the stock DesireHelper."""
+
+  def setUp(self):
+    super().setUp()
+    self.log = self.enterContext(mock.patch.object(desire_module, 'cloudlog'))
+
+  def test_unknown_raws_are_stock(self):
+    cases = {**{f'desire {raw}': {'desire': raw} for raw in range(5, 9)},
+             'laneNeed 3': {'laneNeed': 3, 'laneNeedId': 1, 'laneOk': True},
+             'laneNeed 4': {'laneNeed': 4, 'laneNeedId': 1, 'laneOk': True},
+             'maneuverSide 3': {'maneuverSide': 3},
+             'phase 9': {'phase': 9}}
+    for name, fields in cases.items():
+      with self.subTest(name):
+        self.log.reset_mock()
+        rng = np.random.default_rng(3)
+        navd = turn_left(**fields)  # a turn zone on the left: a valid message would hide the left blinker
+        d = self.drive(navd)
+        stock = DesireHelper()
+        cs = CarState(vEgo=12.)
+        for frame in range(400):
+          if frame % 60 == 0:
+            navd.pulse(**fields)
+          if rng.random() < 0.05:  # the stalk cycles on both sides
+            cs.leftBlinker, cs.rightBlinker = [(False, False), (True, False), (False, True)][rng.integers(3)]
+          prob = float(rng.random())
+          stock.update(cs, True, prob)
+          d.step(cs, lane_change_prob=prob)
+          self.assertEqual((d.dh.desire, d.dh.lane_change_state, d.dh.lane_change_direction, d.dh.lane_turn_direction),
+                           (stock.desire, stock.lane_change_state, stock.lane_change_direction, stock.lane_turn_direction),
+                           f'frame {frame}')
+        self.assertEqual(self.log.error.call_count, 1)  # 400 frames is 20 s, inside LOG_EVERY_S
+
+  def test_log_is_rate_limited(self):
+    clock = [100.]
+    self.enterContext(mock.patch.object(desire_module, 'time', SimpleNamespace(monotonic=lambda: clock[0]), create=True))
+    d = self.drive(turn_left(desire=6))
+    d.run(20, CarState())
+    self.assertEqual(self.log.error.call_count, 1)
+    self.assertIn("'desire': 6", self.log.error.call_args.args[0])
+    clock[0] += 60.
+    d.run(20, CarState())
+    self.assertEqual(self.log.error.call_count, 2)
+
+  def test_bad_message_mid_turn_is_navd_stopped(self):
+    d = self.drive(turn_left())
+    cs = CarState(vEgo=3.)
+    self.commit(d, cs)
+    d.navd.fields['desire'] = 6
+    d.run(2, cs)
+    self.assertEqual(d.dh.desire, Desire.none)
+    self.assertTrue(d.dh.finishing)  # the committed turn finishes on the helper's own turned angle, as when navd stops
+    d.navd.fields['desire'] = 'turnLeft'
+    d.run(10, cs)
+    self.assertEqual(len(d.edges), 1)  # good intent again with the same pulseSeq: no edge navd did not plan
+    d.navd.pulse(phase='executing')
+    d.run(5, cs)
+    self.assertEqual(len(d.edges), 2)
 
 
 class TestRunnerSwap(DesireTestCase):

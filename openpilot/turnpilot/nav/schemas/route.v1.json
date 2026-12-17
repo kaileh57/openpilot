@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "TurnPilotRoute",
-  "description": "The route document the phone writes to the TurnPilotRoute param, major version 1. See CONTRACT.md. Unknown fields are allowed and ignored. Every document is at most 60,000 bytes, measured as the UTF-8 length of the compact JSON.",
+  "description": "The route document the phone writes to the TurnPilotRoute param, major version 1. See CONTRACT.md. Unknown fields are allowed and ignored. Every document is at most 60,000 bytes, measured as the UTF-8 length of the compact JSON. Caps this schema cannot state, which the car also refuses: every string must be valid Unicode (no lone surrogate escape), anywhere in the document; the lines of one document decode to at most 20,000 points, each line counted whole so a point two steps share counts twice (cause size); the OSRM steps of one document list at most 5,000 intersections (cause size); a route is at most 2,000 km long (cause format).",
   "type": "object",
   "oneOf": [
     {"$ref": "#/$defs/v0"},
@@ -102,11 +102,14 @@
         "destination": {
           "type": "object",
           "required": ["lat", "lon"],
-          "properties": {"lat": {"$ref": "#/$defs/lat"}, "lon": {"$ref": "#/$defs/lon"}, "name": {"type": ["string", "null"]}}
+          "properties": {"lat": {"$ref": "#/$defs/lat"}, "lon": {"$ref": "#/$defs/lon"}, "name": {"type": ["string", "null"], "maxLength": 256}}
         }
       }
     },
-    "id": {"type": "string", "minLength": 1},
+    "id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "text": {"type": "string", "maxLength": 1024},
+    "name": {"type": "string", "maxLength": 256},
+    "words": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/text"}},
     "lat": {"type": "number", "minimum": -90, "maximum": 90},
     "lon": {"type": "number", "minimum": -180, "maximum": 180},
     "side": {"enum": ["left", "right"]},
@@ -117,8 +120,8 @@
       "properties": {
         "line": {"type": "string", "minLength": 2, "pattern": "^[?-~]+$"},
         "turn": {"enum": ["Left", "Right", "Ahead", "Arrive"]},
-        "road": {"type": "string"},
-        "spoken": {"type": ["string", "null"]},
+        "road": {"$ref": "#/$defs/name"},
+        "spoken": {"type": ["string", "null"], "maxLength": 1024},
         "seconds": {"type": "number", "minimum": 0}
       }
     },
@@ -128,16 +131,17 @@
       "type": "object",
       "properties": {
         "meters": {"type": "number", "minimum": 0},
-        "maneuver": {"type": "string", "description": "The provider's raw value: OSRM 'type|modifier' or a Google Maneuver name."},
+        "maneuver": {"type": "string", "maxLength": 1024, "description": "The provider's raw value: OSRM 'type|modifier' or a Google Maneuver name."},
         "lanes": {
           "type": "array",
+          "maxItems": 32,
           "items": {
             "type": "object",
             "required": ["ind", "valid"],
-            "properties": {"ind": {"type": "array", "items": {"type": "string"}}, "valid": {"type": "boolean"}}
+            "properties": {"ind": {"$ref": "#/$defs/words"}, "valid": {"type": "boolean"}}
           }
         },
-        "lane_count": {"type": "integer", "minimum": 0},
+        "lane_count": {"type": "integer", "minimum": 0, "maximum": 32},
         "junction": {
           "type": "object",
           "properties": {
@@ -154,7 +158,7 @@
         },
         "oneway": {"type": "boolean"},
         "divided": {"type": "boolean"},
-        "exit": {"type": "string"},
+        "exit": {"$ref": "#/$defs/text"},
         "manual": {"type": "boolean"},
         "driving_side": {"$ref": "#/$defs/side"}
       }
@@ -180,17 +184,75 @@
           "type": "object",
           "required": ["type"],
           "properties": {
-            "type": {"type": "string"},
-            "modifier": {"type": "string"},
+            "type": {"$ref": "#/$defs/text"},
+            "modifier": {"$ref": "#/$defs/text"},
+            "instruction": {"$ref": "#/$defs/text"},
             "location": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "number"}}
           }
         },
-        "name": {"type": "string"},
+        "name": {"$ref": "#/$defs/name"},
+        "ref": {"$ref": "#/$defs/name"},
+        "destinations": {"$ref": "#/$defs/name"},
+        "exits": {"$ref": "#/$defs/text"},
         "distance": {"type": "number", "minimum": 0},
         "duration": {"type": "number", "minimum": 0},
-        "intersections": {"type": "array", "items": {"type": "object"}},
-        "bannerInstructions": {"type": "array", "items": {"type": "object", "required": ["primary"]}},
+        "intersections": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["location"],
+            "properties": {
+              "location": {"type": "array", "minItems": 2, "items": {"type": "number"}},
+              "bearings": {"type": "array", "items": {"type": "number"}},
+              "in": {"type": "integer", "minimum": 0},
+              "out": {"type": "integer", "minimum": 0},
+              "lanes": {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                  "type": "object",
+                  "required": ["valid"],
+                  "properties": {"indications": {"$ref": "#/$defs/words"}, "valid": {"type": "boolean"}}
+                }
+              }
+            }
+          }
+        },
+        "bannerInstructions": {"type": "array", "items": {"$ref": "#/$defs/banner"}},
         "driving_side": {"$ref": "#/$defs/side"}
+      }
+    },
+    "banner": {
+      "description": "A Mapbox banner instruction, as stock navd reads it. The car keeps only the fields below.",
+      "type": "object",
+      "required": ["primary", "distanceAlongGeometry"],
+      "properties": {
+        "distanceAlongGeometry": {"type": "number", "minimum": 0},
+        "primary": {"$ref": "#/$defs/bannerPart"},
+        "secondary": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/bannerPart"}]},
+        "sub": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/bannerPart"}]}
+      }
+    },
+    "bannerPart": {
+      "type": "object",
+      "properties": {
+        "text": {"type": ["string", "null"], "maxLength": 256},
+        "type": {"type": ["string", "null"], "maxLength": 1024},
+        "modifier": {"type": ["string", "null"], "maxLength": 1024},
+        "components": {
+          "type": ["array", "null"],
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "properties": {
+              "text": {"type": ["string", "null"], "maxLength": 256},
+              "type": {"type": ["string", "null"], "maxLength": 1024},
+              "active_direction": {"type": ["string", "null"], "maxLength": 1024},
+              "directions": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/words"}]},
+              "active": {"type": ["boolean", "null"]}
+            }
+          }
+        }
       }
     }
   }

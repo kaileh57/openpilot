@@ -10,8 +10,10 @@ import math
 import os
 import subprocess
 import sys
+import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,11 +22,11 @@ from openpilot.common.params import Params
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.turnpilot.events import ALERT_DURATION
-from openpilot.turnpilot.intent import TP_INTENT
+from openpilot.turnpilot.intent import NO_CAP, TP_INTENT
 from openpilot.turnpilot.nav import navd as navd_module
-from openpilot.turnpilot.nav.adapters import encode_polyline
+from openpilot.turnpilot.nav.adapters import POINTS_MAX, encode_polyline
 from openpilot.turnpilot.nav.link import REJECT_SHOW_S, ROUTE_KEY, STATUS_KEY, describe
-from openpilot.turnpilot.nav.navd import FAULT_TICKS, MIGRATED_KEY, PUBLISHES, SUBSCRIBES, NavD
+from openpilot.turnpilot.nav.navd import FAULT_TICKS, MIGRATED_KEY, MODEL_STATUS_KEY, NOTICE_WAIT_MAX_S, PUBLISHES, SUBSCRIBES, NavD
 from openpilot.turnpilot.nav.executor import ARRIVING
 from openpilot.turnpilot.nav.outputs import (ALERT_PENDING_MAX_S, CHIME_MARGIN_S, EVENT_IDS, MAX_MSG_BYTES, NAV_ROUTE_MAX_POINTS,
                                              RAW_SERVICE, Alert, AlertList, Counters, Guidance, join_parts)
@@ -34,6 +36,7 @@ from openpilot.turnpilot.nav.route_doc import PROVIDER, Reject, parse
 from openpilot.turnpilot.nav.tests import mini_schema
 from openpilot.turnpilot.nav.tests.test_position import car_state, gps_message
 from openpilot.turnpilot.nav.tests.test_route_doc import DEMO_OSM, FIXTURES, ORIGIN, app_doc, gz, load
+from openpilot.turnpilot.tests.test_nav_speed import Bench, EventNameSP
 
 STATUS_SCHEMA = mini_schema.load('status.v1.json')
 APP_V0 = FIXTURES / 'app_v0.json'
@@ -42,7 +45,7 @@ DEMO_NAME = 'Executive Way'
 EVENT_NAMES = {v: k for k, v in EVENT_IDS.items()}
 LEGS_RIGHT = [(0, 300), (90, 300), (0, 300)]
 LEGS_LEFT = [(0, 300), (270, 300), (0, 300)]
-LONG_ROUTE_POINTS = 50_000
+LONG_ROUTE_POINTS = POINTS_MAX - 5  # five lines, each repeating the last point of the one before: within POINTS_MAX
 REPO = Path(__file__).resolve().parents[4]
 
 
@@ -112,9 +115,9 @@ def route_doc(route_id: str, legs=None, provider: str = 'valhalla_osrm', **envel
 
 
 def long_route() -> dict:
-  """A gz document with LONG_ROUTE_POINTS points: north 1.1 m a point, zigzagging east and back 4.6 m every 10 points, so
-  10,000 points survive the 1 m simplification and navRoute needs its window."""
-  points = [(ORIGIN[0] + i * 1e-5, ORIGIN[1] + min(i % 10, 10 - i % 10) * 1e-5) for i in range(LONG_ROUTE_POINTS)]
+  """A gz document with LONG_ROUTE_POINTS points: north 2.2 m a point, zigzagging east and back 47 m every 10 points, so
+  about 10,000 points survive the 1 m simplification and navRoute needs its window, and RawData0 needs two parts."""
+  points = [(ORIGIN[0] + i * 2e-5, ORIGIN[1] + min(i % 10, 10 - i % 10) * 1e-4) for i in range(LONG_ROUTE_POINTS)]
   size = LONG_ROUTE_POINTS // 5
   lines = [points[max(k * size - 1, 0):(k + 1) * size] for k in range(5)]
   steps = [{'line': encode_polyline(line, 5), 'turn': 'Ahead', 'road': f'Road {k}'} for k, line in enumerate(lines)]
@@ -488,12 +491,13 @@ class TestProfile(NavdCase):
     h = self.harness(executor_factory=Stubs())
     h.send(load(DEMO_OSM))
     h.extra = [model_v2(h.t, big=False)]
-    h.drive(4.)  # after "Resuming route to ...", which has the prompt event for its ALERT_DURATION
+    # notices wait for a screen free of TurnPilot alerts, NOTICE_WAIT_MAX_S at most: the stub executor's alert is sustained
+    h.drive(NOTICE_WAIT_MAX_S + 1.)
     self.assertEqual([text for _, text in h.alerts()].count('Turn timing not calibrated for this model'), 1)
     self.assertNotIn('Model changed: turn timing not calibrated', [text for _, text in h.alerts()])
     h.extra = [model_v2(h.t, big=True)]  # a fallback the other way, or the big model loading late
-    h.drive(3.)
-    self.assertIn(('tpNavPrompt', 'Model changed: turn timing not calibrated'), h.alerts())
+    h.drive(NOTICE_WAIT_MAX_S + 1.)
+    self.assertIn(('tpNavInfo', 'Model changed: turn timing not calibrated'), h.alerts())  # a notice (K9)
     self.assertTrue(h.navd.profiles.big)
 
 
@@ -829,6 +833,136 @@ class TestOutputs(NavdCase):
     self.assertEqual(h.navd.cause, 'msgSize')
     h.drive(0.05)
     self.assertTrue(h.navd.fault)  # the refused route is retried, and refused, every tick
+
+
+SURROGATE = UnicodeEncodeError('utf-8', '\ud800', 0, 1, 'surrogates not allowed')
+
+
+class TestPublishGuard(NavdCase):
+  """NAV-1: nothing a document produces raises out of tick(), and every failure to publish is loud."""
+
+  def test_unencodable_alert_sends_the_fault_intent(self):
+    """An alert text capnp cannot encode (a document's lone surrogate in a road name): navd sends the minimal fault intent in
+    place of each intent it cannot build, with its counters unchanged, logs it once, and plannerd's NavSpeed hands back."""
+    class Unencodable(StubExecutor):
+      def step(self, progress, sm, now):
+        return replace(super().step(progress, sm, now), alerts=(Alert('tpNavInfo', 'Turn right: Road \ud800'),))
+
+    h = self.harness(executor_factory=Unencodable)
+    h.send(load(DEMO_OSM))
+    sent = len(h.intents())
+    with patch.object(navd_module.cloudlog, 'exception') as logged:
+      h.drive(2.)  # raised out of tick() before
+    intents = h.intents()[sent:]
+    self.assertEqual(len(intents), 40)  # one intent every tick
+    self.assertFalse(intents[0].fault)
+    last = intents[-1]
+    self.assertTrue(last.fault)
+    self.assertIn('UnicodeEncodeError', last.faultCause)
+    self.assertEqual((last.pulseSeq, last.laneNeedId, str(last.desire), last.vTarget, len(last.alerts)), (1, 1, 'none', NO_CAP, 0))
+    self.assertEqual(sum('intent not published' in str(c.args[0]) for c in logged.call_args_list), 1)
+    bench = Bench()
+    bench.send(h.pm.messages(TP_INTENT)[-1])
+    self.assertIn(EventNameSP.tpNavHandback, bench.step(10.))
+
+  def test_failing_instruction_faults(self):
+    """navInstruction is built once a second: a build that raises stays the tick's failure until one succeeds, so the
+    intent faults after FAULT_TICKS ticks, as for any other output, and clears once a build works."""
+    h = self.harness()
+    with patch.object(navd_module, 'nav_instruction_msg', side_effect=SURROGATE):
+      h.send(load(DEMO_OSM))
+      h.drive(0.05 * FAULT_TICKS)
+      self.assertTrue(h.navd.fault)
+      self.assertTrue(h.intents()[-1].fault)
+      self.assertTrue(h.navd.cause.startswith('navInstruction: UnicodeEncodeError'), h.navd.cause)
+      routes = len(h.pm.messages('navRoute'))
+      h.drive(10.5)
+      self.assertTrue(all(i.fault for i in h.intents()[-200:]))  # until a build works
+      self.assertGreater(len(h.pm.messages('navRoute')), routes)  # the other outputs keep going
+    h.drive(1.1)
+    self.assertFalse(h.intents()[-1].fault)
+
+  def test_unencodable_exception_under_the_real_logger(self):
+    """A step that raises with a document's lone surrogate in its message, under the real logger: the tick neither raises
+    nor stops publishing, and the fault cause the intent carries is escaped."""
+    class Raising(StubExecutor):
+      def step(self, progress, sm, now):
+        raise ValueError('Road \ud800')
+
+    h = self.harness(executor_factory=Raising)
+    h.send(load(DEMO_OSM))
+    sent = len(h.intents())
+    h.drive(0.05 * (FAULT_TICKS + 20))
+    intents = h.intents()[sent:]
+    self.assertEqual(len(intents), FAULT_TICKS + 20)
+    self.assertTrue(intents[-1].fault)
+    self.assertEqual(intents[-1].faultCause, 'ValueError: Road \\ud800')
+
+  def test_fault_cause_is_always_encodable(self):
+    self.assertEqual(navd_module.fault_cause(ValueError('road \ud800')), 'ValueError: road \\ud800')
+
+
+class TestModelStatusLog(NavdCase):
+  def test_any_status_keys_are_logged(self):
+    """NAV-15: the status is one logged value, so a key such as 'event' (the param is writable over BLE) fails no tick."""
+    h = self.harness()
+    h.params.put(MODEL_STATUS_KEY, {'event': 'x', 'layout': 'stock', 'q': 132}, block=True)
+    h.started = True
+    failures = []
+    for _ in range(40):  # 2 s: four polls
+      h.tick(dt=0.05)
+      failures.append(h.navd.failures)
+    self.assertEqual(max(failures), 0)
+    self.assertEqual(h.navd.model_status, {'event': 'x', 'layout': 'stock', 'q': 132})
+
+
+class TestQuickCancel(NavdCase):
+  """NAV-3: a cancel never waits behind the parse worker busy with an earlier document."""
+
+  def busy(self) -> tuple[Harness, threading.Event]:
+    h = self.harness()
+    h.send(load(DEMO_OSM))
+    release = threading.Event()
+    self.addCleanup(release.set)
+    real = navd_module.prepare
+
+    def slow(raw, pose):
+      if b'cancel' not in raw:
+        release.wait(10.)
+      return real(raw, pose)
+
+    self.enterContext(patch.object(navd_module, 'prepare', side_effect=slow))
+    h.params.put(ROUTE_KEY, route_doc('next', parent='fixture-demo-osm'), block=True)
+    h.navd.next_poll = -math.inf
+    h.tick()
+    self.assertFalse(h.navd.job.done())  # the worker parses the replacement
+    return h, release
+
+  def cancel(self, h: Harness, route_id: str) -> None:
+    h.params.put(ROUTE_KEY, {'v': 1, 'cancel': True, 'id': route_id}, block=True)
+    h.navd.next_poll = -math.inf
+    h.tick()
+
+  def test_cancel_overtakes_a_busy_worker(self):
+    h, release = self.busy()
+    self.cancel(h, 'fixture-demo-osm')
+    self.assertIsNone(h.navd.link.route)  # at once, the worker still busy
+    self.assertEqual(h.status['route']['state'], 'ended')
+    release.set()
+    h.navd.job.result()
+    h.tick(2)
+    self.assertIsNone(h.navd.job)
+    self.assertIsNone(h.navd.link.route)  # the replacement written before the cancel is dropped
+
+  def test_cancel_of_another_route_waits_its_turn(self):
+    h, release = self.busy()
+    self.cancel(h, 'some-other-route')
+    self.assertEqual(h.navd.link.current_id, 'fixture-demo-osm')
+    self.assertIsNotNone(h.navd.queued)
+    release.set()
+    h.navd.job.result()
+    h.tick()
+    self.assertEqual(h.navd.link.current_id, 'next')  # the replacement, then the cancel it does not match
 
 
 if __name__ == "__main__":

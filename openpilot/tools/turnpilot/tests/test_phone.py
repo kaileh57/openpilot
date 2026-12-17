@@ -21,7 +21,7 @@ from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.sunnypilot.system.ble import link as ble_link
 from openpilot.tools.turnpilot import phone as ph
 from openpilot.tools.turnpilot.phone import BleInprocLink, LinkError, LocalLink, NotTaken, Phone, PhoneError, SshLink, wrap
-from openpilot.turnpilot.nav.link import PHONE_KEY, ROUTE_KEY, STATUS_KEY
+from openpilot.turnpilot.nav.link import DESTINATION_KEY, PHONE_KEY, ROUTE_KEY, STATUS_KEY
 from openpilot.turnpilot.nav.maneuvers import derive
 from openpilot.turnpilot.nav.route_doc import MAX_DOC_BYTES, RouteDoc, doc_size, parse
 from openpilot.turnpilot.nav.tests import mini_schema
@@ -241,6 +241,41 @@ class TestPhone(PhoneCase):
     phone.watch(polls=2)
     self.assertEqual(len(router.calls), 1)  # one answer per request
 
+  def test_reroute_answered_after_the_param_was_removed(self):
+    """While rerouting the car keeps no route to put back, so it removes a refused document (NAV-5): the phone routes to the
+    trip it sent."""
+    self.car.onroad()
+    router = FakeRouter()
+    phone = self.car.phone(LocalLink(), router)
+    phone.send(load(DEMO_OSM))
+    h = self.car.h
+    h.navd.link.request_reroute('missedTurn', h.navd._context(h.t, True), avoid=1)
+    self.car.advance(0.)
+    with self.assertRaisesRegex(NotTaken, 'stale'):
+      phone.send({**load(DEMO_OSM), 'id': 'late', 'answers': 7})
+    self.assertIsNone(Params().get(ROUTE_KEY))
+    phone.watch(polls=1)
+    (_, _, destination, _), = router.calls
+    self.assertEqual(destination, DEMO_END)
+    self.assertEqual(self.car.route['state'], 'active')
+
+  def test_athena_destination_is_not_routed_to_an_old_trip(self):
+    """The trip memory serves a reroute only: a comma connect destination after a trip ended is routed to its own point."""
+    h = self.car.h
+    h.fix = (*DEMO_START, 0., 0., 1.)
+    router = FakeRouter()
+    phone = self.car.phone(LocalLink(), router)
+    phone.send(load(DEMO_OSM))
+    phone.cancel()
+    self.assertIsNone(Params().get(ROUTE_KEY))
+    athena = (DEMO_END[0] + 0.001, DEMO_END[1])
+    Params().put(DESTINATION_KEY, {'latitude': athena[0], 'longitude': athena[1]}, block=True)
+    self.car.advance(1.)
+    self.assertEqual(phone.status()['request']['kind'], 'route')
+    phone.watch(polls=1)
+    (_, _, destination, _), = router.calls
+    self.assertEqual(destination, athena)
+
   def test_watch_answers_a_bare_destination(self):
     h = self.car.h
     h.fix = (*DEMO_START, 0., 0., 1.)
@@ -253,6 +288,56 @@ class TestPhone(PhoneCase):
     self.assertEqual((heading, destination, exclude), (None, DEMO_END, ()))  # parked: no heading
     self.assertEqual((self.car.route['state'], self.car.route['answers']), ('active', 1))
     self.assertNotIn('parent', Params().get(ROUTE_KEY))
+
+  def test_new_trip_names_the_running_route_as_parent(self):
+    """NAV-10: onroad, a new trip replaces the route the car follows only with that route as parent (handshake rule 5)."""
+    self.car.onroad()
+    phone = self.car.phone(LocalLink())
+    phone.send(load(DEMO_OSM))
+    status = phone.send({**load(DEMO_OSM), 'id': 'trip-2'})
+    self.assertEqual((status['route']['id'], status['route']['state']), ('trip-2', 'active'))
+    self.assertEqual(Params().get(ROUTE_KEY)['parent'], 'fixture-demo-osm')
+
+  def test_cancel_then_new_trip_within_one_poll(self):
+    """NAV-10: the cancel and the new trip land in one 0.5 s poll, so navd reads only the trip. It replaces the route."""
+    self.car.onroad()
+    phone = self.car.phone(LocalLink())
+    phone.send(load(DEMO_OSM))
+    self.assertIsNone(phone.cancel(wait=0))
+    status = phone.send({**load(DEMO_OSM), 'id': 'trip-2'})
+    self.assertEqual((status['route']['id'], status['route']['state']), ('trip-2', 'active'))
+    self.assertEqual(self.car.h.navd.link.current_id, 'trip-2')
+
+  def test_bare_destination_names_the_running_route_as_parent(self):
+    self.car.onroad()
+    phone = self.car.phone(LocalLink())
+    phone.send(load(DEMO_OSM))
+    status = phone.send({'v': 1, 'id': 'd-3', 'destination': {'lat': DEMO_END[0], 'lon': DEMO_END[1]}})
+    self.assertEqual((status['route']['id'], status['route']['state']), ('d-3', 'pending'))
+
+  def test_wrapped_document_cannot_take_a_parent(self):
+    self.car.onroad()
+    phone = self.car.phone(LocalLink())
+    phone.send(load(DEMO_OSM))
+    with self.assertRaisesRegex(NotTaken, 'notParent'):
+      phone.send(wrap({**load(DEMO_OSM), 'id': 'trip-2'}, 'always'))
+    self.assertIn('warning: a gz document carries no parent', phone.out.getvalue())
+    # status shows the refusal for 10 s; the route the car holds is still named by NavDestination
+    self.assertEqual(phone.status()['route']['state'], 'rejected')
+    status = phone.send({**load(DEMO_OSM), 'id': 'trip-3'})
+    self.assertEqual((status['route']['id'], status['route']['state']), ('trip-3', 'active'))
+    self.assertEqual(Params().get(ROUTE_KEY)['parent'], 'fixture-demo-osm')
+
+  def test_one_answer_per_request_across_a_navd_restart(self):
+    """A restarted navd reopens its open request with the same seq and since_ms (NAV-5): the phone has answered it."""
+    phone = self.car.phone(LocalLink(), FakeRouter())
+    status = {'boot': 'b1', 'route': {'id': 'A', 'state': 'rerouting'},
+              'request': {'seq': 3, 'kind': 'reroute', 'reason': 'missedTurn', 'since_ms': 5, 'pose': None}}
+    with self.assertRaisesRegex(PhoneError, 'without a pose'):
+      phone.answer(status)
+    self.assertIsNone(phone.answer({**status, 'boot': 'b2'}))
+    with self.assertRaisesRegex(PhoneError, 'without a pose'):  # a new request, whatever its seq
+      phone.answer({**status, 'boot': 'b2', 'request': {**status['request'], 'since_ms': 9}})
 
   def test_request_without_a_pose_is_loud(self):
     phone = self.car.phone(LocalLink(), FakeRouter())

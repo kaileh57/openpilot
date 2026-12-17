@@ -31,6 +31,9 @@ It reports, against the plan's R5 pass criteria, per turn the intents describe (
   below -1.5, are reported as information only: the stock lead MPC brakes harder than -1.5 when a lead calls for it, and
   the achieved accel lags that braking for a few frames after turnPilot's command wins again;
 - every planner event (longitudinalPlanSP events) and its types: TurnPilot's must never change engagement.
+
+The stage 2 accel criterion (the planner's aTarget, and closed loop also the achieved accel, at least -1.5 on every frame,
+whatever source and candidate won) is kept beside the new one under old_verdicts; it does not set the exit status.
 """
 import argparse
 import json
@@ -343,7 +346,8 @@ def turns(run: Run, speeds: Sequence[tuple[float, bool]], profile: tuning.Profil
       'first_d': round(rows[0].d, 1), 'judged': min(d_odo) < ODO_FROM_M, 'stalled': stalled,
       'bind': None if bind is None else {'d': round(bind.d, 1), 'v': round(bind.v, 2), 't': round(bind.t, 2)},
       'turn_in': None if turn_in is None else {'d': round(turn_in.d, 2), 'v': round(turn_in.v, 3), 't': round(turn_in.t, 2),
-                                               'source': _source(turn_in.source), 'candidate': _candidate(turn_in.candidate)},
+                                               'source': _source(turn_in.source), 'candidate': _candidate(turn_in.candidate),
+                                               'v_target': round(turn_in.v_target, 3)},
       'navd_turn_in': None if navd_turn_in is None else {'d': round(navd_turn_in.d, 2), 'v': round(navd_turn_in.v, 3),
                                                          'x_before_turn_in': round(turn_in.x - navd_turn_in.x, 2) if turn_in else None},
       'turn_in_ok': turn_in is not None and tol is not None and not stalled and turn_in.v <= v_turn + tol,
@@ -424,6 +428,11 @@ def summarize(run: Run, log_: NavLog, doc: dict, closed_loop: bool, profile: tun
     'events': events(run),
   }
   result['verdicts'] = verdicts(result, accel_min)
+  # the stage 2 definition, kept beside the new one: it does not set the PASS/FAIL lines or the exit status
+  result['old_verdicts'] = {'accel_at_least_min_every_frame': {
+    'pass': result['below_frames'] == 0,
+    'measured': {'below_frames': result['below_frames'], 'min_a_target': result['min_a_target'], 'min_a': result['min_a'],
+                 'below_by_candidate': result['below_by_candidate']}}}
   return result
 
 
@@ -447,6 +456,8 @@ def report(result: dict, out=None) -> None:
   print(f"  events {result['events']}", file=out)
   for name, v in result['verdicts'].items():
     print(f"  {'PASS' if v['pass'] else 'FAIL'} {name}", file=out)
+  for name, v in result.get('old_verdicts', {}).items():
+    print(f"  ({'PASS' if v['pass'] else 'FAIL'} {name}, stage 2 definition: {v['measured']})", file=out)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

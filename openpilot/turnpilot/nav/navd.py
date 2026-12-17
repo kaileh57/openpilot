@@ -19,24 +19,29 @@ AutoLaneChangeTimer, and one ResumePrompt shared by every executor and navd. Wit
   - builds an executor only once CarParams is read and every executor input is arriving; a route that waits longer than
     START_WAIT_S says why, and an input that stops arriving while a route executes is announced;
   - tells the executor about modelV2.big flips, logs its maneuver events, keeps its Q current, and keeps stepping it after
-    a committed turn ends until that turn's speed cap and over-rotation watch end (at most WIND_HOLD_S), holding
+    a maneuver ends until its speed cap (and a committed turn's over-rotation watch) ends, at most WIND_HOLD_S, holding
     replacements and cancels so long, and off-route and GPS-lost handling with them (link._progress);
-  - runs the "Car holding: press RES when clear" prompt itself whenever no executor steps.
+  - runs the "Car holding: press RES when clear" prompt itself while it follows a route and no executor steps;
+  - checks that plannerd applies its cap (longitudinalPlanSP): while it does not, no edge goes out (_check_cap).
 Without one (the WP5 seam tests), executor_factory=None publishes idle guidance.
 
-navd also watches TurnPilotModelStatus (an unknown runner layout, a failed clear, or a published clearSeq the desire helper
-never applied: "Turn memory clear unsupported on this model", once per drive) and managerState ("Map display stopped" when
-mapsd should run and does not, once per drive). Every alert, the executor's, the link's and navd's own, goes through one
-AlertList, which takes each event's alerts one at a time and never replaces one waiting (K9); the executor's go ahead of
-navd's and the link's notices.
+With no route navd behaves as stock (DRV-1): it lists no alert and never sets holdPrompt. While it follows a route it also
+watches TurnPilotModelStatus (an unknown runner layout, a failed clear, or a published clearSeq the desire helper never
+applied: "Turn memory clear unsupported on this model", once per drive) and managerState ("Map display stopped" when mapsd
+should run and does not, once per drive). Every alert, the executor's, the link's and navd's own, goes through one
+AlertList, which takes each event's alerts one at a time and never replaces one waiting (K9). navd's notices are on
+tpNavInfo and wait for a screen free of other TurnPilot alerts (_post_notice), so they never hold a turn prompt back.
 
-A tick that raises, or a message `safe_send` refuses, is logged; three in a row set the intent's `fault` with the cause, which
-every consumer treats as navd stopped. navd itself keeps running, and it never disengages openpilot (D15).
+A tick that raises, an output that cannot be built, or a message `safe_send` refuses, is logged; three in a row set the
+intent's `fault` with the cause, which every consumer treats as navd stopped. An intent that cannot be built is replaced by
+the minimal fault intent, so nothing a document holds raises out of tick() (NAV-1). navd itself keeps running, and it never
+disengages openpilot (D15).
 """
 import json
 import math
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -50,14 +55,14 @@ from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLan
 from openpilot.turnpilot.intent import TP_INTENT
 from openpilot.turnpilot.nav import lanes, position, tuning
 from openpilot.turnpilot.nav.executor import DEFAULT_Q, Executor
-from openpilot.turnpilot.nav.link import (BLE_STATUS_KEY, DESTINATION_KEY, EXECUTING, PHONE_KEY, ROUTE_KEY, Context, Link, Route,
-                                          prepare)
+from openpilot.turnpilot.nav.link import (BLE_STATUS_KEY, DESTINATION_KEY, EXECUTING, PHONE_DISCONNECTED, PHONE_KEY, ROUTE_KEY,
+                                          Context, Link, Route, prepare)
 from openpilot.turnpilot.nav.outputs import (RAW_SERVICE, Alert, AlertList, Counters, Guidance, Listing, Outputs, idle_guidance,
                                              intent_msg, nav_instruction_msg, next_maneuver)
 from openpilot.turnpilot.nav.position import Position, Progress, newest_fix
 from openpilot.turnpilot.nav.providers import WITHHOLD_NOTHING
 from openpilot.turnpilot.nav.resume import RES_TEXT, ResumePrompt
-from openpilot.turnpilot.nav.route_doc import Pose, RouteDoc
+from openpilot.turnpilot.nav.route_doc import CANCEL, Control, Pose, RouteDoc
 
 # 20 Hz onroad and offroad. plannerd's NavSpeed counts intent older than intent.stale_s (0.5 s) as navd stopped and raises
 # tpNavHandback, and plannerd runs while navd is still offroad at drive start and already offroad at shutdown, so a 2 Hz
@@ -79,22 +84,40 @@ LANE_TIMER_KEY = 'AutoLaneChangeTimer'
 POLLED = (PHONE_KEY, BLE_STATUS_KEY, DESTINATION_KEY, 'IsOffroad', 'ChestnutRetry', 'OnroadCycleRequested', LANE_TIMER_KEY, RHD_KEY,
           MODEL_STATUS_KEY)
 EXECUTOR_INPUTS = ('carState', 'carControl', 'controlsState', 'modelV2', 'longitudinalPlan', 'radarState', 'deviceMotion')
-SUBSCRIBES = (*position.SERVICES, *EXECUTOR_INPUTS, 'deviceState', 'selfdriveState', 'managerState')
+# plannerd's plan: whether NavSpeed applies navd's cap. Not an executor input: the replay harnesses do not feed it, and a plan
+# never seen says nothing (see _check_cap)
+PLAN_SP = 'longitudinalPlanSP'
+SUBSCRIBES = (*position.SERVICES, *EXECUTOR_INPUTS, 'deviceState', 'selfdriveState', 'managerState', PLAN_SP)
 PUBLISHES = ('navInstruction', 'navRoute', TP_INTENT, RAW_SERVICE)
 MAPSD = 'mapsd'
 UNKNOWN_LAYOUT = 'unknown'  # modeld_hooks.UNKNOWN (importing modeld_hooks pulls in tinygrad)
-PROMPT = 'tpNavPrompt'
-MODEL_CHANGED = Alert(PROMPT, 'Model changed: turn timing not calibrated')
-UNCALIBRATED = Alert(PROMPT, 'Turn timing not calibrated for this model')
-CLEAR_UNSUPPORTED = Alert(PROMPT, 'Turn memory clear unsupported on this model')
-MAP_STOPPED = Alert(PROMPT, 'Map display stopped')
-NO_SPEED_CONTROL = Alert(PROMPT, 'Turn speed control unavailable')
+# The cap check. NavSpeed follows an intent at most intent.stale_s (0.5 s) old, so the planner's target is held against the
+# highest cap navd published in the last CAP_WINDOW_S; CAP_TOL covers Float32 in longitudinalPlanSP.
+CAP_WINDOW_S = 0.5
+CAP_TOL = 0.05  # m/s
+CAP_LOST_TICKS = 3  # ticks in a row of the planner's target above every recent cap: plannerd does not apply it
+CAP_BACK_TICKS = 10  # ticks in a row of turnPilot binding at a recent cap: plannerd applies it again
+NOTICE_WAIT_MAX_S = 10.  # a notice waits at most this long for a screen free of TurnPilot alerts (a sustained RES prompt)
+QUICK_CANCEL_BYTES = 512  # a plain cancel document no larger than this is read on the loop while the parse worker is busy
+INFO, PROMPT, HANDBACK, TAKE_CONTROL = 'tpNavInfo', 'tpNavPrompt', 'tpNavHandback', 'tpNavTakeControl'
+# navd's notices go on tpNavInfo, so they never hold a turn prompt back (each alert of an event waits its turn, K9). What the
+# driver must act on for the upcoming turn stays on tpNavPrompt, and what ends navigation on tpNavHandback.
+MODEL_CHANGED = Alert(INFO, 'Model changed: turn timing not calibrated')
+UNCALIBRATED = Alert(INFO, 'Turn timing not calibrated for this model')
+CLEAR_UNSUPPORTED = Alert(INFO, 'Turn memory clear unsupported on this model')
+MAP_STOPPED = Alert(INFO, 'Map display stopped')
+NO_SPEED_CONTROL = Alert(INFO, 'Turn speed control unavailable')
 RES_PROMPT = Alert(PROMPT, RES_TEXT)
+CAP_LOST = Alert(HANDBACK, 'Turn speed control lost: you take the turns')
+CAP_LOST_MID_TURN = Alert(TAKE_CONTROL, 'TAKE CONTROL', 'Turn speed control lost')
+CAP_BACK = Alert(INFO, 'Turn speed control back')
+# the link's notices that navd lists on tpNavInfo too (link.py raises them on tpNavPrompt)
+LINK_NOTICES = (PHONE_DISCONNECTED.text1,)
 
 
 def degraded(missing: str) -> Alert:
   """A route that cannot run, or runs on data that stopped arriving, says which (a service, or CarParams)."""
-  return Alert(PROMPT, f'Navigation degraded: no {missing}')
+  return Alert(INFO, f'Navigation degraded: no {missing}')
 
 
 class Tracker(Protocol):
@@ -126,6 +149,15 @@ def read_bytes(path: str) -> bytes | None:
     return None
 
 
+def fault_cause(e: BaseException) -> str:
+  """The cause an intent carries: always encodable, whatever text the exception holds (a document's own strings included)."""
+  try:
+    text = f'{type(e).__name__}: {e}'
+  except Exception:
+    text = type(e).__name__
+  return text.encode('utf-8', 'backslashreplace').decode('utf-8')[:200]
+
+
 def pilot(sd) -> str:
   if sd.state == 'overriding':
     return 'Overriding'
@@ -141,6 +173,33 @@ def car_section(sm, lane_timer: object) -> dict | None:
   return {'pilot': pilot(sm['selfdriveState']), 'blinker': 'Left' if cs.leftBlinker else 'Right' if cs.rightBlinker else None,
           'blindSpot': 'Left' if cs.leftBlindspot else 'Right' if cs.rightBlindspot else None,
           'laneTimer': lane_timer if isinstance(lane_timer, int) else 0}
+
+
+class LateralOff:
+  """The SubMaster as the executor sees it while plannerd does not apply navd's cap (NavD._check_cap): carControl.latActive
+  reads False, everything else is the real message. The executor then sends no edge (_edge_ok), holds its too-fast skip
+  until lateral is back, keeps its prompts going out by distance, and judges a turn the car reaches unpulsed by what the car
+  does (ladder K6): taken by the driver, or missed and rerouted."""
+
+  def __init__(self, sm) -> None:
+    self._sm = sm
+
+  def __getitem__(self, service: str):
+    msg = self._sm[service]
+    return _NoLateral(msg) if service == 'carControl' else msg
+
+  def __getattr__(self, name: str):
+    return getattr(self._sm, name)
+
+
+class _NoLateral:
+  latActive = False
+
+  def __init__(self, msg) -> None:
+    self._msg = msg
+
+  def __getattr__(self, name: str):
+    return getattr(self._msg, name)
 
 
 @dataclass
@@ -191,13 +250,24 @@ class NavD:
     self.following_since = math.inf  # when the tracker started on the followed route
     self.progress: Progress | None = None
     self.stepped = False  # the executor stepped this tick
-    self.wound: tuple[object, float] | None = None  # (the ended turn, when navd first saw it ended) while winding
+    # (the ended maneuvers, when navd first saw the newest of them end) while winding
+    self.wound: tuple[tuple[object, ...], float] | None = None
     self.winding = False  # after this tick's step, see _winding
+    self.caps: deque[tuple[float, float]] = deque()  # (time, vTarget) of each intent sent in the last CAP_WINDOW_S
+    self.cap_lost = False  # plannerd does not apply navd's cap: no edge goes out (see _check_cap)
+    self.cap_over = self.cap_back = 0  # ticks in a row of the planner's target above the caps, of turnPilot binding at them
+    self.cap_told = False  # this loss of the cap has been announced
+    self.superseded = False  # a cancel read on the loop took the place of the document the worker parses (_quick_cancel)
+    self.publish_error = ''  # why the last intent could not be built or sent ('' when it was)
+    self.output_error = ''  # this tick's failed navRoute, navInstruction or RawData0 output, see _publish
+    self.instruction_error = ''  # the last navInstruction build failed: until one succeeds (it is built once a second)
+    self.failing: set[str] = set()  # outputs whose failure is logged, until they work again
     self.gate: Listing | None = None  # a prompt the driver hears before the executor arms anything
     self.model_status: dict | None = None
     self.drive_status: dict | None = None  # the first TurnPilotModelStatus read this drive: maybe the last drive's
     self.clear_check: tuple[int, float] | None = None  # (clearSeq, deadline) the desire helper must report applied
     self.told: set[Alert] = set()  # once-per-drive prompts already raised this drive
+    self.notices: list[tuple[Alert, float]] = []  # (notice, when queued) waiting for a free screen (_post_notice)
     self.onroad = False
     self.onroad_since = -math.inf
     self.selfdrive_at = -math.inf
@@ -223,15 +293,19 @@ class NavD:
     return self.failures >= FAULT_TICKS
 
   def _winding(self, now: float) -> bool:
-    """The WP7 executor's last committed turn ended, and its speed cap (to 10 m past the vertex) and over-rotation watch
-    (30 m of odometer) still run, for at most WIND_HOLD_S: until then navd keeps stepping that executor whatever the link
-    does, and the link holds replacements and cancels as for a committed turn."""
-    watch = self.executor.watch if isinstance(self.executor, Executor) else None
-    if watch is None:
+    """A maneuver of the WP7 executor ended and its speed cap still runs: a committed turn's to 10 m past the vertex with
+    its over-rotation watch (30 m of odometer, executor.watch), or the cap of a maneuver that ended without a pulse, to 10
+    m past its vertex by odometry (executor.passing). For at most WIND_HOLD_S after the newest of them ended, navd keeps
+    stepping that executor whatever the link does, and the link holds replacements and cancels as for a committed turn."""
+    ex = self.executor
+    ended = tuple(t for t in (ex.watch, ex.passing) if t is not None) if isinstance(ex, Executor) else ()
+    if not ended:
       self.wound = None
       return False
-    if self.wound is None or self.wound[0] is not watch:
-      self.wound = (watch, now)
+    if self.wound is None or any(all(t is not seen for seen in self.wound[0]) for t in ended):
+      self.wound = (ended, now)  # a maneuver that ended since: its own hold
+    else:
+      self.wound = (ended, self.wound[1])  # one of them released its cap: the hold runs on
     return now - self.wound[1] < WIND_HOLD_S
 
   def close(self) -> None:
@@ -240,18 +314,46 @@ class NavD:
   # The loop
 
   def tick(self, now: float) -> None:
-    """One loop iteration at `now` (time.monotonic(), the clock of sm.recv_time), after sm.update()."""
+    """One loop iteration at `now` (time.monotonic(), the clock of sm.recv_time), after sm.update(). Nothing raises out of
+    it, whatever a document holds (NAV-1): a failed step counts toward the fault, and an intent that cannot be built or sent
+    is replaced by the minimal fault intent (_publish_fault)."""
     try:
       self._step(now)
-      cause = self.outputs.cause
+      cause = self.outputs.cause or self.output_error or None
     except Exception as e:
       cloudlog.exception('navd: tick failed')
-      cause = f'{type(e).__name__}: {e}'[:200]
+      cause = fault_cause(e)
     self.failures = 0 if cause is None else self.failures + 1
     self.cause = cause or ''
     if self.failures == FAULT_TICKS:
       cloudlog.error(f'navd: fault: {self.cause}')
-    self._publish_intent(now)
+    try:
+      self._publish_intent(now)
+      self.publish_error = ''
+    except Exception as e:
+      self._publish_fault(now, e)
+
+  def _publish_fault(self, now: float, e: Exception) -> None:
+    """The intent could not be built or sent, e.g. a document's string capnp cannot encode: send the minimal fault intent
+    in its place, so every consumer treats navd as stopped. NavSpeed raises tpNavHandback (loud, with a chime) and holds a
+    committed turn's cap by dead reckoning, and the desire helper drops the desire and finishes a committed turn on its own.
+    The counters carry on unchanged, because consumers act on every change. Logged once per run of failed ticks."""
+    cause = fault_cause(e)
+    first = not self.publish_error
+    self.publish_error = cause
+    if first:
+      cloudlog.exception(f'navd: intent not published, sending the fault intent: {cause}')
+    try:
+      gps, std = self._gps(now)
+    except Exception:
+      gps, std = position.LOST, math.inf
+    try:
+      msg = intent_msg(idle_guidance(self.counters), route_id='', state='idle', gps=gps, position_std=std, fault=True,
+                       fault_cause=cause, alerts=[], request_seq=0)
+      self.outputs.send(TP_INTENT, msg)
+    except Exception:
+      if first:
+        cloudlog.exception('navd: the fault intent was not sent either')
 
   def _step(self, now: float) -> None:
     dt = 0. if self.last_tick is None else now - self.last_tick
@@ -267,6 +369,7 @@ class NavD:
     self._poll(ctx)
     self._collect(ctx)
     self.link.check_mirror(ctx, started)
+    self._check_cap(now)
     self._track(ctx)
     self._profile(now)
     self._watch_mapsd(now)
@@ -277,7 +380,11 @@ class NavD:
     for alert in self.guidance.alerts:  # the executor's, and the RES prompt: time-critical
       self.alerts.raise_alert(alert, now, urgent=True)
     for alert in self.link.take_alerts():
-      self.alerts.raise_alert(alert, now)
+      if alert.text1 in LINK_NOTICES:
+        self._notice(replace(alert, event=INFO), now)
+      else:
+        self.alerts.raise_alert(alert, now)
+    self._post_notice(now)
     self.link.write_status(ctx, self.guidance)
     self._publish(ctx)
 
@@ -295,8 +402,11 @@ class NavD:
     self.gate = None
     self.alerts = AlertList()  # an alert raised on the other side of the transition is no longer news
     self.told = set()
+    self.notices = []
     self.drive_status = None
     self.clear_check = None
+    self.caps.clear()
+    self.cap_lost, self.cap_over, self.cap_back, self.cap_told = False, 0, 0, False
     if self.car is not None:
       self.car.params = None  # the manager clears CarParams at the onroad transition, and card writes this drive's
     if self.onroad:
@@ -306,13 +416,39 @@ class NavD:
     else:
       self.link.on_offroad()
 
-  def _once(self, alert: Alert, now: float, cause: str = '') -> None:
-    """A prompt the driver hears at most once per drive, logged with its cause when raised."""
+  def _once(self, alert: Alert, now: float, cause: str = '', any_time: bool = False) -> None:
+    """A notice the driver hears at most once per drive, logged with its cause when raised. Only while navd follows a route
+    (unless any_time): with no route navd lists nothing, as stock (DRV-1), and a condition that holds is raised once a route
+    is followed."""
+    if not any_time and self.tracking is None:
+      return
     if alert not in self.told:
       self.told.add(alert)
-      self.alerts.raise_alert(alert, now)
+      self._notice(alert, now)
       if cause:
         cloudlog.error(f'navd: {alert.text1}: {cause}')
+
+  def _notice(self, alert: Alert, now: float) -> None:
+    """A notice of navd's (tpNavInfo, K9): it waits in navd until no TurnPilot alert is on selfdrived's screen, because
+    selfdrived shows the alert that started last among equal priorities, so a notice listed together with a prompt would
+    never be seen. A prompt raised while a notice is up shows at once, over it. Nothing waiting is dropped."""
+    if all(alert != waiting for waiting, _ in self.notices):
+      self.notices.append((alert, now))
+
+  def _post_notice(self, now: float) -> None:
+    """The next notice goes out once no TurnPilot alert of navd's is listed or waiting and the last one has left the
+    screen (AlertList.free_at: ALERT_DURATION after it started, with CHIME_MARGIN_S to spare), one at a time. Never over a
+    prompt, skip, handback or take-control alert: a sustained one (the RES prompt) holds notices back until it ends. Only
+    other notices, e.g. one the executor or the link sustains, are passed after NOTICE_WAIT_MAX_S: the notice then queues on
+    tpNavInfo, where AlertList gives each alert its turn."""
+    if not self.notices:
+      return
+    alerts = self.alerts
+    busy = {*alerts.entries, *alerts.waiting} | {e for e, t in alerts.free_at.items() if t > now}
+    if busy - {INFO}:
+      return
+    if not busy or now - self.notices[0][1] >= NOTICE_WAIT_MAX_S:
+      alerts.raise_alert(self.notices.pop(0)[0], now)
 
   # Documents and params
 
@@ -324,7 +460,7 @@ class NavD:
     if raw != self.last_raw:
       self.last_raw = raw
       if raw is not None:
-        self._submit(raw, ctx.pose if ctx.onroad else None)
+        self._submit(raw, ctx)
     values = {key: self.params.get(key) for key in POLLED}
     self.lane_timer = values[LANE_TIMER_KEY]
     if (destination := self.link.poll(ctx, values)) is not None:
@@ -349,9 +485,9 @@ class NavD:
     clear. A report that lands after the deadline does not take back the prompt. The param is cleared only at manager
     start, so a failed clear counts only once the status has changed this drive."""
     status = status if isinstance(status, dict) else {}
-    if status != self.model_status:
-      cloudlog.event('turnpilot.model_status', **status)
-    self.model_status = status
+    changed, self.model_status = status != self.model_status, status
+    if changed:  # one value: the param is writable over BLE, and a key such as 'event' must not fail the tick (NAV-15)
+      cloudlog.event('turnpilot.model_status', status=status)
     if self.drive_status is None:
       self.drive_status = status
     q = status.get('q')
@@ -373,27 +509,64 @@ class NavD:
         cloudlog.event('turnpilot.clear_baseline', clear_seq=seq, status=status)
       elif now > deadline:
         self.clear_check = None
-        self._once(CLEAR_UNSUPPORTED, now, f'clearSeq {seq} not applied within {CLEAR_CONFIRM_S} s: {status}')
+        # navd's own clear, published while it followed a route: announced even if the route has just ended
+        self._once(CLEAR_UNSUPPORTED, now, f'clearSeq {seq} not applied within {CLEAR_CONFIRM_S} s: {status}', any_time=True)
 
-  def _submit(self, raw: bytes, pose: Pose | None) -> None:
-    if self.job is not None:
-      self.queued = (raw, pose)
-    else:
+  def _submit(self, raw: bytes, ctx: Context) -> None:
+    pose = ctx.pose if ctx.onroad else None
+    if self.job is None:
       self.job, self.job_raw = self.pool.submit(prepare, raw, pose), raw
+    elif not self._quick_cancel(raw, ctx):
+      self.queued = (raw, pose)
+
+  def _quick_cancel(self, raw: bytes, ctx: Context) -> bool:
+    """NAV-3: a cancel must not wait behind the worker, which can be busy for seconds with a large document. A small plain
+    (not gz) document that is a cancel the link takes now (no id, or the current or pending id) is parsed on the loop with the
+    same parse and offered at once. The documents written before it, the one the worker parses and any queued, are then
+    superseded and dropped: the route param has moved on past them, as when a queued document gives way to a newer one.
+    Anything else waits its turn: a gz document is never inflated on the loop."""
+    if len(raw) > QUICK_CANCEL_BYTES:
+      return False
+    try:
+      doc = json.loads(raw)
+    except ValueError:
+      return False
+    if not isinstance(doc, dict) or 'cancel' not in doc or 'gz' in doc:
+      return False
+    try:
+      prepared = prepare(raw, None)
+    except Exception:
+      cloudlog.exception('navd: a small cancel failed to parse on the loop; it waits for the worker')
+      return False
+    result, link = prepared.result, self.link
+    pending = link.destination.id if link.destination is not None else None
+    if not (isinstance(result, Control) and result.kind == CANCEL and (result.id is None or result.id in (link.current_id, pending))):
+      return False
+    self.superseded, self.queued = True, None
+    cloudlog.event('turnpilot.quick_cancel', cancel_id=result.id, route_id=link.current_id)
+    self._offer(prepared, raw, ctx)
+    return True
 
   def _collect(self, ctx: Context) -> None:
     if self.job is None or not self.job.done():
       return
     job, raw, self.job = self.job, self.job_raw, None
+    superseded, self.superseded = self.superseded, False
     if self.queued is not None:
-      self._submit(*self.queued)
-      self.queued = None
+      queued, self.queued = self.queued, None
+      self.job, self.job_raw = self.pool.submit(prepare, *queued), queued[0]
+    if superseded:  # a cancel read on the loop took its place
+      cloudlog.event('turnpilot.route_superseded', bytes=len(raw), failed=job.exception() is not None)
+      return
     try:
       prepared = job.result()
     except Exception:
       self.link.unusable(ctx.now)  # status and tpNavSkip say so; the exception fails this tick
       self._put_back(raw, ctx.now)
       raise
+    self._offer(prepared, raw, ctx)
+
+  def _offer(self, prepared, raw: bytes, ctx: Context) -> None:
     if not self.link.offer(prepared, ctx):
       self._put_back(raw, ctx.now)
 
@@ -457,7 +630,8 @@ class NavD:
       else:
         if isinstance(self.executor, Executor):
           self.executor = None
-        self.alerts.raise_alert(MODEL_CHANGED, now)
+        if self.tracking is not None:  # with no route, nothing is listed, as stock
+          self._notice(MODEL_CHANGED, now)
     if not self.profiles.profile.calibrated and self.tracking is not None:
       self._once(UNCALIBRATED, now)
 
@@ -468,6 +642,39 @@ class NavD:
     for proc in self.sm['managerState'].processes:
       if proc.name == MAPSD and proc.shouldBeRunning and not proc.running:
         self._once(MAP_STOPPED, now, f'exit code {proc.exitCode}')
+
+  def _check_cap(self, now: float) -> None:
+    """Whether plannerd applies navd's cap; while it does not, the executor sends no edge (LateralOff), and the driver hears
+    why when it next steps. plannerd takes the lowest of its targets, turnPilot's among them (U13), so while NavSpeed applies
+    the cap, longitudinalPlanSP.vTarget is never above the cap of an intent it can be following: the highest cap navd sent in
+    the last CAP_WINDOW_S. A target above that on CAP_LOST_TICKS plans in a row means NavSpeed is not applying it: a NavSpeed
+    fault (stock outputs for the episode), or navd's intent stale or faulted as NavSpeed sees it. A level, not NavSpeed's
+    handback: that is raised once per episode, and navd's own handbacks reach longitudinalPlanSP.events too. A target at or
+    below the caps says nothing while another target is lower, so the loss holds until turnPilot is seen binding at a recent
+    cap on CAP_BACK_TICKS plans in a row. Only with openpilot longitudinal: without it NavSpeed never binds and the executor
+    assumes no cap. A plan never seen, or no longer arriving, says nothing: the replays do not feed one, and a dead plannerd
+    shows as a stale longitudinalPlan, an executor input."""
+    if (self.car is None or not self.car.long_control or not self.sm.seen[PLAN_SP] or not self.sm.updated[PLAN_SP] or
+        now - self.sm.recv_time[PLAN_SP] > INPUT_STALE_S or not self.caps):
+      return
+    plan = self.sm[PLAN_SP]
+    low, high = min(cap for _, cap in self.caps), max(cap for _, cap in self.caps)
+    if plan.vTarget > high + CAP_TOL:
+      self.cap_over, self.cap_back = self.cap_over + 1, 0
+    elif plan.longitudinalPlanSource == 'turnPilot' and plan.vTarget >= low - CAP_TOL:
+      self.cap_over, self.cap_back = 0, self.cap_back + 1
+    else:
+      self.cap_over = self.cap_back = 0
+    if not self.cap_lost and self.cap_over >= CAP_LOST_TICKS:
+      self.cap_lost = True
+      cloudlog.error(f'navd: plannerd does not apply the turn speed cap: target {plan.vTarget:.2f} m/s, ' +
+                     f'caps {low:.2f} to {high:.2f} m/s, source {plan.longitudinalPlanSource}')
+    elif self.cap_lost and self.cap_back >= CAP_BACK_TICKS:
+      self.cap_lost = False
+      cloudlog.event('turnpilot.cap_back', announced=self.cap_told)
+      if self.cap_told and self.tracking is not None:
+        self._notice(CAP_BACK, now)
+      self.cap_told = False
 
   def _gate_open(self, now: float) -> bool:
     """The resume prompt goes out, and finishes its listing, before the executor steps (plan 3.2)."""
@@ -500,7 +707,14 @@ class NavD:
 
   def _step_executor(self, now: float) -> None:
     self.stepped = True
-    guidance = self.executor.step(self.progress, self.sm, now)
+    if self.cap_lost and not self.cap_told:
+      self.cap_told = True
+      committed = isinstance(self.executor, Executor) and self.executor.committed
+      self.alerts.raise_alert(CAP_LOST_MID_TURN if committed else CAP_LOST, now, urgent=True)
+      cloudlog.error(f'navd: turn speed control lost, no further edges (committed={committed})')
+    # without the cap the executor sees openpilot lateral off: no edge goes out, the prompts still do, and a turn the car
+    # reaches unpulsed is judged by what the car does (the driver takes it, or it is missed and rerouted)
+    guidance = self.executor.step(self.progress, LateralOff(self.sm) if self.cap_lost else self.sm, now)
     self._take_counters(guidance.counters, now)
     self.guidance = guidance
     if isinstance(self.executor, Executor):
@@ -512,9 +726,12 @@ class NavD:
         self._degraded(stale, now)
 
   def _idle(self, now: float) -> Guidance:
-    """No executor steps: no desire and no cap, but the RES prompt still runs onroad with openpilot longitudinal (plan 5.10)."""
+    """No executor steps: no desire and no cap. The RES prompt still runs, with openpilot longitudinal, while navd follows a
+    route the link executes (plan 5.10), e.g. before the executor is built or while the resume prompt finishes. With no
+    route it never does (DRV-1): holdPrompt stays false, so U19 leaves stock's silent resumeRequired banner as it is."""
     guidance = idle_guidance(self.counters)
-    if self.onroad and self.car is not None and self.car.long_control and self.car.resume.update(self.sm, now):
+    wants_go = self.onroad and self.car is not None and self.car.long_control and self.car.resume.update(self.sm, now)
+    if wants_go and self.tracking is not None and self.link.executing:
       return replace(guidance, hold_prompt=True, alerts=(RES_PROMPT,))
     return guidance
 
@@ -530,14 +747,44 @@ class NavD:
   # Publishing
 
   def _publish(self, ctx: Context) -> None:
+    """navRoute, navInstruction and RawData0. One that raises (a document's string capnp cannot encode) stops neither the
+    others nor the intent: it fails the tick with its cause, and FAULT_TICKS failed ticks in a row fault the intent, which is
+    loud. navInstruction is built once a second, so a build that raised stays the tick's failure until a build succeeds, or
+    the fault would never come. Each output's failure is logged once until it works again."""
     route = self.link.route
     drawn = route if route is not None and route.executable and route.prepared.path is not None else None
     s = self.progress.s if self.progress is not None and self.tracking is route else 0.
-    self.outputs.route(ctx.now, drawn.doc.id if drawn else None, drawn.prepared.path if drawn else None, s)
-    self.outputs.instruction(ctx.now, self._instruction)
+    errors = [
+      self._output('navRoute', lambda: self.outputs.route(ctx.now, drawn.doc.id if drawn else None,
+                                                          drawn.prepared.path if drawn else None, s)),
+      self._output('navInstruction', lambda: self.outputs.instruction(ctx.now, self._build_instruction)) or self.instruction_error,
+      self._output(RAW_SERVICE, lambda: self._raw(route)),
+    ]
+    self.output_error = next((e for e in errors if e), '')
+
+  def _output(self, service: str, send: Callable[[], None]) -> str:
+    try:
+      send()
+    except Exception as e:
+      if service not in self.failing:
+        self.failing.add(service)
+        cloudlog.exception(f'navd: {service} failed')
+      error = f'{service}: {fault_cause(e)}'
+      if service == 'navInstruction':
+        self.instruction_error = error
+      return error
+    if service != 'navInstruction' or not self.instruction_error:
+      self.failing.discard(service)
+    return ''
+
+  def _raw(self, route: Route | None) -> None:
     if self.onroad and route is not None and route.executable:
       self.outputs.log_route(route.doc.id, route.prepared.parts)
     self.outputs.raw_tick()
+
+  def _build_instruction(self):
+    self.instruction_error = ''  # a build is due: its result, or its send's (_output), stands until the next one
+    return self._instruction()
 
   def _instruction(self):
     route, progress = self.tracking, self.progress
@@ -560,12 +807,16 @@ class NavD:
     route_id = link.current_id or (link.destination.id if link.destination is not None else None) or ''
     relayed = now - self.selfdrive_at <= SELFDRIVE_FRESH_S
     alerts = self.alerts.listed(now, relayed)
-    # U19 hides stock resumeRequired only while holdPrompt is set, so it stays set while the RES prompt is listed (WP11)
-    guidance = replace(self.guidance, hold_prompt=self.guidance.hold_prompt or RES_PROMPT in alerts)
+    # U19 hides stock resumeRequired while holdPrompt is set, so it is set exactly while the RES prompt is listed (WP11):
+    # a RES prompt still waiting its turn on the prompt event, or not relayed, leaves stock's banner up, never nothing
+    guidance = replace(self.guidance, hold_prompt=RES_PROMPT in alerts)
     msg = intent_msg(guidance, route_id=route_id, state=link.nav_state, gps=gps, position_std=std, fault=self.fault,
                      fault_cause=self.cause if self.fault else '', alerts=alerts,
                      request_seq=link.request.seq if link.request is not None else 0)
-    self.outputs.send(TP_INTENT, msg)
+    if self.outputs.send(TP_INTENT, msg):
+      self.caps.append((now, guidance.v_target))  # what plannerd's NavSpeed can be applying (_check_cap)
+    while self.caps and now - self.caps[0][0] > CAP_WINDOW_S:
+      self.caps.popleft()
 
 
 def run(navd: NavD, sm, until: float = math.inf) -> None:

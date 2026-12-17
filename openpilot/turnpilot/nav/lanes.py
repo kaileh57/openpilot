@@ -8,6 +8,16 @@ lane on each side, and a line followed by a road edge may be a lane, a shoulder 
 therefore a range, lane_bounds: the low end counts only lanes the model proves, the high end every strip that could be
 a lane. Each rule reads the end that keeps it safe. Sides are the strings 'left' and 'right', which also compare equal
 to the capnp Side enums (and hash like them).
+
+What establishes a lane (EX-2). A lane line is a position and a probability: no colour, no dash pattern. Away from the curb
+a white line with a same-direction lane beyond and a centre line with oncoming lanes beyond read the same, and on an
+undivided road the far road edge lies past the oncoming lanes, so a 1+1 road and a two-lane one-way road give the same
+frame. Toward the curb two lines a lane apart with the curb edge beyond do establish a lane: nothing oncoming lies there.
+Away from the curb only the route establishes a lane, and the route describes the junction, not the road 300 m before it.
+A lane the junction carries straight on (indications straight, through or none) is taken to run back along the approach. A
+turn-only lane at either end of the junction's list (a left-turn pocket, a right-turn bay, an exit-only lane) may open only
+30-75 m before the vertex, so it establishes nothing upstream; a lane count with no per-lane list cannot say which lanes
+are which and establishes nothing either. The car never asks for, or allows, a change into a lane it cannot establish.
 """
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -30,9 +40,17 @@ VIA_MODEL = 'model'           # toward the curb: two lane lines at least MIN_LAN
 NO_EDGE = 'noEdge'            # the curb-side road edge is not seen, so the lane index is unknown
 NO_LANE = 'noLane'            # toward the curb: the model does not show two lane lines bounding a lane there
 NO_LANE_DATA = 'noLaneData'   # away from the curb: the route has no lane count
-LANE_COUNT = 'laneCount'      # away from the curb: lane_count is below the high end of lane_bounds + 2
+UNLISTED = 'unlisted'         # away from the curb: a lane count with no per-lane list, which establishes no lane
+LANE_COUNT = 'laneCount'      # away from the curb: the lanes the route establishes are below the high end of lane_bounds + 2
 
 LANE_NOT_REACHED = 'laneNotReached'
+
+# a lane whose indications include one of these goes straight on through the junction ('none': an unmarked lane)
+THROUGH = ('straight', 'through', 'none')
+
+# EX-10: a keep's lane requests start this far before the gore per lane to cross
+KEEP_REQUEST_M = 800.
+KEEP_REQUEST_S = 30.
 
 _EDGE = {LEFT: 0, RIGHT: 1}       # roadEdges index
 _NEAR_LINE = {LEFT: 1, RIGHT: 2}  # laneLines index of the ego lane's line on that side
@@ -71,14 +89,19 @@ class RouteLanes:
   valid: per lane, in route-document order, which is left to right (Valhalla and OSRM intersection `lanes`).
   lane_count: lanes in the direction of travel (Valhalla `lanes` length, OSM `lanes` on a oneway or `lanes:forward`);
   0 means unknown, and then the length of `valid` is used.
+  indications: per lane, in the same order, the lane's arrows (`ind`); an empty tuple is unknown. Missing or of another
+  length, every lane's is unknown.
   """
   valid: tuple[bool, ...] = ()
   lane_count: int = 0
+  indications: tuple[tuple[str, ...], ...] = ()
 
   @classmethod
   def from_step(cls, step: Mapping) -> 'RouteLanes':
     """From a v1 route step. `oneway` and `divided` are ignored on purpose: neither proves a second lane."""
-    return cls(tuple(bool(lane['valid']) for lane in step.get('lanes') or ()), int(step.get('lane_count') or 0))
+    lanes = step.get('lanes') or ()
+    return cls(tuple(bool(lane['valid']) for lane in lanes), int(step.get('lane_count') or 0),
+               tuple(tuple(lane.get('ind') or ()) for lane in lanes))
 
   @property
   def count(self) -> int:
@@ -87,6 +110,31 @@ class RouteLanes:
   def valid_from(self, curb: str) -> tuple[bool, ...]:
     """Validity indexed like lane_bounds: 0 is the lane at the curb."""
     return self.valid[::-1] if curb == RIGHT else self.valid
+
+  def pockets(self, curb: str) -> tuple[int, int]:
+    """(at the curb, at the far end): how many lanes at each end of the junction's list may open only near the junction,
+    in lane_bounds order. Each is the run of turn-only lanes (or lanes whose arrows are unknown) from that end; at least one
+    lane is left between them, the far run counted first."""
+    known = len(self.indications) == len(self.valid)
+    added = [not any(i in THROUGH for i in ind) for ind in (self.indications if known else ((),) * len(self.valid))]
+    added = added[::-1] if curb == RIGHT else added
+    n = len(added)
+    far = 0
+    while far < n - 1 and added[n - 1 - far]:
+      far += 1
+    near = 0
+    while near < n - 1 - far and added[near]:
+      near += 1
+    return near, far
+
+  def established(self, curb: str) -> int:
+    """Lanes the route establishes along the approach (EX-2): the junction's lanes less the possible pockets at both ends,
+    and no more than lane_count. 0 without a per-lane list."""
+    if not self.valid:
+      return 0
+    near, far = self.pockets(curb)
+    lanes = len(self.valid) - near - far
+    return min(lanes, self.lane_count) if self.lane_count else lanes
 
 
 @dataclass(frozen=True)
@@ -186,8 +234,9 @@ def lane_ok(model_v2, side: str, route_lanes: RouteLanes, curb: str = RIGHT,
   Toward the curb: the model shows two lane lines at least MIN_LANE_WIDTH apart with the road edge beyond the second
   (the low end of lane_bounds is 1 or more). A line followed by an edge is never enough, with or without route lane
   data: the index the route data would be read against comes from the model, and that strip may be a shoulder or a
-  parking lane. Away from the curb: the route's lane_count is at least the high end of lane_bounds + 2. `oneway` and
-  `divided` never stand in for a lane count.
+  parking lane. Away from the curb: the lanes the route establishes (RouteLanes.established: the junction's lanes less
+  the turn-only runs at its ends) are at least the high end of lane_bounds + 2. A lane count with no per-lane list
+  establishes none (UNLISTED). `oneway` and `divided` never stand in for a lane count.
   """
   _check_side(side)
   bounds = lane_bounds(model_v2, curb, thresholds)
@@ -199,9 +248,25 @@ def lane_ok(model_v2, side: str, route_lanes: RouteLanes, curb: str = RIGHT,
     return Blocked(NO_LANE_DATA)
   if bounds is None:
     return Blocked(NO_EDGE)
-  if route_lanes.count < bounds[1] + 2:
+  if not route_lanes.valid:
+    return Blocked(UNLISTED)
+  if route_lanes.established(curb) < bounds[1] + 2:
     return Blocked(LANE_COUNT)
   return Allowed(VIA_ROUTE)
+
+
+def _candidates(bounds: tuple[int, int], route_lanes: RouteLanes, curb: str) -> range:
+  """The route lanes (lane_bounds order) the car may be in. The model counts a turn-only lane at the curb end only once it
+  has opened, so before then lane i from the curb is the route's lane i + that run: the range reaches up by it."""
+  near, _ = route_lanes.pockets(curb)
+  return range(bounds[0], min(bounds[1] + near, len(route_lanes.valid) - 1) + 1)
+
+
+def lane_candidates(model_v2, route_lanes: RouteLanes, curb: str = RIGHT,
+                    thresholds: LaneThresholds = LaneThresholds()) -> range | None:
+  """The route lanes the car may be in, counted from the curb; None when the curb edge is not seen."""
+  bounds = lane_bounds(model_v2, curb, thresholds)
+  return None if bounds is None else _candidates(bounds, route_lanes, curb)
 
 
 def _invalid_lanes(model_v2, route_lanes: RouteLanes, curb: str, thresholds: LaneThresholds) -> range | None:
@@ -212,33 +277,63 @@ def _invalid_lanes(model_v2, route_lanes: RouteLanes, curb: str, thresholds: Lan
   car may be in is valid: in those cases nothing proves the current lane wrong.
   """
   valid = route_lanes.valid_from(curb)
-  bounds = lane_bounds(model_v2, curb, thresholds)
-  if bounds is None or not any(valid):
+  candidates = lane_candidates(model_v2, route_lanes, curb, thresholds)
+  if candidates is None or not any(valid):
     return None
-  candidates = range(bounds[0], min(bounds[1], len(valid) - 1) + 1)
   if not len(candidates) or any(valid[i] for i in candidates):
     return None
   return candidates
+
+
+def _nearest_valid(valid: tuple[bool, ...], index: int) -> int:
+  return min((i for i, ok in enumerate(valid) if ok), key=lambda i: abs(i - index))
 
 
 def lane_need(model_v2, route_lanes: RouteLanes, curb: str = RIGHT,
               thresholds: LaneThresholds = LaneThresholds()) -> str | None:
   """The side of the nearest valid lane when route lane data proves the current lane invalid for the maneuver. None
   when nothing proves it (see _invalid_lanes), or when the lanes the car may be in have their nearest valid lanes on
-  different sides."""
+  different sides. The side says where the car should be, not that a lane there is established: lane_ok says that."""
   candidates = _invalid_lanes(model_v2, route_lanes, curb, thresholds)
   if candidates is None:
     return None
   valid = route_lanes.valid_from(curb)
-  sides = set()
-  for index in candidates:
-    nearest = min((i for i, ok in enumerate(valid) if ok), key=lambda i: abs(i - index))
-    sides.add(curb if nearest < index else other_side(curb))
+  sides = {curb if _nearest_valid(valid, index) < index else other_side(curb) for index in candidates}
   return sides.pop() if len(sides) == 1 else None
 
 
-def lane_request_start(v_ego: float) -> float:
-  """Distance before the maneuver at which a nav lane request may start (section 5.4)."""
+def waits_for_pocket(model_v2, route_lanes: RouteLanes, curb: str = RIGHT,
+                     thresholds: LaneThresholds = LaneThresholds()) -> bool:
+  """The current lane is proven invalid and, for every lane the car may be in, the nearest valid lane lies in the far-end
+  run of turn-only lanes (EX-9): a pocket that only the driver can take, once it opens."""
+  candidates = _invalid_lanes(model_v2, route_lanes, curb, thresholds)
+  if candidates is None:
+    return False
+  valid = route_lanes.valid_from(curb)
+  _, far = route_lanes.pockets(curb)
+  return far > 0 and all(_nearest_valid(valid, index) >= len(valid) - far for index in candidates)
+
+
+def lanes_to_cross(model_v2, side: str, route_lanes: RouteLanes, curb: str = RIGHT,
+                   thresholds: LaneThresholds = LaneThresholds()) -> int:
+  """At most how many lanes lie between the car and the `side` edge, for the keep request start (EX-10); at least 1.
+  Toward the curb the high end of lane_bounds, away from it the route's lane count less the low end."""
+  _check_side(side)
+  bounds = lane_bounds(model_v2, curb, thresholds)
+  if bounds is None:
+    lanes = route_lanes.count - 1
+  elif side == curb:
+    lanes = bounds[1]
+  else:
+    lanes = route_lanes.count - 1 - bounds[0]
+  return max(1, lanes)
+
+
+def lane_request_start(v_ego: float, kind: str = TURN, lanes: int = 1) -> float:
+  """Distance before the maneuver at which a nav lane request may start (section 5.4): max(400 m, 15 s x v) for a turn, and
+  `lanes` x max(800 m, 30 s x v) for a keep, `lanes` the lanes to cross (EX-10)."""
+  if kind == KEEP:
+    return max(1, lanes) * max(KEEP_REQUEST_M, KEEP_REQUEST_S * v_ego)
   return max(400., 15. * v_ego)
 
 

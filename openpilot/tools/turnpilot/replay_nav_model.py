@@ -28,7 +28,13 @@ Times are drive times (replay_follow). It reports, against the plan's R4 pass cr
   agreeing anchor reading, the far or keep lead), whether it landed within 2 m of it, and whether the position gate would
   have skipped the maneuver at its window centre;
 - every anchor reading in the curb windows against the true d (agreement within 4 m);
-- the largest one-tick jump in navd's d within 30 m of each vertex;
+- the largest one-tick jump in the tracker's d within 30 m of each vertex: the vertex's route s less Progress.s (d_jump),
+  and less s + residual (d_jump_estimate, where the executor places a maneuver before commit since P-1), with the
+  executor's own positionJump events. The stage 2 number, navd's maneuverDistance (d_jump_held_old), is kept beside it:
+  since K4 the executor holds that d by odometry over a jump, so it no longer shows one;
+- each turn or keep's outcome (outcome_of): pulsed; skipped (with the cause; behind when first seen behind the car);
+  taken unpulsed (done with pulsed=False: cause driver, noPulse or positionJump); missed unpulsed; manual (handed to the
+  driver); behind (the route started past it); or no end in the clip;
 - each turn pulse's response within response.window_s: plan_response (WP7's profile keys) on B and on A at the same
   frames, and the margins B - A of its two numbers (lateral offset, heading toward the side);
 - model edges at standstill or while the executor's stopping verdict holds;
@@ -44,6 +50,7 @@ import json
 import math
 import sys
 import time
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -177,6 +184,8 @@ class TickRow:
   stopping: bool | None
   focus: Focus | None
   intent: tuple[int, int, int, bool] | None  # desire, pulseSeq, clearSeq, fault
+  residual: float = 0.  # Progress.residual (P-1): the tracker puts the car at s + residual
+  cap_lost: bool = False  # navd's NavSpeed-fault latch (it sends no edge while set); inert without longitudinalPlanSP
 
 
 @dataclass
@@ -366,7 +375,8 @@ def _after_tick(arm: Arm, rig: follow.NavRig, k: int, t: float, v: float, here: 
   msg = messaging.log_from_bytes(intent).customReserved19 if intent is not None else None
   arm.ticks.append(TickRow(k, t, None if p is None else p.s, None if p is None else p.s_std, navd.link.state,
                            None if ex is None else ex.stopping, here,
-                           None if msg is None else (int(msg.desire.raw), msg.pulseSeq, msg.clearSeq, msg.fault)))
+                           None if msg is None else (int(msg.desire.raw), msg.pulseSeq, msg.clearSeq, msg.fault),
+                           0. if p is None else float(getattr(p, 'residual', 0.)), bool(getattr(navd, 'cap_lost', False))))
   if ex is None:
     return
   model = navd.sm['modelV2']
@@ -542,19 +552,23 @@ def anchor_rows(anchors: Sequence[dict], truths: dict[int, follow.Truth], profil
 
 
 def gate_rows(ticks: Sequence[TickRow], gate_std: float) -> dict[int, dict]:
-  """s_std where each maneuver's window centre was reached, and whether the 4 m gate would skip it there."""
+  """s_std where each maneuver's window centre was reached, and whether the 4 m gate would skip it there: on the published
+  s_std (the stage 2 number) and on the estimate's, s_std less |residual|, which the executor gates on since P-1."""
   out: dict[int, dict] = {}
   for r in ticks:
     f = r.focus
     if f is None or f.idx in out or r.s_std is None or f.d > f.centre:
       continue
-    out[f.idx] = {'t': round(r.t, 2), 'centre_m': round(f.centre, 1), 's_std': round(r.s_std, 2), 'gate_would_skip': r.s_std > gate_std}
+    est = r.s_std - abs(r.residual)
+    out[f.idx] = {'t': round(r.t, 2), 'centre_m': round(f.centre, 1), 's_std': round(r.s_std, 2), 'gate_would_skip': r.s_std > gate_std,
+                  'est_std': round(est, 2), 'gate_would_skip_estimate': est > gate_std}
   return out
 
 
 def d_jumps(ticks: Sequence[TickRow], rows: Sequence[FrameRow], near_m: float) -> dict[int, dict]:
-  """Per maneuver, the largest one-tick change in navd's d beyond the distance driven, within near_m of the vertex: a
-  tracker correction that skips part of the approach."""
+  """Per maneuver, the largest one-tick change in navd's d (the executor's, as published in maneuverDistance) beyond the
+  distance driven, within near_m of the vertex. The stage 2 measure (d_jump_held_old): since K4 the executor holds d by
+  odometry over a tracker jump, so this no longer shows the jump; s_jumps does."""
   out: dict[int, dict] = {}
   for prev, cur in itertools.pairwise(ticks):
     a, b = prev.focus, cur.focus
@@ -566,38 +580,130 @@ def d_jumps(ticks: Sequence[TickRow], rows: Sequence[FrameRow], near_m: float) -
   return out
 
 
+def s_jumps(ticks: Sequence[TickRow], rows: Sequence[FrameRow], maneuvers: Sequence, near_m: float,
+            estimate: bool = False) -> dict[int, dict]:
+  """Per maneuver, the largest one-tick change in the tracker's distance to the vertex beyond the distance driven, within
+  near_m of the vertex (and past it while the executor still works on it, as d_jumps): the vertex's route s less
+  Progress.s, which nothing holds, or (estimate) less s + residual, where the executor places it before commit (P-1)."""
+  out: dict[int, dict] = {}
+  for prev, cur in itertools.pairwise(ticks):
+    a, b = prev.focus, cur.focus
+    if a is None or b is None or a.idx != b.idx or prev.s is None or cur.s is None:
+      continue
+    s_v = maneuvers[a.idx].s
+    d_a = s_v - prev.s - (prev.residual if estimate else 0.)
+    d_b = s_v - cur.s - (cur.residual if estimate else 0.)
+    if d_a > near_m:
+      continue
+    jump = (d_a - d_b) - rows[cur.k].v * (cur.t - prev.t)
+    if abs(jump) > abs(out.get(a.idx, {}).get('jump', 0.)):
+      out[a.idx] = {'t': round(cur.t, 2), 'd_before': round(d_a, 2), 'd_after': round(d_b, 2), 'jump': round(jump, 2)}
+  return out
+
+
+# executor event fields kept in each maneuver row (stage 2 kept the first six)
+EVENT_KEYS = ('what', 't', 'd', 'trigger', 'cause', 'turned', 'pulsed', 'behind', 'held', 'd_tracker', 'd_odometry', 's_std',
+              'residual', 'folded', 'lane', 'need', 'lat_active')
+TAKEN_UNPULSED_OK = ('driver',)  # a turn the driver took with openpilot lateral off: no pulse could go out
+ROUTE_EVENT_KEYS = ('what', 'hold', 'plain', 'cause', 'reason', 'lane', 'need', 'side', 'v')  # events bound to no maneuver
+
+
+def route_events(arm: Arm, t0: float) -> list[dict]:
+  """The executor events bound to no maneuver (the approach hold's start and end, waitingGps, ...), with the log time."""
+  return [{'t': round(e['t'] - t0, 2), **{k: e[k] for k in ROUTE_EVENT_KEYS if k in e}}
+          for e in maneuver_events(arm) if 'idx' not in e]
+
+
+def outcome_of(m: dict) -> dict:
+  """A turn or keep's outcome from its row (pure: re-applies to stored results). label is one of pulsed, skipped,
+  takenUnpulsed, missedUnpulsed, manual, behind, noEnd; cause is the executor's. A pulsed maneuver is labelled by its pulse,
+  whatever ended it; one folded into a manual maneuver's announcement (row folded_into) is manual."""
+  ev = m['events']
+  whats = [e['what'] for e in ev]
+  end = next((e for e in reversed(ev) if e['what'] in ('done', 'skipped', 'missed')), None)
+  if m.get('first_trigger') is not None or 'pulse' in whats:
+    return {'label': 'pulsed', 'cause': None if end is None else end.get('cause'), 'end': None if end is None else end['what']}
+  if 'manual' in whats or 'manualPassed' in whats or m.get('folded_into') is not None:
+    return {'label': 'manual', 'cause': None, 'end': None if end is None else end['what']}
+  skip = next((e for e in ev if e['what'] == 'skipped'), None)
+  if skip is not None:
+    return {'label': 'skipped', 'cause': skip.get('cause'), 'end': 'skipped', 'behind': bool(skip.get('behind', False)), 'd': skip.get('d')}
+  if end is not None and end['what'] == 'done':
+    return {'label': 'takenUnpulsed', 'cause': end.get('cause'), 'end': 'done'}
+  if end is not None and end['what'] == 'missed':
+    return {'label': 'missedUnpulsed', 'cause': end.get('cause'), 'end': 'missed'}
+  if 'behind' in whats:
+    return {'label': 'behind', 'cause': None, 'end': None}
+  return {'label': 'noEnd', 'cause': None, 'end': None}
+
+
 def maneuver_rows(arm: Arm, maneuvers: Sequence, pulses: Sequence[dict], gates: dict[int, dict]) -> list[dict]:
   events = maneuver_events(arm)
   jumps = d_jumps(arm.ticks, arm.rows, follow.TRUTH_ODO_M)
+  tracker = s_jumps(arm.ticks, arm.rows, maneuvers, follow.TRUTH_ODO_M)
+  estimate = s_jumps(arm.ticks, arm.rows, maneuvers, follow.TRUTH_ODO_M, estimate=True)
   seen = sorted({e['idx'] for e in events if 'idx' in e} | set(gates))
+  # EX-6: a manual maneuver's announcement names the maneuvers folded into it; they are the driver's too, and may log
+  # nothing of their own
+  folded_into = {f: e['idx'] for e in events if e.get('what') == 'manual' and 'idx' in e for f in e.get('folded') or ()}
   rows = []
   for i in seen:
     m = maneuvers[i]
     own = [e for e in events if e.get('idx') == i]
     first = next((p for p in pulses if p['idx'] == i), None)
-    rows.append({'idx': i, 'step': m.step, 'kind': m.kind, 'side': m.side, 'curb': m.curb, 's': round(m.s, 1),
-                 'events': [{k: v for k, v in e.items() if k in ('what', 't', 'd', 'trigger', 'cause', 'turned')} for e in own],
-                 'first_trigger': None if first is None else first['trigger'], 'first_landed': None if first is None else first['landed'],
-                 'gate': gates.get(i), 'would_skip_tooFast': arm.would_skip.get(i), 'd_jump': jumps.get(i)})
+    row = {'idx': i, 'step': m.step, 'kind': m.kind, 'side': m.side, 'curb': m.curb, 's': round(m.s, 1),
+           'events': [{k: v for k, v in e.items() if k in EVENT_KEYS} for e in own],
+           'first_trigger': None if first is None else first['trigger'], 'first_landed': None if first is None else first['landed'],
+           'gate': gates.get(i), 'would_skip_tooFast': arm.would_skip.get(i),
+           'd_jump': tracker.get(i), 'd_jump_estimate': estimate.get(i), 'd_jump_held_old': jumps.get(i),
+           'position_jumps': [{k: e.get(k) for k in ('t', 'd', 'd_tracker', 'd_odometry', 's_std', 'held', 'turned')}
+                              for e in own if e.get('what') == 'positionJump']}
+    row['folded_into'] = folded_into.get(i)
+    row['outcome'] = outcome_of(row)
+    rows.append(row)
   return rows
 
 
-def verdicts(r: dict) -> dict[str, dict]:
+def pulses_on_trigger_old(r: dict) -> dict:
+  """The stage 2 definition, kept beside the new one: a turn or keep whose window centre the car reached without a first
+  pulse and without a skip is never_pulsed, whatever ended it."""
   judged = [p for p in r['pulses'] if p['landed'] is not None]
-  # a turn or keep whose pulse window centre the car reached without a first pulse, and that the executor did not skip
-  # (a skip is its own loud outcome, listed beside), never got its planned pulse
   missing = [m for m in r['maneuvers'] if m['kind'] in ('turn', 'keep') and m['gate'] is not None and m['first_trigger'] is None]
   skipped = [(m['idx'], m['kind'], e['cause'], e['d']) for m in missing for e in m['events'] if e['what'] == 'skipped'][:len(missing)]
   unpulsed = [(m['idx'], m['kind'], [e['what'] for e in m['events']]) for m in missing
               if not any(e['what'] == 'skipped' for e in m['events'])]
+  return {'pass': bool(judged) and all(p['landed'] for p in judged) and not unpulsed,
+          'measured': {'landed': [(p['idx'], p['trigger'], p['d_ref'], p['planned_d']) for p in judged],
+                       'never_pulsed': unpulsed, 'skipped_in_window': skipped}}
+
+
+def verdicts(r: dict) -> dict[str, dict]:
+  judged = [p for p in r['pulses'] if p['landed'] is not None]
+  # A turn or keep whose pulse window centre the car reached without a first pulse gets its own outcome (outcome_of).
+  # Listed beside, not failing: a skip (the executor's own loud outcome, any cause), a maneuver handed to the driver
+  # (manual), and a turn the driver took with lateral off (takenUnpulsed, cause driver). Failing, each under its label:
+  # taken unpulsed with noPulse or positionJump (the harness publishes latActive, so a pulse could have gone out: on the
+  # car the model would not have turned), missed unpulsed, and no end. So a keep's pulse alone cannot pass this criterion
+  # while a turn went without one.
+  missing = [m for m in r['maneuvers'] if m['kind'] in ('turn', 'keep') and m['gate'] is not None and m['first_trigger'] is None]
+  outcomes = [(m, m.get('outcome') or outcome_of(m)) for m in missing]
+  skipped = [(m['idx'], m['kind'], o['cause'], o.get('d')) for m, o in outcomes if o['label'] == 'skipped']
+  handed = [(m['idx'], m['kind'], o['label'], o['cause']) for m, o in outcomes
+            if o['label'] == 'manual' or (o['label'] == 'takenUnpulsed' and o['cause'] in TAKEN_UNPULSED_OK)]
+  unpulsed_taken = [(m['idx'], m['kind'], o['cause']) for m, o in outcomes
+                    if o['label'] == 'takenUnpulsed' and o['cause'] not in TAKEN_UNPULSED_OK]
+  unpulsed = [(m['idx'], m['kind'], [e['what'] for e in m['events']]) for m, o in outcomes
+              if o['label'] in ('missedUnpulsed', 'noEnd', 'behind', 'pulsed')]
   turn_first = [x for x in r['responses'] if x.get('trigger') in (ANCHOR, GPS, LEAD) and 'beats' in x]
   anchors = [a for a in r['anchors'].values() if a['in_range']]
   return {
     'blocks_logged_carControl': {'pass': r['blocked_carControl'] > 0, 'measured': {'blocked': r['blocked_carControl'],
                                                                                     'logged_latActive_off_frames': r['logged_lat_off']}},
-    'pulses_on_trigger': {'pass': bool(judged) and all(p['landed'] for p in judged) and not unpulsed,
+    'pulses_on_trigger': {'pass': bool(judged) and all(p['landed'] for p in judged) and not unpulsed and not unpulsed_taken,
                           'measured': {'landed': [(p['idx'], p['trigger'], p['d_ref'], p['planned_d']) for p in judged],
-                                       'never_pulsed': unpulsed, 'skipped_in_window': skipped}},
+                                       'never_pulsed': unpulsed, 'taken_unpulsed': unpulsed_taken, 'skipped_in_window': skipped,
+                                       'handed_to_driver': handed,
+                                       'outcomes': [(m['idx'], m['kind'], o['label'], o['cause']) for m, o in outcomes]}},
     'anchor_agrees': {'pass': bool(anchors) and all(a['agree'] == a['in_range'] for a in anchors), 'measured': r['anchors']},
     'responses_beat_baseline': {'pass': bool(turn_first) and all(x['beats'] for x in turn_first),
                                 'measured': [(x['idx'], x['trigger'], x.get('margin_y'), x.get('margin_head'), x['b_responded_after'],
@@ -621,11 +727,12 @@ def summarize(b: Arm, a: Arm | None, doc: dict, clip: Clip, t0: float) -> dict:
   pulses = pulse_rows(b, truths, t0)
   edges = nav_edges(b.rows, a.rows if a is not None else None)
   gates = gate_rows(b.ticks, b.profile.position.gate_std_m)
+  maneuvers_rows = maneuver_rows(b, maneuvers, pulses, gates)
   result = {
     'doc': parsed.id, 'provider': parsed.provider, 'frames': len(b.rows), 'q': b.q, 'profile': b.profile.model,
     'span_t': [round(b.rows[0].t, 2), round(b.rows[-1].t, 2)],
     'blocked_carControl': clip.blocked, 'logged_lat_off': clip.logged_lat_off,
-    'maneuvers': maneuver_rows(b, maneuvers, pulses, gates),
+    'maneuvers': maneuvers_rows,
     'pulses': pulses,
     'responses': responses(b.rows, a.rows if a is not None else None, pulses, b.profile),
     'anchors': anchor_rows(b.anchors, truths, b.profile),
@@ -637,8 +744,17 @@ def summarize(b: Arm, a: Arm | None, doc: dict, clip: Clip, t0: float) -> dict:
     'links': sorted({r.link for r in b.ticks}),
     'faults': sum(r.intent is not None and r.intent[3] for r in b.ticks),
     'timing': b.timing.summary(),
+    # every executor event by name, maneuver-bound or not (hold, waitingGps, curbSide, ...), and navd's other logs
+    'executor_events': dict(sorted(Counter(e.get('what') for e in maneuver_events(b)).items())),
+    'navd_logs': dict(sorted(Counter(e['name'] for e in b.events if e['name'] != 'turnpilot.maneuver').items())),
+    'cap_lost_ticks': sum(r.cap_lost for r in b.ticks),
+    'route_events': route_events(b, t0),
+    'outcomes': [{'idx': m['idx'], 'kind': m['kind'], 'side': m['side'], **m['outcome']} for m in maneuvers_rows
+                 if m['kind'] in ('turn', 'keep')],
   }
   result['verdicts'] = verdicts(result)
+  # stage 2 definitions, reported beside the new ones; they do not set the PASS/FAIL lines or the exit status
+  result['old_verdicts'] = {'pulses_on_trigger': pulses_on_trigger_old(result)}
   return result
 
 
@@ -649,6 +765,9 @@ def report(result: dict, out=None) -> None:
   for m in result['maneuvers']:
     first = f"first trigger {m['first_trigger']} landed {m['first_landed']}, would skip tooFast {m['would_skip_tooFast']}"
     print(f"  maneuver {m['idx']} {m['kind']} {m['side']} curb {m['curb']}: {first}, gate {m['gate']}", file=out)
+    print(f"    outcome {m['outcome']}", file=out)
+    jumps = f"tracker (Progress.s) {m['d_jump']}, estimate (s + residual) {m['d_jump_estimate']}, held d (old) {m['d_jump_held_old']}"
+    print(f"    d jump: {jumps}; positionJump events {m['position_jumps']}", file=out)
     print(f"    events {m['events']}", file=out)
   for p in result['responses']:
     keep = ('idx', 'trigger', 'd_navd', 'd_ref', 'edge_k', 'b_responded_after', 'a_responded', 'b_y_max', 'a_y_max', 'margin_y',
@@ -659,9 +778,15 @@ def report(result: dict, out=None) -> None:
   print(f"  decay {result['decay']}", file=out)
   print(f"  non-turn frames {result['non_turn']}", file=out)
   print(f"  requests {result['requests']}; link states {result['links']}", file=out)
+  print(f"  executor events {result['executor_events']}; navd logs {result['navd_logs']}; cap lost ticks {result['cap_lost_ticks']}",
+        file=out)
+  if result['route_events']:
+    print(f"  executor events bound to no maneuver {result['route_events']}", file=out)
   print(f"  timing {result['timing']}", file=out)
   for name, v in result['verdicts'].items():
     print(f"  {'PASS' if v['pass'] else 'FAIL'} {name}", file=out)
+  for name, v in result['old_verdicts'].items():
+    print(f"  ({'PASS' if v['pass'] else 'FAIL'} {name}, stage 2 definition: {v['measured']})", file=out)
 
 
 def write_nav_log(path: Path, entries: list[bytes]) -> None:

@@ -19,6 +19,17 @@ DEFAULT_SPEED = 13.4  # m/s: the time estimate for a step without seconds (secti
 OPENING_WINDOW = 60.  # m before a maneuver searched for side roads; the far-side lead is at most 40 m (section 5.5)
 OPENING_MIN_ANGLE = 20.  # deg off the travel heading for a branch to count as a side road
 
+# Caps on what one document may carry (section 3.2), so that nothing a document holds can push navd's messages or the status
+# document past their size limits, or hold the parse worker. Real documents sit far below each: the longest name seen is 37
+# characters, the most lanes 6, the most points 919.
+NAME_MAX = 256  # characters of a destination name, a road name or a banner text: these reach alerts, navInstruction and status
+TEXT_MAX = 1024  # characters of any other string the car keeps (spoken, exit, maneuver, provider, lane words)
+LANES_MAX = 32  # lanes per step and components per banner part
+DIRECTIONS_MAX = 16  # indications per lane, directions per lane component
+POINTS_MAX = 20_000  # decoded points per document: about 400 to 800 km of road at the densities seen (25 to 55 points a km)
+INTERSECTIONS_MAX = 5_000  # OSRM intersections per document, since openings_before costs intersections x points. Real OSRM
+# documents list 2 to 18 a km at 340 to 460 document bytes each, so the 1 MB inner cap binds first (about 3,000).
+
 TURN_WORDS = ('Left', 'Right', 'Ahead', 'Arrive')  # the companion's Turn enum (RoutePlan.kt:34)
 SIDES = ('left', 'right')
 
@@ -84,6 +95,10 @@ class PolylineError(ValueError):
   """A line does not decode to at least two finite, in-range points."""
 
 
+class TooLarge(ValueError):
+  """The document's lines hold more than POINTS_MAX points, or its steps more than INTERSECTIONS_MAX intersections."""
+
+
 @dataclass(frozen=True)
 class Lane:
   indications: tuple[str, ...]
@@ -131,15 +146,16 @@ class Step:
 
 # Polylines
 
-def decode_polyline(text: str, precision: int = 5) -> list[tuple[float, float]]:
+def decode_polyline(text: str, precision: int = 5, limit: int | None = None) -> list[tuple[float, float]]:
   """(latitude, longitude) pairs, as the companion's `decodeLine` (`Route.kt:26-48`) reads them at 1e5, or at 1e6 for precision 6.
 
   Unlike decodeLine, a character outside the format, a value cut off mid-chunk, or a latitude without its longitude raises
-  PolylineError instead of decoding to a shorter line."""
+  PolylineError instead of decoding to a shorter line. Past `limit` points it stops and raises TooLarge."""
   if not isinstance(text, str):
     raise FormatError('line is not a string')
   factor = 10.0 ** precision
   values: list[int] = []
+  most = math.inf if limit is None else 2 * limit
   value = shift = 0
   for char in text:
     chunk = ord(char) - 63
@@ -150,6 +166,8 @@ def decode_polyline(text: str, precision: int = 5) -> list[tuple[float, float]]:
     if chunk < 0x20:
       values.append(~(value >> 1) if value & 1 else value >> 1)
       value = shift = 0
+      if len(values) > most:
+        raise TooLarge(f'the lines hold more than {POINTS_MAX} points')
   if shift:
     raise PolylineError('line ends inside a value')
   if len(values) % 2:
@@ -180,11 +198,18 @@ def encode_polyline(points: Sequence[tuple[float, float]], precision: int = 5) -
   return ''.join(out)
 
 
+def _real(value: object) -> bool:
+  """A number as JSON writes one: not a string that float() would read, and not true or false."""
+  return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool)
+
+
 def checked_points(lon_lat: Sequence[Sequence[float]]) -> np.ndarray:
   """An (n, 2) longitude, latitude array of at least two finite, in-range points."""
   try:
+    if not all(_real(p[0]) and _real(p[1]) for p in lon_lat):
+      raise TypeError('a coordinate is not a number')
     points = np.array([(float(p[0]), float(p[1])) for p in lon_lat], dtype=np.float64).reshape((-1, 2))
-  except (TypeError, ValueError, IndexError) as e:
+  except (TypeError, ValueError, IndexError, OverflowError) as e:
     raise PolylineError(f'points are not number pairs: {e}') from e
   ok = np.isfinite(points).all(axis=1)
   ok[ok] &= (np.abs(points[ok, 0]) <= 180) & (np.abs(points[ok, 1]) <= 90)
@@ -195,13 +220,35 @@ def checked_points(lon_lat: Sequence[Sequence[float]]) -> np.ndarray:
   return points
 
 
-def line_points(geometry: object, precision: int) -> np.ndarray:
-  """Points of an encoded polyline or a GeoJSON LineString."""
+def line_points(geometry: object, precision: int, limit: int | None = None) -> np.ndarray:
+  """Points of an encoded polyline or a GeoJSON LineString. Raises TooLarge past `limit` points, before converting them."""
   if isinstance(geometry, str):
-    return checked_points([(lon, lat) for lat, lon in decode_polyline(geometry, precision)])
+    return checked_points([(lon, lat) for lat, lon in decode_polyline(geometry, precision, limit)])
   if isinstance(geometry, dict) and geometry.get('type') == 'LineString' and isinstance(geometry.get('coordinates'), list):
+    if limit is not None and len(geometry['coordinates']) > limit:
+      raise TooLarge(f'the lines hold more than {POINTS_MAX} points')
     return checked_points(geometry['coordinates'])
   raise FormatError('geometry is neither an encoded polyline nor a GeoJSON LineString')
+
+
+class _Budget:
+  """The points a document's lines may still hold (POINTS_MAX in all), and the intersections its steps may still list."""
+
+  def __init__(self) -> None:
+    self.left = POINTS_MAX
+    self.intersections = INTERSECTIONS_MAX
+
+  def line(self, geometry: object, precision: int) -> np.ndarray:
+    points = line_points(geometry, precision, self.left)
+    self.left -= len(points)
+    return points
+
+  def listed(self, intersections: object) -> object:
+    if isinstance(intersections, list):
+      self.intersections -= len(intersections)
+      if self.intersections < 0:
+        raise TooLarge(f'the steps list more than {INTERSECTIONS_MAX} intersections')
+    return intersections
 
 
 def path_length(points: np.ndarray) -> float:
@@ -210,35 +257,56 @@ def path_length(points: np.ndarray) -> float:
 
 # Field readers: each raises FormatError on a value of the wrong type.
 
+def finite(value: object) -> float | None:
+  """The value as a float when it is a finite JSON number, else None. An integer too large for a float is not finite."""
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    return None
+  try:
+    value = float(value)
+  except OverflowError:
+    return None
+  return value if math.isfinite(value) else None
+
+
 def _number(obj: dict, key: str, default: float | None = None, minimum: float | None = None) -> float | None:
   value = obj.get(key)
   if value is None:
     return default
-  if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+  number = finite(value)
+  if number is None:
     raise FormatError(f'{key} is not a finite number')
-  if minimum is not None and value < minimum:
+  if minimum is not None and number < minimum:
     raise FormatError(f'{key} is below {minimum}')
-  return float(value)
+  return number
 
 
-def _integer(obj: dict, key: str) -> int | None:
+def _integer(obj: dict, key: str, maximum: int | None = None) -> int | None:
   value = obj.get(key)
   if value is None:
     return None
   if isinstance(value, bool) or not isinstance(value, int) or value < 0:
     raise FormatError(f'{key} is not a non-negative integer')
+  if maximum is not None and value > maximum:
+    raise FormatError(f'{key} is over {maximum}')
   return value
 
 
-def _text(obj: dict, key: str, required: bool = False) -> str | None:
+def text_value(value: object, name: str, limit: int | None = TEXT_MAX) -> str:
+  """A string of at most `limit` characters."""
+  if not isinstance(value, str):
+    raise FormatError(f'{name} is not a string')
+  if limit is not None and len(value) > limit:
+    raise FormatError(f'{name} is {len(value)} characters, at most {limit}')
+  return value
+
+
+def _text(obj: dict, key: str, required: bool = False, limit: int | None = TEXT_MAX) -> str | None:
   value = obj.get(key)
   if value is None:
     if required:
       raise FormatError(f'{key} is missing')
     return None
-  if not isinstance(value, str):
-    raise FormatError(f'{key} is not a string')
-  return value
+  return text_value(value, key, limit)
 
 
 def _flag(obj: dict, key: str) -> bool | None:
@@ -254,19 +322,27 @@ def _object(value: object, name: str) -> dict:
   return value
 
 
-def _list(value: object, name: str) -> list:
+def _list(value: object, name: str, limit: int | None = None) -> list:
   if not isinstance(value, list):
     raise FormatError(f'{name} is not a list')
+  if limit is not None and len(value) > limit:
+    raise FormatError(f'{name} holds {len(value)} items, at most {limit}')
   return value
+
+
+def _words(value: object, name: str) -> list[str]:
+  """A list of at most DIRECTIONS_MAX short strings: a lane's indications or a lane component's directions."""
+  words = _list(value, name, DIRECTIONS_MAX)
+  for word in words:
+    text_value(word, f'{name} item')
+  return words
 
 
 def _lanes(raw: object, indications_key: str) -> tuple[Lane, ...]:
   lanes = []
-  for i, lane in enumerate(_list(raw, 'lanes')):
+  for i, lane in enumerate(_list(raw, 'lanes', LANES_MAX)):
     lane = _object(lane, f'lane {i}')
-    indications = _list(lane.get(indications_key, []), f'lane {i} {indications_key}')
-    if not all(isinstance(x, str) for x in indications):
-      raise FormatError(f'lane {i} {indications_key} holds a non-string')
+    indications = _words(lane.get(indications_key, []), f'lane {i} {indications_key}')
     valid = _flag(lane, 'valid')
     if valid is None:
       raise FormatError(f'lane {i} has no valid flag')
@@ -310,20 +386,21 @@ def osrm_action(kind: str, modifier: str) -> tuple[str, str]:
   return action, modifier
 
 
-def app_step(raw: object, precision: int) -> Step:
+def app_step(raw: object, precision: int, budget: _Budget | None = None) -> Step:
   step = _object(raw, 'step')
-  points = line_points(_text(step, 'line', required=True), precision)
+  line = _text(step, 'line', required=True, limit=None)
+  points = (budget or _Budget()).line(line, precision)
   turn = _text(step, 'turn', required=True)
   if turn not in TURN_WORDS:
     raise FormatError(f'turn {turn!r} is not one of {TURN_WORDS}')
-  road = _text(step, 'road', required=True)
+  road = _text(step, 'road', required=True, limit=NAME_MAX)
   length = path_length(points)
   meters = _number(step, 'meters', length, minimum=0)
   seconds = _number(step, 'seconds', 0., minimum=0) or meters / DEFAULT_SPEED
   maneuver = _text(step, 'maneuver')
   action, modifier = maneuver_action(maneuver, turn)
   lanes = _lanes(step['lanes'], 'ind') if step.get('lanes') is not None else ()
-  lane_count = _integer(step, 'lane_count')
+  lane_count = _integer(step, 'lane_count', LANES_MAX)
   junction = _object(step.get('junction', {}), 'junction')
   openings = tuple(Opening(_number(_object(o, 'opening'), 'm_before', minimum=0), _side(o.get('side'), 'opening side'))
                    for o in _list(junction.get('openings', []), 'openings'))
@@ -337,7 +414,8 @@ def app_step(raw: object, precision: int) -> Step:
 
 
 def app_steps(raw: object, precision: int) -> list[Step]:
-  return [app_step(step, precision) for step in _list(raw, 'steps')]
+  budget = _Budget()
+  return [app_step(step, precision, budget) for step in _list(raw, 'steps')]
 
 
 # OSRM and Valhalla format=osrm steps
@@ -367,13 +445,13 @@ def _intersections(raw: object) -> list[tuple[np.ndarray, list[float], int | Non
   for i, item in enumerate(_list(raw, 'intersections')):
     item = _object(item, f'intersection {i}')
     location = _location(item.get('location'), f'intersection {i} location')
-    bearings = _list(item.get('bearings', []), f'intersection {i} bearings')
-    if not all(isinstance(b, (int, float)) and not isinstance(b, bool) for b in bearings):
+    bearings = [finite(b) for b in _list(item.get('bearings', []), f'intersection {i} bearings')]
+    if any(b is None for b in bearings):
       raise FormatError(f'intersection {i} bearings hold a non-number')
     entry, exit_ = _integer(item, 'in'), _integer(item, 'out')
     if any(x is not None and x >= len(bearings) for x in (entry, exit_)):
       raise FormatError(f'intersection {i} in/out is past its bearings')
-    out.append((location, [float(b) for b in bearings], entry, exit_, item))
+    out.append((location, bearings, entry, exit_, item))
   return out
 
 
@@ -407,11 +485,43 @@ def openings_before(intersections: list, points: np.ndarray) -> tuple[Opening, .
   return tuple(sorted(set(openings), key=lambda o: (-o.m_before, o.side)))
 
 
+def _banner_part(value: object, name: str) -> dict:
+  """A banner's primary, secondary or sub, as a new dict of the fields navInstruction reads (stock navd's
+  parse_banner_instructions, outputs.banner_fields), each of its type. Anything else in it is left behind."""
+  def words(obj: dict, label: str, keys: tuple[str, ...]) -> dict:
+    return {key: text_value(obj[key], f'{label} {key}') for key in keys if obj.get(key) is not None}
+
+  def text(obj: dict, label: str) -> str:
+    return '' if obj.get('text') is None else text_value(obj['text'], f'{label} text', NAME_MAX)
+
+  part = _object(value, name)
+  kept: dict = {'text': text(part, name), **words(part, name, ('type', 'modifier'))}
+  if part.get('components') is not None:
+    kept['components'] = []
+    for j, raw in enumerate(_list(part['components'], f'{name} components', LANES_MAX)):
+      label = f'{name} component {j}'
+      component = _object(raw, label)
+      out: dict = {'text': text(component, label), **words(component, label, ('type', 'active_direction'))}
+      if component.get('directions') is not None:
+        out['directions'] = _words(component['directions'], f'{label} directions')
+      if component.get('active') is not None:
+        out['active'] = _flag(component, 'active')
+      kept['components'].append(out)
+  return kept
+
+
 def _banners(raw: object) -> list[dict]:
-  banners = _list(raw, 'bannerInstructions')
-  for i, banner in enumerate(banners):
-    _object(_object(banner, f'banner {i}').get('primary'), f'banner {i} primary')
-    _number(banner, 'distanceAlongGeometry', minimum=0)
+  """The step's bannerInstructions, each checked and kept as a typed copy, so building navInstruction from any banner a
+  document carried cannot fail."""
+  banners = []
+  for i, banner in enumerate(_list(raw, 'bannerInstructions')):
+    banner = _object(banner, f'banner {i}')
+    distance = _number(banner, 'distanceAlongGeometry', minimum=0)
+    if distance is None:
+      raise FormatError(f'banner {i} has no distanceAlongGeometry')
+    kept = {'distanceAlongGeometry': distance, 'primary': _banner_part(banner.get('primary'), f'banner {i} primary')}
+    kept.update({key: _banner_part(banner[key], f'banner {i} {key}') for key in ('secondary', 'sub') if banner.get(key) is not None})
+    banners.append(kept)
   return banners
 
 
@@ -419,20 +529,21 @@ def osrm_steps(raw: object, precision: int) -> list[Step]:
   raws = [_object(step, f'step {i}') for i, step in enumerate(_list(raw, 'steps'))]
   steps = []
   previous: tuple[list, np.ndarray] | None = None
+  budget = _Budget()
   for step in raws:
-    points = line_points(step.get('geometry'), precision)
+    points = budget.line(step.get('geometry'), precision)
     maneuver = _object(step.get('maneuver'), 'maneuver')
     kind = _text(maneuver, 'type', required=True)
     modifier = _text(maneuver, 'modifier') or ''
     action, modifier = osrm_action(kind, modifier)
     curb_side = _curb_side(step)
-    intersections = _intersections(step.get('intersections', []))
+    intersections = _intersections(budget.listed(step.get('intersections', [])))
     first = intersections[0] if intersections else None
     lanes = _lanes(first[4]['lanes'], 'indications') if first is not None and first[4].get('lanes') is not None else ()
     length = path_length(points)
     meters = _number(step, 'distance', length, minimum=0)
     seconds = _number(step, 'duration', 0., minimum=0) or meters / DEFAULT_SPEED
-    road = next((t for key in ('name', 'ref', 'destinations') if (t := _text(step, key))), '')
+    road = next((t for key in ('name', 'ref', 'destinations') if (t := _text(step, key, limit=NAME_MAX))), '')
     steps.append(Step(points=points, turn=_turn_word(action, modifier, curb_side), road=road, spoken=_text(maneuver, 'instruction'),
                       seconds=seconds, meters=meters, length=length, action=action, modifier=modifier, maneuver=f'{kind}|{modifier}',
                       lanes=lanes, lane_count=len(lanes) or None, branches=len(first[1]) if first is not None else None,

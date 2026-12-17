@@ -12,6 +12,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import Bl
 from openpilot.turnpilot import blinker
 from openpilot.turnpilot.blinker import BlinkerMask, IntentBlinker, blinker_view, owned_sides
 from openpilot.turnpilot.intent import TP_INTENT
+from openpilot.turnpilot.nav import tuning
 from openpilot.turnpilot.tests.test_desire import FakeReader, intent_msg
 
 STALE_S = 0.5
@@ -108,6 +109,16 @@ class TestBlinkerPauseExemption(OpenpilotTestCase):
   def test_faulted_intent_owns_nothing(self):
     self.assertTrue(self.paused(car_state(left=True), turn_zone('left', fault=True)))
 
+  def test_unreadable_intent_owns_nothing(self):
+    """DRV-3: modeld, NavSpeed and selfdrived treat an intent with an enum raw outside the schema as navd stopped, and so
+    does controlsd: a left turn zone in such a message hides nothing, so the driver's blinker pauses steering as in stock."""
+    for raws in ({'desire': 5}, {'phase': 9}, {'gps': 3}, {'laneNeed': 3}, {'state': 7}):
+      with self.subTest(raws=raws):
+        self.assertTrue(self.paused(car_state(left=True), turn_zone('left', **raws)))
+        self.assertFalse(self.paused(car_state()))
+        self.assertFalse(self.paused(car_state(left=True), turn_zone('left')))  # control: the readable message owns it
+        self.assertFalse(self.paused(car_state(), intent_msg()))  # navd leaves the turn zone: nothing owned
+
   def test_controlsd_ext_hunk(self):
     """U18: ControlsExt._get_lat_active passes blinker_view(carState) to BlinkerPauseLateral."""
     controls = SimpleNamespace(blinker_pause_lateral=self.bpl)
@@ -121,6 +132,59 @@ class TestBlinkerPauseExemption(OpenpilotTestCase):
     self.reader.send(turn_zone('left'))
     self.assertTrue(lat_active(car_state(left=True)))
     self.assertFalse(lat_active(car_state(right=True)))
+
+
+class TestFaults(OpenpilotTestCase):
+  """DRV-2: controlsd calls blinker_view() every frame (U18), so an exception there would crash controlsd. It never raises:
+  a blinker that fails to build (a broken turn timing profile) is stock's view, the raw carState, and is not rebuilt every
+  frame; a failed intent read is no intent for that frame. Each failure is logged at most once per LOG_EVERY_S."""
+
+  def setUp(self):
+    super().setUp()
+    for name, value in (('_intent_blinker', None), ('_build_failed', False), ('_logged', {})):
+      self.enterContext(mock.patch.object(blinker, name, value, create=True))
+    self.log = self.enterContext(mock.patch.object(blinker, 'cloudlog', create=True))
+
+  def test_broken_profile_is_stock(self):
+    bad = mock.Mock(side_effect=tuning.ProfileError('provisional.json: schema must be 1, got 2'))
+    with mock.patch.object(blinker.tuning, 'load', bad):
+      for cs in (car_state(left=True), car_state(right=True), car_state()):
+        for _ in range(50):
+          self.assertIs(blinker_view(cs), cs)
+      self.assertEqual(bad.call_count, 1)  # not rebuilt every frame
+      self.assertEqual(self.log.exception.call_count, 1)
+      clock = SimpleNamespace(monotonic=lambda: time.monotonic() + 61.)
+      with mock.patch.object(blinker, 'time', clock, create=True):
+        self.assertIs(blinker_view(cs), cs)
+      self.assertEqual(self.log.exception.call_count, 2)
+      self.assertEqual(bad.call_count, 1)
+
+  def test_controlsd_with_broken_profile(self):
+    """U18 in controlsd with a broken profile: BlinkerPauseLateral sees the raw blinker, as stock."""
+    Params().put('BlinkerPauseLateralControl', 1, block=True)
+    bpl = BlinkerPauseLateral()
+    bpl.get_params()
+    controls = SimpleNamespace(blinker_pause_lateral=bpl)
+    mads = SimpleNamespace(available=True, active=True)
+    with mock.patch.object(blinker.tuning, 'load', side_effect=tuning.ProfileError('bad')):
+      for cs, active in ((car_state(left=True), False), (car_state(), True)):
+        self.assertEqual(ControlsExt._get_lat_active(controls, {'carState': cs, 'selfdriveStateSP': SimpleNamespace(mads=mads)}), active)
+
+  def test_read_fault_is_no_intent(self):
+    reader = FakeReader()
+    self.enterContext(mock.patch.object(blinker, '_intent_blinker', IntentBlinker(reader, STALE_S)))
+    reader.send(turn_zone('left'))
+    held = car_state(left=True)
+    self.assertFalse(blinker_view(held).leftBlinker)
+    with mock.patch.object(reader, 'update', side_effect=RuntimeError('bad intent')):
+      for _ in range(20):
+        self.assertFalse(blinker_view(held).leftBlinker)  # owned before the fault: hidden until the stalk turns off
+      released = car_state()
+      self.assertIs(blinker_view(released), released)
+      self.assertIs(blinker_view(held), held)  # nothing owned while intent cannot be read: the driver's own signal
+    self.assertEqual(self.log.exception.call_count, 1)
+    reader.send(turn_zone('left'))
+    self.assertFalse(blinker_view(held).leftBlinker)  # the fault passed: intent is read again
 
 
 class TestRealIntent(OpenpilotTestCase):

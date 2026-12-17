@@ -6,8 +6,8 @@ Three params carry everything:
 
 | Param | Written by | Content |
 |---|---|---|
-| `TurnPilotRoute` | phone | One route or control document (see [Route document](#route-document)). navd removes it on arrival, cancel or expiry. |
-| `TurnPilotNavStatus` | car (navd) | The status document (see [Status document](#status-document)). |
+| `TurnPilotRoute` | phone | One route or control document (see [Route document](#route-document)). See [The route param](#the-route-param) for when navd removes or rewrites it. |
+| `TurnPilotNavStatus` | car (navd) | The status document (see [Status document](#status-document)). navd is its only writer: the car refuses BLE `params.set` and sunnylink `saveParams` for it, and reads are allowed. |
 | `TurnPilotPhone` | phone | A hello, written on connect and with each route send (see [Phone presence](#phone-presence)). |
 
 All three are JSON objects. The manager clears them when it starts, and none of them goes into the logs' `initData`. They survive ignition off.
@@ -31,6 +31,15 @@ BLE rules that shape the documents:
 - BLE has no `params.remove` and refuses `null`. Cancel is a document, not a removal.
 - BLE hands the car a parsed object, and `Params` re-serializes it. The bytes the car stores differ from the bytes the phone sent, so nothing in this contract depends on exact bytes.
 
+### The route param
+
+The param holds one document, and the car reads it twice a second. Status, not the param, is the record of what the car holds.
+
+- On arrival, cancel or expiry, navd removes the param only while it still holds a document navd has read: the route, the cancel, or a route waiting to replace it. A document the phone wrote since stays, and the car reads it next. A next leg sent just before the car parks therefore survives.
+- After refusing or ignoring a document, navd writes back the document it keeps (its route, or a bare destination waiting for one), so a restarted navd loads that rather than the refused document. The bytes differ from the phone's (`Params` re-serializes), so compare content, never bytes.
+- When the car keeps no route (none, or one it gave up on), navd removes a refused route or bare destination instead, so a restarted navd does not act on it. A refused document the car would never act on (a rejected format, version or provider) stays, and status reports it.
+- A cancel followed at once by a new trip may land within one read, so the car sees only the trip. Set the trip's `parent` to the route status shows (see [Reroute handshake](#reroute-handshake), rule 5), and the car replaces the route either way.
+
 Send `NavigationEnabled: true` in the same `params.set` as each route. If the car's navigation process is off, BLE still accepts the route and nothing reads it. When status shows no matching `route.id` within 5 s of a send, show a loud "Car did not take the route".
 
 navd writes status on transitions, not every second. Between writes, compute live distances by projecting `trip.pose` onto your own copy of the route. Each status write carries `progress.s` (meters along the route) so the two stay in step.
@@ -45,6 +54,24 @@ Measure a document as the UTF-8 length of `json.dumps(doc, separators=(',', ':')
 
 - Every document, a gz wrapper included, is at most 60,000 bytes. The car accepts a 60,000-byte document and rejects 60,001 bytes with cause `size`.
 - A gz document decompresses to at most 1,000,000 bytes. The car rejects more with cause `size`.
+- A document's lines decode to at most 20,000 points, and an osrm document's steps list at most 5,000 intersections in all. The car rejects more with cause `size`.
+
+### Field limits
+
+The car rejects a document with cause `format` when:
+
+- a string is not valid Unicode (a JSON escape that decodes to a lone surrogate);
+- an `id` or `parent` is longer than 128 characters;
+- a destination name, road name or banner text is longer than 256 characters, or any other string the car keeps (`spoken`, `exit`, `maneuver`, `provider`, lane words) is longer than 1,024;
+- a step lists more than 32 `lanes`, a banner part more than 32 components, or `lane_count` is over 32;
+- a lane lists more than 16 indications, or a lane component more than 16 directions;
+- the lines add up to more than 2,000 km;
+- a coordinate, `meters` or `seconds` is not a finite JSON number, or a flag is not `true` or `false`;
+- a `bannerInstructions` item has no numeric `distanceAlongGeometry` of 0 or more, or no `primary` object, or a `secondary` or `sub` that is neither an object nor null;
+- a banner part's fields are not of the types stock navd reads;
+- a number is too large for a float, or the nesting is deeper than the car's JSON reader goes.
+
+Alert texts built from a document are cut to 512 characters.
 
 ### Shape 1: v0
 
@@ -110,7 +137,7 @@ Step fields beyond v0's:
 | `junction` | `{branches, openings: [{m_before, side}]}`: side roads before the junction, in meters before its vertex. |
 | `oneway`, `divided`, `exit` | From OSM. `oneway` or `divided` alone does not allow a lane change away from the curb. |
 | `manual` | `true` makes the car announce the maneuver and leave it to the driver. |
-| `driving_side` | `right` (default) or `left`. |
+| `driving_side` | `right` (default) or `left`. It sets the curb side of each maneuver, and the car counts lanes from that edge. When it differs from the car's own setting, the car shows "Route drives on the <side>: lanes read from the <side>" once per route it drives, so again after a reroute. Always send it. |
 
 Only OSM and Valhalla data can fill `lanes`, `lane_count`, `junction`, `oneway`, `divided` and `exit`. Google Routes has none of them.
 
@@ -140,7 +167,8 @@ The 13 km Valhalla research route is 83,626 bytes of steps, and 79,836 bytes wit
 ### Shape 5: control documents
 
 - Cancel: `{"v":1,"cancel":true,"id":"<route id>"}`. The car ends guidance for that route and removes the param. A document with `"cancel": true` is a cancel whatever else it carries.
-- Bare destination: `{"v":1,"id":"d-1","destination":{"lat":32.87,"lon":-117.21,"name":"Office"}}` with no `route`, `osrm` or `gz`. The car shows "Route needed from phone" every 30 s and asks for a route with `request.kind = "route"` and its pose.
+- Bare destination: `{"v":1,"id":"d-1","destination":{"lat":32.87,"lon":-117.21,"name":"Office"}}` with no `route`, `osrm` or `gz`. The car shows "Route needed from phone" every 30 s and asks for a route with `request.kind = "route"` and its pose. Onroad, while the car follows a route, a bare destination replaces it only with `parent` set to the current id, as a route does (handshake rule 5). Otherwise the car rejects it with cause `notParent` and the route keeps running.
+- comma connect's destination (athena `setNavDestination`, read from `NavDestination`) cannot carry a parent. Onroad, while the car follows a route, the car ignores it: the route keeps running, status shows `route.state = "rejected"` with `route.reason = "notParent"`, and the car plays `tpNavSkip` "New destination ignored: cancel the route first". Offroad, or with no route, the car asks the phone for a route to it. The car reads each value once, so a value it cannot use is rejected once, not twice a second.
 
 ### Rules for every route
 
@@ -165,7 +193,11 @@ The car classifies each maneuver from the provider's label and the heading chang
 | `keep` | 15-45 deg, and the provider names a side |
 | `none` | Anything else, such as a bend under 15 deg |
 
-The car announces a manual maneuver at 200 m ("U-turn ahead: you take it") and does not steer it. It sets turn speed from the corner geometry and its own steering limits.
+A side with too little road for a bearing measures past a nearby name change or straight continue, where the road runs within 1.5 m of a straight line, so a plain turn just after a name change is not left to the driver.
+
+The car announces a manual maneuver at 200 m ("U-turn ahead: you take it") and does not steer it. A turn, keep or manual maneuver that follows it within 30 m plus its turn-in distance is named in the same announcement ("U-turn ahead, then right turn: you take it") and left to the driver too, and so on down the run. "Navigation resumed" plays once the car is 30 m past the last of them. It sets turn speed from the corner geometry and its own steering limits.
+
+With no trusted GPS fix and the car not placed on the route, the car plays "Waiting for GPS" ("Turns resume with a fix") once per loss, when the next maneuver is within lane-request range or the car has never been placed.
 
 `navInstruction` follows stock navd, whose banner on step *i* describes the maneuver at the end of step *i*. The car therefore shows step *i+1*'s maneuver while you drive step *i*.
 
@@ -176,8 +208,8 @@ Every rejection is loud: status shows `route.state = "rejected"` with `route.rea
 | Cause | Meaning | What to do |
 |---|---|---|
 | `version` | `v` is not 0 or 1. The alert reads "Route format too new: update TurnPilot". | Send a version within `status.proto`. |
-| `size` | Over 60,000 bytes, or a gz over 1,000,000 bytes decompressed. | Wrap in gz, or strip `voiceInstructions`. |
-| `format` | Not JSON, not an object, a field of the wrong type, bad base64 or gzip, or a gz inside a gz. `route.reason` carries only the cause, and the car logs the detail. | Fix the document. Validate against `route.v1.json`. |
+| `size` | Over 60,000 bytes, a gz over 1,000,000 bytes decompressed, lines that decode to more than 20,000 points, or OSRM steps that list more than 5,000 intersections. | Wrap in gz, or strip `voiceInstructions`. The point and intersection limits count the decoded route, so gz does not lift them. |
+| `format` | Not JSON, not an object, a field of the wrong type, a value over a limit in [Field limits](#field-limits), bad base64 or gzip, or a gz inside a gz. `route.reason` carries only the cause, and the car logs the detail, cut to 200 characters. | Fix the document. Validate against `route.v1.json`. |
 | `polyline` | A line does not decode to 2 finite, in-range points, or a step's line is more than 5% (and 5 m) off its `meters`. | Check `precision`. |
 | `gap` | A step starts more than 15 m from the previous step's end. | Send the steps of one leg, in order. |
 | `empty` | No steps, a route shorter than 1 m, or a v1 document with no route, osrm, cancel or destination. | Send at least one step with a line of 2 or more distinct points. |
@@ -186,7 +218,9 @@ Every rejection is loud: status shows `route.state = "rejected"` with `route.rea
 | `stale` | A reroute answer whose `answers` is not the open `request.seq`. | Answer the current request. |
 | `abandoned` | An id the car gave up on (skip, off route, wrong direction, missed turn). | Send a new id. |
 | `provider` | The provider is not allowed to drive. The alert reads "Route source not allowed for driving: send an OSM route". | See [Provider rule](#provider-rule). |
-| `notParent` | Onroad, a replacement that answers no request and whose `parent` is not the current id. | Set `parent` to the current route id. |
+| `notParent` | Onroad, a replacement route or bare destination that answers no request and whose `parent` is not the current id. | Set `parent` to the current route id. |
+
+A route the car took without its pose is checked against the first fix of 50 m accuracy or better onroad: a route stored offroad and resumed at the next drive, or one sent around the onroad transition. If that check fails with `farFromCar` or `startsBehind`, the car plays "Route rejected: <cause>", gives the route up as `abandoned`, and asks for a reroute (`request.kind = "reroute"`, `request.reason` the cause) from its pose. No "Resuming route" plays, and the reroute counts toward handshake rule 6.
 
 The car accepts a route whose start is behind it: progress starts at the car's projection, so a late reroute or a restart mid-drive still loads.
 
@@ -195,7 +229,7 @@ The car accepts a route whose start is behind it: progress starts at the car's p
 The car executes only routes it is allowed to drive. `status.exec_providers` lists them, so read status before you send.
 
 - By default the car drives `valhalla_osrm`, `fixture_osm` and `sim` routes only.
-- It parses and validates `google_routes_v2`, `fixture_google` and `unknown` routes (every v0 document) but does not drive them. Offroad, status shows `route.state = "held"`, `route.reason = "provider"` and `route.executable = false`. At the onroad transition, or at once if the route arrives onroad, the car rejects it with cause `provider`.
+- It parses and validates `google_routes_v2`, `fixture_google` and `unknown` routes (every v0 document) but does not drive them. Offroad, status shows `route.state = "held"`, `route.reason = "provider"` and `route.executable = false`. At the onroad transition, or at once if the route arrives onroad, the car rejects it with cause `provider`. Offroad, while the car holds a route it drives, it rejects such a route with cause `provider` too, and the stored route resumes at the next drive.
 - One constant controls this: `ALLOW_GOOGLE_ROUTES` in `nav/providers.py`, `False` by default. It stays `False` until Kellen decides otherwise.
 
 Today's app output is v0 built from Google Routes, so the car refuses it onroad. To drive, the app sends a v1 envelope (shape 2) or an osrm passthrough (shape 3) with `provider: "valhalla_osrm"`, routed on OSM data. Until the app routes on the phone, `phone.py` routes with Valhalla on a laptop.
@@ -240,7 +274,8 @@ navd writes `TurnPilotNavStatus` on every state, phase, lane-stage, request, pho
             "pose":{"lat":0,"lon":0,"bearing":92,"speed":11.2,"acc":3.1},
             "avoid":{"step":5,"lat":0,"lon":0,"kind":"turn","side":"left"}},
  "phone":{"state":"ok","link":"ble"},
- "alert":{"event":"tpNavSkip","text":"Turn skipped: too fast"}}
+ "alert":{"event":"tpNavSkip","text":"Turn skipped: too fast"},
+ "abandoned":["0b9e..."],"request_seq":12}
 ```
 
 - `v`, `proto`, `caps`, `exec_providers`, `boot`, `seq`, `ts_ms`, `onroad` and `route` are always present. The other sections can be missing or null.
@@ -250,6 +285,9 @@ navd writes `TurnPilotNavStatus` on every state, phase, lane-stage, request, pho
 - `progress.gps` is `ok`, `deadReckoning` or `lost`.
 - `next.phase` is `pending`, `prepare`, `armed`, `committed`, `executing`, `done`, `skipped`, `missed` or `manual`.
 - `boot` changes when navd restarts. `seq` counts writes within one `boot`.
+- `abandoned` lists up to 8 route ids the car gave up on, oldest first. A restarted navd reads it back and keeps refusing them.
+- `request_seq` is the last `request.seq` the car issued, open or not. A restarted navd continues the numbering, so a seq never repeats within a boot.
+- The write on the tick a waiting replacement (`replace_pending`) takes over carries `progress` and `next` as null: navd has not yet tracked the new route. The next write carries them.
 
 Mapping to the app (`Car.kt`, `RoutePlan.kt`):
 
@@ -288,24 +326,25 @@ Write `TurnPilotPhone` on connect and with each route send:
 5. Onroad, the car accepts a replacement that answers no open request only when its `parent` equals the current id. Otherwise the cause is `notParent`. This stops a stale queued sunnylink write from replacing the route. If a maneuver is committed, the replacement waits (`route.state = "replace_pending"`) until that maneuver finishes. When an accepted replacement changes the next maneuver, the car plays a chimed "New route: <next maneuver>". With no current route, the car accepts any valid executable document.
 6. Three consecutive skips or reroutes within 2 km end navigation with "Repeated reroutes".
 
-After a skip, off route, wrong direction or missed turn, the car records the route id and never reloads it. Only a new id resumes guidance.
+After a skip, off route, wrong direction or missed turn, the car records the route id and never reloads it, across a navd restart too. Only a new id resumes guidance.
 
 ## Disconnects and restarts
 
 | Event | Car behaviour |
 |---|---|
-| Phone lost, car on route | Keeps driving the stored route. Plays "Phone disconnected: route continues, no reroutes". |
+| Phone lost, car on route | Keeps driving the stored route. Shows "Phone disconnected: route continues, no reroutes" without a chime. |
 | Phone lost, reroute needed | After 15 s plays "Navigation ended: phone not connected" and keeps the route as `suspended`. |
 | Phone reconnects | Read status first. The same `route.id` resumes display, answer an open `request`, and resend a missing route if the trip is active. |
 | Manager restart | The manager clears `TurnPilotRoute`. Status shows `route.id = null` onroad. Resend the route. |
-| Ignition off, then a new drive | The route survives. At the onroad transition the car plays "Resuming route to <name>" ("Resuming route to destination" without a name). Send a cancel to end it. |
-| navd dies | openpilot stays engaged and plays "Navigation stopped: navd not responding". Navigation stays off for that drive. |
+| Ignition off, then a new drive | The route survives. At the onroad transition the car plays "Resuming route to <name>" ("Resuming route to destination" without a name), unless the route starts far from the car: then the near-car check rejects it and the car asks for a reroute (see [Rejections](#rejections)). Send a cancel to end it. |
+| navd restarts within a boot (navigation switched off and on) | `status.boot` changes. The car reads its last status back: receipt and activity times, the `abandoned` ids, and an open reroute request, which reopens with the same `seq` and `since_ms`. Answer a request once per (`seq`, `since_ms`), not per `boot`: an answer already sent is still taken. The route the car gave up on waits for the answer and is not driven. Status keeps its id (even before the car reads the route param back), rule 5 still names it as the parent, and a cancel of that id ends it. A status the car cannot read is ignored. |
+| navd dies | openpilot stays engaged and plays "Navigation stopped: navd not responding". Navigation stays off for that drive. A navd message with a value this build cannot read counts as navd stopped and plays "Navigation stopped: navd message unreadable". |
 | Bare destination | State `pending`, `request.kind = "route"`. "Route needed from phone" every 30 s until answered. |
 
 ## Expiry
 
-A route expires 30 minutes after the later of its receipt and its last active moment, both on the device's monotonic clock. `created_ms` never feeds expiry, so a skewed phone or device clock cannot expire a route early or keep it too long. On expiry the car removes the param and shows "Previous route expired".
+A route expires 30 minutes after the later of its receipt and its last active moment, both on the device's monotonic clock. `created_ms` never feeds expiry, so a skewed phone or device clock cannot expire a route early or keep it too long. On expiry the car removes the param, unless the phone has written a new document since (see [The route param](#the-route-param)), and shows "Previous route expired".
 
 ## Arrival
 
-Within 40 m of the destination the car plays "Arriving: take over to park" and ends navigation. openpilot stays engaged. The car removes `TurnPilotRoute` once it is 25 m past the destination.
+Within 40 m of the destination the car plays "Arriving: take over to park" and ends navigation. openpilot stays engaged. The car removes `TurnPilotRoute` once it is 25 m past the destination, or when it parks after arriving, unless the phone has written a new document since: the car reads that one next.

@@ -102,7 +102,15 @@ def make_model(v=6., arc=None, stop_x=None, should_stop=False, accel=0., lines='
     probs, edges = (UNSEEN, SEEN, SEEN, UNSEEN), (-W / 2 - 0.8, W / 2 + 0.8)
   elif lines == 'two':  # a two-lane one-way road, the car in the lane away from the curb
     probs, edges = (UNSEEN, SEEN, SEEN, SEEN), (-W / 2 - 0.8, 1.5 * W + 0.8)
-  else:  # 'twoCurb': the same road, the car in the curb lane
+  elif lines == 'three':  # a three-lane one-way road, the car in the lane farthest from the curb
+    probs, edges = (UNSEEN, SEEN, SEEN, SEEN), (-W / 2 - 0.8, 2.5 * W + 0.8)
+  elif lines == 'twoWayCurb':  # a road with two lanes each way, the car in the curb lane; the left edge lies past oncoming
+    probs, edges = (SEEN, SEEN, SEEN, UNSEEN), (-W / 2 - 3 * W - 0.8, W / 2 + 0.8)
+  elif lines == 'twoWay':  # the same road, the car in the left through lane: the next line left is the centre line
+    probs, edges = (SEEN, SEEN, SEEN, SEEN), (-W / 2 - 2 * W - 0.8, 1.5 * W + 0.8)
+  elif lines == 'pocket':  # the same road, the car in a left-turn pocket opened beside the through lanes
+    probs, edges = (SEEN, SEEN, SEEN, SEEN), (-W / 2 - 2 * W - 0.8, 2.5 * W + 0.8)
+  else:  # 'twoCurb': the two-lane one-way road, the car in the curb lane
     probs, edges = (SEEN, SEEN, SEEN, UNSEEN), (-1.5 * W - 0.8, W / 2 + 0.8)
   for line, y0 in zip(m.init('laneLines', 4), (-1.5 * W, -W / 2, W / 2, 1.5 * W), strict=True):
     xyzt(line, X, np.full_like(X, y0), t=np.zeros_like(X))
@@ -163,6 +171,7 @@ class Sim:
     self.late_arc = False  # the plan's arc starts past the vertex: it answers the pulse but does not curve within 3 s
     self.plan_R: float | None = None  # the plan's corner radius, when it differs from the route's
     self.driver_turn_at: float | None = None  # the driver steers into the corner from this d, pulse or not
+    self.turn_past = False  # the car takes a pulse also at or past the vertex: it waits in the junction, then turns (EX-5)
     self.lateral = 0.  # Progress.lateral: m right of the route
     self.yaw, self.turned, self.turning = 0., 0., False
     self.memory_until, self.memory_sign = -math.inf, 0.
@@ -203,7 +212,7 @@ class Sim:
       curvature = self.curvature or ((self.sign / self.m.R,) * 2 if self.turning else (0., 0.))
       sm = services(self.model(), self.v, self.a, standstill, self.blinkers, self.lat_active, self.yaw,
                     self.v_set * 3.6 if self.v_set else 0., self.cruise_standstill, curvature, a_target=self.a_target, lead=self.lead)
-      p = Progress(self.s + self.s_offset, self.s_std, self.lateral, self.heading_err, 'ok', self.trusted, self.off_route)
+      p = self.progress()
       d = self.d
       g = self.ex.step(p, sm, self.now)
       self._react(g, d)
@@ -213,6 +222,10 @@ class Sim:
       self.g = g
       self.now += DT
     return g
+
+  def progress(self) -> Progress:
+    """This tick's tracker output, from the Sim's own fields (a subclass may run position.py instead)."""
+    return Progress(self.s + self.s_offset, self.s_std, self.lateral, self.heading_err, 'ok', self.trusted, self.off_route)
 
   def until(self, done, limit_s: float = 120.) -> Guidance:
     for _ in range(int(limit_s / DT)):
@@ -239,7 +252,8 @@ class Sim:
       self.a_cruise = self.a_target = float(lp.get_cruise_accel(v_cruise, self.v, self.a_cruise, self.a_target, DT, a_min))
       self.a += (self.a_target - self.a) * DT / APPROACH.lag_s
       self.v = max(self.v + self.a * DT, 0.)
-    if self.memory_until > self.now and self.responds and not self.turning and self.turned == 0. and 0. < self.d <= self.m.R:
+    if (self.memory_until > self.now and self.responds and not self.turning and self.turned == 0. and self.d <= self.m.R and
+        (self.d > 0. or self.turn_past)):
       self.turning = True
     if self.driver_turn_at is not None and not self.turning and self.turned == 0. and self.d <= self.driver_turn_at:
       self.turning = True
@@ -604,12 +618,15 @@ class TestResponse(unittest.TestCase):
     self.assertEqual(len(sim.pulses()), 1)
 
   def test_responded_takes_the_plan_radius(self):
-    # a plan corner wider than the route's raises v_turn, so a wide turn is not crawled (plan 5.8)
+    # a plan corner wider than the route's raises v_turn, so a wide turn is not crawled (plan 5.8): from turn-in, once the
+    # plan has shown the whole corner; before turn-in the plan only tightens it (EX-7, test_executor_caps)
     sim = Sim(curb_right(s=150.), anchor_before=2.)
     sim.plan_R = 20.
     sim.until(lambda g: g.phase == 'committed')
     g = sim.tick(3)
     self.assertIn('responded', [e['event'] for e in sim.events])
+    self.assertAlmostEqual(g.v_turn, speed_model.turn_speed(8., LIMITS).v_turn, places=6)
+    g = sim.until(lambda g: sim.d <= D_TI - 1.)
     self.assertAlmostEqual(g.v_turn, speed_model.turn_speed(20., LIMITS).v_turn, places=2)
 
   def test_plan_radius_is_bounded(self):
@@ -758,12 +775,14 @@ class TestGuards(unittest.TestCase):
     g = sim.until(lambda g: g.reroute is not None)
     self.assertEqual(g.reroute.reason, START_HEADING)
     self.assertAlmostEqual(sim.s, 50., delta=1.)
-    # no edge while the heading is unverified
+    # no edge while the heading is unverified: once the first pulse is due at turn-in, a skip with its cause (EX-11)
     sim = Sim(curb_right(s=100.), anchor_before=2.)
     sim.heading_err = None
     sim.until(lambda g: g.phase in ('missed', 'skipped'))
     self.assertEqual(sim.pulses(), [])
-    self.assertEqual([e['cause'] for e in sim.events if e['event'] == 'missed'], [NOT_TAKEN])
+    self.assertEqual([(e['event'], e['cause']) for e in sim.events if e['event'] in ('missed', 'skipped')],
+                     [('skipped', 'headingUnverified')])
+    self.assertGreater(sim.log[-1][1], 0.)
 
   def test_counters_carry_over_and_never_go_back(self):
     sim = Sim(curb_right(s=150.), counters=Counters(40, 7, 3), anchor_before=2.)
@@ -819,10 +838,10 @@ class TestManeuvers(unittest.TestCase):
 
   def test_keep_waits_for_ramp_lane(self):
     # keepRight with no lane data while the model shows a lane to the right: a nav lane change first, then the keep
-    keep = maneuver('keep', 'right', s=700., theta=30., R=200., action='off ramp', road='Exit 12')
+    keep = maneuver('keep', 'right', s=1200., theta=30., R=200., action='off ramp', road='Exit 12')
     sim = Sim(route(keep), v=20., v_set=20., lines='two')
     g = sim.until(lambda g: g.lane_need == 'right')
-    self.assertAlmostEqual(sim.d, 400., delta=1.)
+    self.assertAlmostEqual(sim.d, 800., delta=1.)  # one lane to cross: max(800 m, 30 s x v) (EX-10)
     need_id = g.counters.lane_need_id
     self.assertEqual((g.lane_stage, g.lane_ok), ('Waiting', True))
     self.assertIn("Signal right to change lanes", [a.text1 for _, _, g in sim.log[-12:] for a in g.alerts])
@@ -847,16 +866,19 @@ class TestManeuvers(unittest.TestCase):
     self.assertEqual(g.phase, 'skipped')
     self.assertEqual([e['cause'] for e in sim.events if e['event'] == 'skipped'], [LANE_NOT_REACHED])
     self.assertAlmostEqual(sim.d, max(300., 12. * 25.), delta=2.)
-    # with AutoLaneChangeTimer OFF the keep is skipped as soon as the need is proven
+    # with AutoLaneChangeTimer OFF the keep is skipped once the need is proven within max(400 m, 15 s x v), where turns
+    # start asking: the keep's earlier requests (EX-10) do not move the skip out
     sim = Sim(route(keep), v=25., v_set=25., lines='two', lane_changes=False)
     g = sim.until(lambda g: g.phase in ('skipped', 'committed'))
     self.assertEqual(g.phase, 'skipped')
-    self.assertGreater(sim.d, 300.)
+    self.assertAlmostEqual(sim.d, max(400., 15. * 25.), delta=2.)
+    self.assertEqual([g.lane_need for _, _, g in sim.log if g.lane_need != 'none'], [])
     self.assertIn("Lane changes are off: maneuvers that need one will be skipped", [a.text1 for _, _, g in sim.log for a in g.alerts])
 
   def test_turn_lane_need_from_route_data(self):
-    # a left turn from a two-lane one-way road whose route data marks only the left lane valid
-    turn = maneuver('turn', 'left', s=600., lanes=(Lane(('left',), True), Lane(('straight',), False)), lane_count=2)
+    # a left turn from a two-lane one-way road whose route data marks only the left lane valid; that lane also goes
+    # straight on, so the junction carries it back along the approach (a left-only lane there is a pocket: test_executor_lanes)
+    turn = maneuver('turn', 'left', s=600., lanes=(Lane(('left', 'straight'), True), Lane(('straight',), False)), lane_count=2)
     sim = Sim(route(turn), v=12., v_set=12., lines='twoCurb')
     g = sim.until(lambda g: g.lane_need != 'none')
     self.assertEqual((g.lane_need, g.lane_why), ('left', 'lanes'))

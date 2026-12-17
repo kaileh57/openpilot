@@ -23,6 +23,20 @@ GpsState = custom.CustomReserved19.GpsState
 
 NO_CAP = 255.  # vTarget value meaning "no speed cap"; also the schema default
 
+# every enum field of the intent, with the raws this build's schema knows
+ENUM_RAWS: dict[str, frozenset[int]] = {
+  name: frozenset(field.schema.enumerants.values()) for name, field in custom.CustomReserved19.schema.fields.items()
+  if field.proto.which() == 'slot' and field.proto.slot.type.which() == 'enum'
+}
+
+
+def unknown_raws(intent) -> dict[str, int]:
+  """The enum fields of an intent message that hold a raw outside this build's schema, by name (empty when all are known).
+  pycapnp reads such a raw back without complaint, so only this check catches another publisher on the service or schema
+  skew between navd and a reader. Every intent reader (modeld, plannerd, controlsd, selfdrived) treats such a message as
+  navd stopped (DRV-3)."""
+  return {name: raw for name, raws in ENUM_RAWS.items() if (raw := getattr(intent, name).raw) not in raws}
+
 
 class IntentReader:
   def __init__(self) -> None:

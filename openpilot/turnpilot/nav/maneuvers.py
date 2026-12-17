@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from openpilot.selfdrive.navigation.route import local_meters
 from openpilot.turnpilot.nav.adapters import SIDES, Lane, Opening, Step
 from openpilot.turnpilot.nav.route_doc import RouteDoc
 
@@ -20,6 +21,7 @@ KINDS = ('none', 'turn', 'keep', 'manual', 'arrive')
 
 BEARING_NEAR, BEARING_FAR = 15., 30.  # m each side of the vertex: the chord whose bearing gives a road's heading
 MIN_CHORD = 2.  # m: with less road than this between neighbouring maneuvers, a side has no bearing
+STRAIGHT_OFFSET = 1.5  # m: a chord reaches past a 'none' maneuver only where the road keeps this close to a straight line
 KEEP_ANGLE = 15.  # deg: below this a junction is a bend (none)
 TURN_ANGLE = 45.  # deg: from here a junction is a turn
 RAMP_TURN_ANGLE = 60.  # deg: a provider ramp or fork this sharp is a turn: a keep pulse cannot take a near-90 deg corner
@@ -176,11 +178,28 @@ def _side(kind: str, step: Step, theta: float) -> str:
   return hint if hint != 'none' else geometry
 
 
-def _maneuver(doc: RouteDoc, i: int, limits: CornerLimits) -> Maneuver:
+def _straight(doc: RouteDoc, a: float, b: float) -> bool:
+  """The road from route meters a to b keeps within STRAIGHT_OFFSET of the straight line between its ends."""
+  start, end = _position(doc, a), _position(doc, b)
+  inside = doc.path[(doc.path_s > a) & (doc.path_s < b)]
+  if not len(inside):
+    return True
+  east, north = local_meters(end, start)
+  length = math.hypot(east, north)
+  if length < MIN_CHORD:
+    return False
+  offset = local_meters(inside, start)
+  return float(np.abs(offset[:, 0] * north - offset[:, 1] * east).max()) / length <= STRAIGHT_OFFSET
+
+
+def _maneuver(doc: RouteDoc, i: int, limits: CornerLimits, before: float | None = None, after: float | None = None) -> Maneuver:
+  """The maneuver at step i's first vertex. Its chords stop at the neighbouring steps' vertices, or at `before` and `after`."""
   step = doc.steps[i]
   s = float(doc.step_s[i])
-  before = float(doc.step_s[i - 1]) if i > 0 else 0.
-  after = float(doc.step_s[i + 1]) if i + 1 < len(doc.steps) else doc.length
+  if before is None:
+    before = float(doc.step_s[i - 1]) if i > 0 else 0.
+  if after is None:
+    after = float(doc.step_s[i + 1]) if i + 1 < len(doc.steps) else doc.length
   bearing_in = _chord(doc, s, before) if i > 0 else None
   bearing_out = _chord(doc, s, after)
   theta = heading_change(bearing_in, bearing_out)
@@ -205,9 +224,33 @@ def _arrival(doc: RouteDoc) -> Maneuver:
                   curb=False, exit=None, branches=None)
 
 
+def _reach_past_none(doc: RouteDoc, maneuvers: list[Maneuver], limits: CornerLimits) -> None:
+  """EX-13: a maneuver left without a bearing because a 'none' step (a name change, a continue) sits within a few metres
+  measures its chord past that step, up to the nearest maneuver that is not 'none', where the road runs straight through
+  it. Without this a plain 90 deg turn just after a name change went to the driver as manual. A turn with no room for a
+  chord against a real junction, a jog, or the route's start still has no bearing, and still goes to the driver."""
+  n = len(maneuvers)
+  junctions = [m.kind != 'none' for m in maneuvers]
+  previous, last = [0.] * n, 0.
+  for i in range(n):
+    previous[i], last = last, maneuvers[i].s if junctions[i] else last
+  following, last = [doc.length] * n, doc.length
+  for i in reversed(range(n)):
+    following[i], last = last, maneuvers[i].s if junctions[i] else last
+  for i in range(1, n):
+    m = maneuvers[i]
+    if m.kind == 'arrive' or (m.bearing_in is not None and m.bearing_out is not None):
+      continue
+    before = previous[i] if m.bearing_in is None and _straight(doc, max(m.s - BEARING_FAR, previous[i]), m.s) else None
+    after = following[i] if m.bearing_out is None and _straight(doc, m.s, min(m.s + BEARING_FAR, following[i])) else None
+    if before is not None or after is not None:
+      maneuvers[i] = _maneuver(doc, i, limits, before, after)
+
+
 def derive(doc: RouteDoc, limits: CornerLimits = PRIUS) -> list[Maneuver]:
   """Every maneuver on the route in order, ending with the arrival."""
   maneuvers = [_maneuver(doc, i, limits) for i in range(len(doc.steps))]
+  _reach_past_none(doc, maneuvers, limits)
   if maneuvers[-1].kind != 'arrive':
     maneuvers.append(_arrival(doc))
   return maneuvers

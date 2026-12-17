@@ -134,7 +134,9 @@ procs = [
   PythonProcess("modeld", "openpilot.selfdrive.modeld.modeld", and_(only_onroad, is_stock_model)),
   PythonProcess("navd", "openpilot.turnpilot.nav.navd",
                 lambda started, params, CP: params.get_bool("NavigationEnabled") or not params.get_bool("TurnPilotNavMigrated")),
-  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),
+  # turnpilot: mapsd only while a route or destination is loaded, when the mici nav panel can show it (nav_destination_set)
+  PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd",
+                lambda started, params, CP: navigation(started, params, CP) and params.get("NavDestination") is not None),
   PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),

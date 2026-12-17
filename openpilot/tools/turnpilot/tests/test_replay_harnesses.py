@@ -119,6 +119,39 @@ class TestFollowBookkeeping(unittest.TestCase):
     self.assertIsNone(follow.crossing(corner_ticks(), ref, odo, [SimpleNamespace(kind='arrive', s=200., step=6, side='none')],
                                       math.inf)['maneuvers'] or None)  # only turns and keeps
 
+  def test_along_metric_leaves_out_each_turn_corner_by_the_true_d(self):
+    """Stage 3b: the along error outside the turns drops the ticks from 30 m before to 40 m past each turn vertex by the
+    true d, and reports navd's d against the true d there; the old all-tick metric is unchanged."""
+    ref, odo, vertex = straight(until=20.)
+    turn = SimpleNamespace(kind='turn', s=vertex, step=4, side='right')
+    keep = SimpleNamespace(kind='keep', s=40., step=3, side='right')
+    truths = follow.turn_truths([keep, turn], ref, odo)
+    self.assertEqual([m.step for m, _ in truths], [4])  # turns only: the keep is not a corner
+    ticks = corner_ticks(jump_at_d=6., jump=13.)  # navd's s jumps 13 m ahead inside the corner, as the raw projection did
+    errors = follow.along_errors(ticks, ref, math.inf)
+    inside = [e for t, s, e in errors if 70. - 1e-6 <= 10. * t <= 140. + 1e-6]
+    self.assertGreater(max(abs(e) for e in inside), 12.)
+    outside = follow.along_outside_turns(errors, truths)
+    self.assertLess(max(abs(e) for e in outside), 1e-6)  # every corner tick left out, nothing else
+    self.assertIn(len(errors) - len(outside), range(len(inside) - 1, len(inside) + 2))
+    self.assertEqual(len(follow.along_outside_turns(errors, [])), len(errors))  # no turn: the old metric's ticks
+    window = follow.turn_windows(errors, ticks, truths, math.inf)[0]
+    self.assertEqual(window['step'], 4)
+    self.assertAlmostEqual(window['excluded']['max'], 13., places=3)  # what was left out, against the reference
+    self.assertAlmostEqual(window['approach_vs_odometry']['max'], 13., places=3)  # before the vertex, against odometry
+    self.assertEqual(window['excluded']['n'], len(errors) - len(outside))
+    self.assertEqual(follow.percentiles([0.71084, -0.2], follow.ALONG_DIGITS)['max'], 0.7108)
+    self.assertEqual(follow.percentiles([0.71084, -0.2])['max'], 0.71)  # the old rounding stays the default
+
+  def test_crossing_reports_the_estimate_beside_the_published_s(self):
+    ref, odo, vertex = straight(until=12.)
+    turn = SimpleNamespace(kind='turn', s=vertex, step=4, side='right')
+    ticks = [follow.Tick(**{**tick(round(t, 2), 10. * round(t, 2)).__dict__, 'residual': 2.}) for t in np.arange(0., 10.5, 0.05)]
+    got = follow.crossing(ticks, ref, odo, [turn], math.inf)
+    self.assertLess(got['pooled']['p95'], 0.01)  # the criterion: published s, unchanged
+    self.assertAlmostEqual(got['pooled_estimate']['p50'], 2., places=2)  # s + residual sits 2 m ahead: d 2 m short
+    self.assertEqual(got['maneuvers'][0]['residual_max'], 2.)
+
   def test_requests_are_listed_once_per_seq(self):
     ticks = [tick(1., 10., request=(1, 'offRoute', 858.)), tick(1.05, 10.5, request=(1, 'offRoute', 858.)),
              tick(2., 20., request=(2, 'missedTurn', 870.))]
@@ -251,6 +284,88 @@ class TestNavModelAnalysis(unittest.TestCase):
     self.assertFalse(v['non_turn_frames_match']['pass'])  # not exercised is not a pass
     self.assertFalse(v['clear_decays_faster']['pass'])
 
+  def test_unpulsed_turns_get_their_own_outcome(self):
+    """Stage 3a/3b executor: a turn done without a pulse (cause driver, noPulse, positionJump) or skipped positionJump has
+    its own outcome, not never_pulsed. Only a driver's turn (lateral off) and a manual hand-over stay beside the verdict:
+    the harness publishes latActive, so noPulse or positionJump means no pulse where one could go out, and the keep's
+    pulse alone cannot pass the criterion. The stage 2 verdict is kept beside it."""
+    def maneuver(idx: int, events: list[dict], kind: str = 'turn', trigger=None) -> dict:
+      return {'idx': idx, 'kind': kind, 'gate': {'s_std': 1.5}, 'first_trigger': trigger, 'events': events}
+    keep = maneuver(3, [{'what': 'pulse', 'trigger': 'keep'}, {'what': 'done'}], kind='keep', trigger='keep')
+    base = {'blocked_carControl': 10, 'logged_lat_off': 0,
+            'pulses': [{'idx': 3, 'trigger': 'keep', 'd_ref': 123.7, 'planned_d': 123.2, 'landed': True}],
+            'maneuvers': [keep], 'responses': [], 'anchors': {}, 'nav_edges': [], 'bad_edges': [], 'decay': [],
+            'non_turn': None, 'faults': 0, 'timing': {'core_share_at_20hz': 0.004}}
+    jump_done = maneuver(4, [{'what': 'positionJump', 'd': 6.7}, {'what': 'done', 'cause': 'positionJump', 'pulsed': False}])
+    self.assertEqual(r4.outcome_of(jump_done), {'label': 'takenUnpulsed', 'cause': 'positionJump', 'end': 'done'})
+    r = dict(base, maneuvers=[keep, jump_done])
+    v = r4.verdicts(r)['pulses_on_trigger']
+    self.assertFalse(v['pass'])  # the keep's pulse alone does not pass while the turn went without one
+    self.assertEqual((v['measured']['taken_unpulsed'], v['measured']['never_pulsed']), ([(4, 'turn', 'positionJump')], []))
+    old = r4.pulses_on_trigger_old(r)
+    self.assertFalse(old['pass'])
+    self.assertEqual(old['measured']['never_pulsed'], [(4, 'turn', ['positionJump', 'done'])])
+    for cause in ('noPulse',):
+      v = r4.verdicts(dict(base, maneuvers=[keep, maneuver(4, [{'what': 'done', 'cause': cause, 'pulsed': False}])]))
+      self.assertFalse(v['pulses_on_trigger']['pass'])
+    driver = maneuver(4, [{'what': 'latInactive'}, {'what': 'done', 'cause': 'driver', 'pulsed': False}])
+    v = r4.verdicts(dict(base, maneuvers=[keep, driver]))['pulses_on_trigger']
+    self.assertTrue(v['pass'], v)
+    self.assertEqual(v['measured']['handed_to_driver'], [(4, 'turn', 'takenUnpulsed', 'driver')])
+    self.assertFalse(r4.pulses_on_trigger_old(dict(base, maneuvers=[keep, driver]))['pass'])  # stage 2 called it never_pulsed
+    jump_skip = maneuver(4, [{'what': 'skipped', 'cause': 'positionJump', 'd': -3.1}])
+    v = r4.verdicts(dict(base, maneuvers=[keep, jump_skip]))['pulses_on_trigger']
+    self.assertTrue(v['pass'])
+    self.assertEqual(v['measured']['skipped_in_window'], [(4, 'turn', 'positionJump', -3.1)])
+    behind = maneuver(5, [{'what': 'skipped', 'cause': 'startsBehind', 'behind': True, 'd': -2.}])
+    self.assertEqual(r4.outcome_of(behind)['behind'], True)
+    folded = maneuver(6, [{'what': 'manualPassed'}])
+    self.assertEqual(r4.outcome_of(folded)['label'], 'manual')
+    self.assertTrue(r4.verdicts(dict(base, maneuvers=[keep, folded]))['pulses_on_trigger']['pass'])
+    self.assertEqual(r4.outcome_of(maneuver(7, [{'what': 'pulse'}], trigger='gps'))['label'], 'pulsed')
+    self.assertEqual(r4.outcome_of(maneuver(8, [{'what': 'behind'}]))['label'], 'behind')
+    self.assertEqual(r4.outcome_of(maneuver(9, []))['label'], 'noEnd')
+
+  def test_d_jump_reads_the_tracker_not_the_held_d(self):
+    """K4 holds the executor's d by odometry over a tracker jump, so navd's maneuverDistance no longer shows it; the
+    vertex's route s less Progress.s does (and less s + residual, the estimate)."""
+    ticks, rows = [], []
+    s = 80.
+    maneuvers = [SimpleNamespace(s=100.)] * 5
+    for k in range(40):
+      s = s + 0.5 if k else s
+      jumped = s + (14. if k >= 28 else 0.)
+      ticks.append(r4.TickRow(k, k * DT_MDL, jumped, 1.5, 'active', False, focus(100. - s), None,
+                              residual=-14. if k >= 28 else 0.))
+      rows.append(frame_row(k, v=10.))
+    self.assertLess(abs(r4.d_jumps(ticks, rows, follow.TRUTH_ODO_M)[4]['jump']), 1e-6)  # the held d: smooth
+    got = r4.s_jumps(ticks, rows, maneuvers, follow.TRUTH_ODO_M)[4]
+    self.assertAlmostEqual(got['jump'], 14.)
+    self.assertAlmostEqual(got['d_after'], 100. - ticks[28].s)
+    est = r4.s_jumps(ticks, rows, maneuvers, follow.TRUTH_ODO_M, estimate=True)
+    self.assertLess(abs(est[4]['jump']), 1e-6)  # a residual that undoes the jump: the estimate stayed put
+
+  def test_a_maneuver_folded_into_a_manual_one_is_manual(self):
+    """EX-6 folds the turns just past a manual maneuver into its announcement (manual, folded=[...]); a folded turn that
+    logs nothing of its own is the driver's, not a noEnd that fails pulses_on_trigger."""
+    arm = r4.Arm('B')
+    arm.events = [{'name': 'turnpilot.maneuver', 'k': 1, 'what': 'manual', 't': 1., 'idx': 2, 'folded': [3]}]
+    maneuvers = [SimpleNamespace(step=i, kind=('manual' if i == 2 else 'turn'), side='right', curb=False, s=100. * i)
+                 for i in range(5)]
+    rows = r4.maneuver_rows(arm, maneuvers, [], {3: {'s_std': 1.5}})
+    folded = next(r for r in rows if r['idx'] == 3)
+    self.assertEqual((folded['folded_into'], folded['outcome']['label']), (2, 'manual'))
+    self.assertIsNone(next(r for r in rows if r['idx'] == 2)['folded_into'])
+    self.assertEqual(r4.outcome_of({'events': [], 'first_trigger': None})['label'], 'noEnd')  # unfolded: as before
+
+  def test_events_bound_to_no_maneuver_are_listed(self):
+    """The approach hold (EX-3) logs with no maneuver: it is listed on its own, not dropped from every maneuver row."""
+    arm = r4.Arm('B')
+    arm.events = [{'name': 'turnpilot.maneuver', 'k': 3, 'what': 'hold', 't': 105.5, 'hold': 6.2, 'plain': 8.},
+                  {'name': 'turnpilot.maneuver', 'k': 4, 'what': 'pulse', 't': 106., 'idx': 1},
+                  {'name': 'turnpilot.nav_state', 'k': 4, 't': 106.}]
+    self.assertEqual(r4.route_events(arm, 100.), [{'t': 5.5, 'what': 'hold', 'hold': 6.2, 'plain': 8.}])
+
 
 def intent_event(ns: int, d: float, v_turn: float = 1.84, d_ti: float = 5.):
   msg = messaging.new_message(TP_INTENT, valid=True)
@@ -377,6 +492,9 @@ class TestPlannerHarness(unittest.TestCase):
 
     v = accel(lead_braking)
     self.assertTrue(v['pass'], v)
+    old = r5.summarize(r5.Run(lead_braking), r5.NavLog([], None), doc, True, PROFILE, 2.5)['old_verdicts']
+    self.assertFalse(old['accel_at_least_min_every_frame']['pass'])  # stage 2: every frame, whatever won
+    self.assertEqual(old['accel_at_least_min_every_frame']['measured']['below_frames'], 3)
     m = v['measured']
     self.assertEqual((m['min_a_target_turnpilot'], m['turnpilot_frames'], m['turnpilot_below_frames']), (-1.4, 3, 0))
     # the all-frame minimum stays in the report, with what won the planner's min() on each frame below -1.5

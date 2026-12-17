@@ -142,6 +142,36 @@ class TestSynthetic(unittest.TestCase):
     renamed = maneuvers(app_doc([(0, 300), (0, 3), (0, 200)], turns=['Ahead', 'Ahead', 'Ahead'], extra=[{}, {'maneuver': 'new name|straight'}]))
     self.assertEqual(renamed[1].kind, 'none', 'a provider-labelled straight needs no bearing')
 
+  def test_chords_reach_past_a_straight_step(self):
+    # EX-13: a name change or a continue a few metres from a turn is no junction of its own. The turn's chord measures the
+    # road through it, so a plain 90 deg right stays a turn instead of going to the driver as 'Sharp turn ahead'.
+    for label in ('new name|straight', 'continue|straight', 'NAME_CHANGE', 'STRAIGHT', None):
+      for short in (0.5, 2., 3.5):
+        with self.subTest(label=label, short=short, side='before'):
+          ms = maneuvers(app_doc([(0, 300), (0, short), (90, 200)], turns=['Ahead', 'Ahead', 'Right'],
+                                 extra=[{}, {'maneuver': label} if label else {}, {'maneuver': 'turn|right'}]))
+          self.assertEqual((ms[1].kind, ms[2].kind, ms[2].side, ms[2].manual), ('none', 'turn', 'right', False))
+          self.assertAlmostEqual(ms[2].theta, 90, delta=2)
+          self.assertAlmostEqual(ms[2].v_turn, junction(90, 'turn|right')[1].v_turn, places=6)
+        with self.subTest(label=label, short=short, side='after'):
+          ms = maneuvers(app_doc([(0, 300), (270, short), (270, 200)], turns=['Ahead', 'Left', 'Ahead'],
+                                 extra=[{}, {'maneuver': 'turn|left'}, {'maneuver': label} if label else {}]))
+          self.assertEqual((ms[1].kind, ms[1].side, ms[2].kind), ('turn', 'left', 'none'))
+          self.assertAlmostEqual(ms[1].theta, -90, delta=2)
+
+  def test_chords_stop_at_a_bend_they_cannot_see_through(self):
+    # A step labelled straight that still jogs the road sideways is no straight road: the chord stops at it, and a turn
+    # with no room for a chord still goes to the driver. So does a turn too close to where the route starts.
+    jog = maneuvers(app_doc([(0, 300), (90, 3), (0, 200)], turns=['Ahead', 'Right', 'Ahead'], extra=[{}, {'maneuver': 'turn|right'}]))
+    self.assertEqual(jog[1].kind, 'manual')
+    start = maneuvers(app_doc([(0, 3), (90, 200)], turns=['Ahead', 'Right'], extra=[{}, {'maneuver': 'turn|right'}]))
+    self.assertEqual((start[1].kind, start[1].bearing_in), ('manual', None))
+    for heading, kind in ((15, 'turn'), (45, 'manual')):
+      with self.subTest(heading=heading):
+        bent = maneuvers(app_doc([(0, 300), (heading, 3), (90, 200)], turns=['Ahead', 'Ahead', 'Right'],
+                                 extra=[{}, {'maneuver': 'new name|straight'}, {'maneuver': 'turn|right'}]))
+        self.assertEqual(bent[2].kind, kind, '3 m at 15 deg moves the road 0.8 m sideways, at 45 deg 2.1 m')
+
   def test_arrival(self):
     route = maneuvers(app_doc([(0, 300), (90, 200)], destination={'lat': 0, 'lon': 0, 'name': 'Home'}))
     self.assertEqual([m.kind for m in route], ['none', 'turn', 'arrive'])
