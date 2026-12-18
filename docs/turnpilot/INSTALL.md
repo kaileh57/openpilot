@@ -176,7 +176,7 @@ To pair the phone on the comma four, follow these steps:
 1. On the comma, open **Settings > bluetooth**. Check that **bluetooth** is on (the default).
 2. Tap **connect phone**. The comma shows "starting bluetooth", then a QR code, "type in app", an 8-digit code such as `1234 5678`, and "expires in 1:59". The window lasts 120 s from when the code appears. If it says "bluetooth did not start", restart the comma and try again.
 3. In the app, open the car list at the top of the home screen and tap **Pair comma**. The sheet reads "Code from Connect phone on the comma". Type the code in the **8-digit code** field and tap **Pair**. The app doesn't scan the QR code, so ignore it. If pairing fails, the app shows **Try again**.
-4. When Android asks, allow **Nearby devices**. Android 11 and older ask for location instead.
+4. When Android asks, allow **Nearby devices**. Android 11 and older ask for location instead. If you refuse it, the sheet shows "Nearby devices not allowed" above **Pair**. Once Android stops asking, tapping **Pair** opens the app's Android settings, where you can allow it. Later, the app's **Bluetooth** page shows **Allow Nearby devices** while the permission is missing.
 5. The app shows 6 digits and "Tap Allow on the comma if it shows these". The comma shows 6 digits and "same code on your phone?". If they match, tap **allow this phone** on the comma within 30 s. If they differ, tap **deny**.
 6. The comma shows "phone connected", and the app adds it to its car list.
 
@@ -193,7 +193,7 @@ On a comma 3X the same flow is under **Settings > Bluetooth > Connect phone**. T
 
 ### Optional: add your Google Maps key
 
-The app works without a Google key: it searches places with Photon and plans routes with Valhalla. To add your own key, open **Location & Nav > Google Maps key** in the app and use **Paste key**. The row then reads **Set**, or **Key refused** or **Not a Google key** if Google rejects it. **Remove key** deletes it. The key stays on the phone, sealed by Android's Keystore, and never goes to the comma.
+The app works without a Google key: it searches places with Photon and plans routes with Valhalla. To add your own key, open **Location & Nav > Google Maps key** in the app and use **Paste key**. The row then reads **Set**, or **Key refused** or **Not a Google key** if Google rejects it, or **Not saved** if the phone couldn't store it. **Remove key** deletes it. The key stays on the phone, sealed by Android's Keystore, and never goes to the comma.
 
 What the key does today: the app uses it for place search and Google routes only while no comma is paired. With the comma paired, the app plans on OpenStreetMap, because the car refuses Google routes while driving. Until the app's build gets a map-only key (the `MAPS_TILES_KEY` secret in the app's repository, not set yet), the street map under a route is blank. The route line, the turn banner and the car's status still show.
 
