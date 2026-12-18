@@ -164,10 +164,14 @@ The companion app is the Android app named **comma** on the phone's home screen.
 To install the Android app, open this link on the phone and install the file it downloads. When Android asks, allow your browser to install apps:
 
 ```
-https://github.com/kaileh57/commacompanion/releases/download/latest/commacompanion.apk
+https://github.com/kaileh57/commacompanion/releases/latest/download/commacompanion.apk
 ```
 
-The app's CI builds this APK on every change, with no Google Maps key inside, and signs every build with the same key. Later versions from the same link install over the old one and keep the pairing, and so does a copy built on your Mac, which has the same signature. It is a debug build, so it runs slower than a store app would. To build the app yourself instead, follow its README (`./gradlew :android:assembleDebug`, then `adb install -r`).
+The app's CI builds this APK on every change and publishes each build as its own GitHub release, numbered `v0.1.N`, where N is the CI run number. The app's version is `0.1.N`, and older releases are deleted. The link above always serves the newest build. Every build is signed with the same key, so a newer build installs over the old one and keeps the pairing. A copy built on your Mac has the same signature but is numbered `0.1.1`, so Android won't install it over a newer CI build without uninstalling the app first, which loses the pairing.
+
+To get updates automatically, track the app with [Obtainium](https://github.com/ImranR98/Obtainium). Tap **Add app**, enter `https://github.com/kaileh57/commacompanion` as the **App source URL**, keep the default settings, and tap **Add**, then **Install**. Obtainium reads the version from the release tag (`v0.1.6`) and matches it with the installed app's `0.1.6`, so the next build shows as an update. If you added the app earlier with **Version source** set to **Version from release date**, that still works.
+
+The build carries a map-only Google key from the app repository's `MAPS_TILES_KEY` secret. CI checks before every upload that Google's Places and Routes APIs refuse it, so it can only draw the map. The app is a debug build, so it runs slower than a store app would. To build the app yourself instead, follow its README (`./gradlew :android:assembleDebug`, then `adb install -r`).
 
 The app talks to the comma over Bluetooth Low Energy, with sunnypilot's own pairing. Don't pair the comma in Android's Bluetooth settings; only the app connects to it. To plan a route the phone needs its own internet: places come from Photon and routes from the FOSSGIS Valhalla server, both built on OpenStreetMap.
 
@@ -199,7 +203,7 @@ On a comma 3X the same flow is under **Settings > Bluetooth > Connect phone**. T
 
 The app works without a Google key: it searches places with Photon and plans routes with Valhalla. To add your own key, open **Location & Nav > Google Maps key** in the app and use **Paste key**. The row then reads **Set**, or **Key refused** or **Not a Google key** if Google rejects it, or **Not saved** if the phone couldn't store it. **Remove key** deletes it. The key stays on the phone, sealed by Android's Keystore, and never goes to the comma.
 
-What the key does today: the app uses it for place search and Google routes only while no comma is paired. With the comma paired, the app plans on OpenStreetMap, because the car refuses Google routes while driving. Until the app's build gets a map-only key (the `MAPS_TILES_KEY` secret in the app's repository, not set yet), the street map under a route is blank. The route line, the turn banner and the car's status still show.
+What the key does today: the app uses it for place search and Google routes only while no comma is paired. With the comma paired, the app plans on OpenStreetMap, because the car refuses Google routes while driving. The street map under a route comes from the separate map-only key built into the app, set on 2026-12-18 (not yet seen drawing on a phone). If the map stays blank, the route line, the turn banner and the car's status still show.
 
 ## Optional: add a Google Fi eSIM
 
