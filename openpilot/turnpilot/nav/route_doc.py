@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from openpilot.selfdrive.navigation.route import cumulative_distance, local_meters, nearest_segment
+from openpilot.selfdrive.navigation.route import cumulative_distance, local_meters
 from openpilot.turnpilot.nav.adapters import (NAME_MAX, TEXT_MAX, FormatError, PolylineError, Step, TooLarge, app_steps, checked_points,
                                               encode_polyline, finite, osrm_steps, synthesize_banners)
 
@@ -35,6 +35,11 @@ NEAR_CAR_MIN = 50.  # m: onroad, the car lies within max(50 m, 10 s x v) of the 
 NEAR_CAR_SECONDS = 10.
 HEADING_SPEED_MIN = 3.  # m/s: below this the car's bearing is not trusted
 STARTS_BEHIND_ANGLE = 90.  # deg between the car's heading and the route where it joins it
+# m: where the route passes the car's spot more than once (a road driven out and back, or twice), every spot on it within
+# this of the car's nearest, and as near the car to within this, counts as where the car may join it, and its heading picks
+# among them (review3 L2)
+START_TIE_M = 5.
+START_TIE_DEG = 45.  # where the route passes the car's spot more than once, the first pass this close to the heading wins
 
 PROVIDERS = ('valhalla_osrm', 'google_routes_v2', 'sim', 'fixture_osm', 'fixture_google')
 UNKNOWN_PROVIDER = 'unknown'  # every v0 document, and a v1 document that names none
@@ -383,26 +388,48 @@ def _check_lengths(steps: list[Step], total: float | None) -> None:
     raise _Refused(POLYLINE, f'the lines add up to {length:.1f} m, the route says {total:.1f} m')
 
 
-def _start(route: RouteDoc, pose: Pose) -> float:
-  """Route meters at the car's projection. The car must lie near the route and, when moving, point along it."""
+def _start(route: RouteDoc, pose: Pose, window: tuple[float, float] | None = None) -> float:
+  """Route meters at the car's projection. The car must lie near the route and, when moving, point along it. Where the route
+  passes the car's spot more than once, within START_TIE_M of the nearest (a road out and back, the same street twice, or a
+  loop back through the car's crossing), the car's heading picks the pass: the first, in route order, within START_TIE_DEG
+  of it, else the first along it at all (review4 F5: a crossing pass 70 deg off beat a later one 20 deg off). Spots on the
+  route more than START_TIE_M
+  apart are never a choice: a car off the route's end, near two of its segments, joins the nearest as before. A window
+  (lo, hi) keeps to the segments that reach into those route meters (link.carried_start)."""
   for value, name in ((pose.lat, 'lat'), (pose.lon, 'lon'), (pose.speed, 'speed'), (pose.bearing or 0., 'bearing')):
     if not math.isfinite(value):
       raise _Refused(FORMAT, f'pose {name} is not finite')
   local = local_meters(route.path, (pose.lon, pose.lat))
   if len(local) < 2:
     raise _Refused(EMPTY, 'the route has one point')
-  segment, along, lateral = nearest_segment(local[:-1], local[1:], np.zeros(2))
+  starts, ends, s = local[:-1], local[1:], route.path_s
+  # nearest_segment's own arithmetic, for every segment
+  ab, point = ends - starts, np.zeros(2)
+  t = np.clip(((point - starts) * ab).sum(axis=1) / np.maximum((ab * ab).sum(axis=1), 1e-12), 0, 1)
+  feet = starts + t[:, None] * ab
+  d = np.linalg.norm(feet - point, axis=1)
+  if window is not None:
+    d = np.where((s[1:] < window[0]) | (s[:-1] > window[1]), np.inf, d)
+    if not np.isfinite(d).any():
+      raise _Refused(FAR_FROM_CAR, f'no part of the route between {window[0]:.0f} m and {window[1]:.0f} m')
+  segment = int(d.argmin())
+  lateral = float(d[segment])
   reach = max(NEAR_CAR_MIN, NEAR_CAR_SECONDS * pose.speed)
   if lateral > reach:
     raise _Refused(FAR_FROM_CAR, f'the car is {lateral:.0f} m from the route, at most {reach:.0f} m')
   if pose.bearing is not None and pose.speed >= HEADING_SPEED_MIN:
-    east, north = local[segment + 1] - local[segment]
-    tangent = math.degrees(math.atan2(east, north))
-    off = abs((pose.bearing - tangent + 180) % 360 - 180)
-    if off > STARTS_BEHIND_ANGLE:
-      raise _Refused(STARTS_BEHIND, f'the route runs {off:.0f} deg from the car\'s heading where the car joins it')
-  s = route.path_s
-  return float(s[segment] + along * (s[segment + 1] - s[segment]))
+    tangent = np.degrees(np.arctan2(ab[:, 0], ab[:, 1]))
+    off = np.abs((pose.bearing - tangent + 180) % 360 - 180)
+    near = np.flatnonzero((d <= min(lateral + START_TIE_M, reach)) & (np.linalg.norm(feet - feet[segment], axis=1) <= START_TIE_M))
+    # each pass is a run of consecutive segments, and its segments along the heading; the first pass well along it, else
+    # the first along it at all, and its nearest such segment (one pass: its nearest segment along the heading, as before)
+    passes = [run[off[run] <= STARTS_BEHIND_ANGLE] for run in np.split(near, np.flatnonzero(np.diff(near) > 1) + 1)]
+    passes = [along for along in passes if len(along)]
+    if not passes:
+      raise _Refused(STARTS_BEHIND, f'the route runs {off[segment]:.0f} deg from the car\'s heading where the car joins it')
+    along = next((along for along in passes if off[along].min() <= START_TIE_DEG), passes[0])
+    segment = int(along[d[along].argmin()])
+  return float(s[segment] + t[segment] * (s[segment + 1] - s[segment]))
 
 
 def _id(doc: dict) -> str | None:

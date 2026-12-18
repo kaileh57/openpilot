@@ -1,0 +1,102 @@
+{
+  "v": 1,
+  "proto": {
+    "min": 0,
+    "max": 1
+  },
+  "caps": [
+    "v0",
+    "gz",
+    "osrm",
+    "cancel",
+    "bare_destination",
+    "lanes",
+    "keep"
+  ],
+  "exec_providers": [
+    "valhalla_osrm",
+    "fixture_osm",
+    "sim"
+  ],
+  "boot": "00000000000000000000000000000001",
+  "seq": 6,
+  "ts_ms": 1765900010500,
+  "onroad": true,
+  "route": {
+    "id": "trip-1",
+    "state": "rerouting",
+    "reason": "offRoute",
+    "provider": "valhalla_osrm",
+    "answers": null,
+    "received_mono": 991.5,
+    "executable": true,
+    "running": "trip-1",
+    "waiting": null,
+    "turns": "driver"
+  },
+  "progress": {
+    "step": 0,
+    "s": 244.2,
+    "m_left": 656.6,
+    "m_to_next": 56.0,
+    "s_left": 49.0,
+    "gps": "ok"
+  },
+  "next": {
+    "step": 1,
+    "turn": "Right",
+    "kind": "turn",
+    "side": "right",
+    "angle": 90.0,
+    "road": "Oak St",
+    "phase": "armed",
+    "v_turn": 1.84,
+    "manual": false,
+    "signal": null
+  },
+  "lane": {
+    "need": "none",
+    "why": null,
+    "stage": "Off",
+    "by": null
+  },
+  "car": {
+    "pilot": "Engaged",
+    "blinker": null,
+    "blindSpot": null,
+    "laneTimer": 0
+  },
+  "vehicle": {
+    "fingerprint": "TOYOTA_PRIUS",
+    "brand": "toyota",
+    "name": "Toyota Prius 2016"
+  },
+  "request": {
+    "seq": 1,
+    "kind": "reroute",
+    "reason": "offRoute",
+    "since_ms": 1765900010500,
+    "avoid": null,
+    "destination": null,
+    "pose": {
+      "lat": 32.7021961,
+      "lon": -117.0995725,
+      "bearing": 0.0,
+      "speed": 10.250758171081543,
+      "acc": 1.0
+    }
+  },
+  "phone": {
+    "state": "ok",
+    "link": "ble"
+  },
+  "alert": {
+    "event": "tpNavInfo",
+    "text": "Rerouting"
+  },
+  "abandoned": [
+    "trip-1"
+  ],
+  "request_seq": 1,
+  "last_active_mono": 1010.5
+}

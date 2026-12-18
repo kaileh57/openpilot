@@ -1,8 +1,12 @@
 """Smoke tests of the WP13 replay harnesses that need no video: R3's bookkeeping, reference and crossing error, R4's skip-test
-bypass and A/B analysis on synthetic rows, the R4 -> R5 nav log, and R5's planner loop on a synthetic straight approach. One
-R3 test follows the cached segment-0 rlog of the demo drive and is skipped when the cache does not hold it."""
+bypass and A/B analysis on synthetic rows, the R4 -> R5 nav log, R5's planner loop on a synthetic straight approach, and
+where the offline guard turns on (main, not import). One R3 test follows the cached segment-0 rlog of the demo drive and is
+skipped when the cache does not hold it."""
 import json
 import math
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +15,7 @@ from unittest import mock
 
 import numpy as np
 
+from openpilot.tools.turnpilot import desire_probe as probe
 from openpilot.tools.turnpilot import offline
 from openpilot.tools.turnpilot import replay_follow as follow
 from openpilot.tools.turnpilot import replay_nav_model as r4
@@ -564,6 +569,56 @@ class TestPlannerHarness(unittest.TestCase):
     self.assertTrue(all(abs(r.a_cruise - r.a_target) < 1e-9 for r in won))
     self.assertEqual(run.stalls, 0)
     self.assertGreater(len(run.rows), len(nav_log.frames))  # the simulated car slows; the logged one did not
+
+
+class Stop(Exception):
+  """Raised by a stand-in once it has recorded what the test needs."""
+
+
+class TestOfflineGuard(unittest.TestCase):
+  """The harnesses turn the offline guard on in main, never at import: a test process that imports them must keep
+  URLFile as it was, or every later test in that process runs with the network refused (review3 L5)."""
+
+  def setUp(self):
+    self.was_enabled = offline.enabled()
+    offline.disable()
+    self.addCleanup(offline.enable if self.was_enabled else offline.disable)
+
+  def test_importing_the_harnesses_leaves_the_guard_off(self):
+    # a fresh interpreter: this process imported them at collection
+    code = ("from openpilot.tools.turnpilot import desire_probe, replay_nav_model, offline; "
+            + "print('guard', offline.enabled())")
+    env = dict(os.environ)
+    env.setdefault('SCALE', '1')
+    out = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, timeout=120)
+    self.assertEqual(out.returncode, 0, out.stderr)
+    self.assertEqual(out.stdout.strip().splitlines()[-1], 'guard False')
+
+  def test_desire_probe_main_reads_under_the_guard(self):
+    seen = []
+
+    def load_segment(name: str, replay: bool):
+      seen.append((name, replay, offline.enabled()))
+      raise Stop
+
+    with tempfile.TemporaryDirectory() as tmp, mock.patch.object(probe, 'load_segment', load_segment):
+      with self.assertRaises(Stop):
+        probe.main(['--route', SEG0, '--out', f'{tmp}/profile.json', '--report', f'{tmp}/report.json'])
+    self.assertEqual(seen, [(SEG0, True, True)])
+
+  def test_load_segment_reads_its_log_under_the_guard_and_restores_it(self):
+    seen = []
+
+    def log_reader(path: str, sort_by_time: bool = False):
+      seen.append((path, offline.enabled()))
+      raise Stop
+
+    with mock.patch.object(offline, 'cached_file', lambda segment, name: f'{segment}:{name}'), \
+         mock.patch.object(probe, 'LogReader', log_reader):
+      with self.assertRaises(Stop):
+        probe.load_segment(SEG0, replay=False)
+    self.assertEqual(seen, [(f'{SEG0}:rlog.zst', True)])
+    self.assertFalse(offline.enabled())
 
 
 if __name__ == '__main__':

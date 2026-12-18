@@ -1,0 +1,84 @@
+{
+  "v": 1,
+  "proto": {
+    "min": 0,
+    "max": 1
+  },
+  "caps": [
+    "v0",
+    "gz",
+    "osrm",
+    "cancel",
+    "bare_destination",
+    "lanes",
+    "keep"
+  ],
+  "exec_providers": [
+    "valhalla_osrm",
+    "fixture_osm",
+    "sim"
+  ],
+  "boot": "00000000000000000000000000000001",
+  "seq": 5,
+  "ts_ms": 1765900004000,
+  "onroad": true,
+  "route": {
+    "id": "future-1",
+    "state": "rejected",
+    "reason": "version",
+    "provider": null,
+    "executable": false,
+    "running": "trip-1",
+    "waiting": null,
+    "turns": "car"
+  },
+  "progress": {
+    "step": 0,
+    "s": 60.0,
+    "m_left": 840.8,
+    "m_to_next": 240.2,
+    "s_left": 62.7,
+    "gps": "ok"
+  },
+  "next": {
+    "step": 1,
+    "turn": "Right",
+    "kind": "turn",
+    "side": "right",
+    "angle": 90.0,
+    "road": "Oak St",
+    "phase": "prepare",
+    "v_turn": 1.84,
+    "manual": false,
+    "signal": null
+  },
+  "lane": {
+    "need": "none",
+    "why": null,
+    "stage": "Off",
+    "by": null
+  },
+  "car": {
+    "pilot": "Engaged",
+    "blinker": null,
+    "blindSpot": null,
+    "laneTimer": 0
+  },
+  "vehicle": {
+    "fingerprint": "TOYOTA_PRIUS",
+    "brand": "toyota",
+    "name": "Toyota Prius 2016"
+  },
+  "request": null,
+  "phone": {
+    "state": "ok",
+    "link": "ble"
+  },
+  "alert": {
+    "event": "tpNavSkip",
+    "text": "Route format too new: update TurnPilot"
+  },
+  "abandoned": [],
+  "request_seq": 0,
+  "last_active_mono": 1004.0
+}

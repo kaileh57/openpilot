@@ -1,0 +1,69 @@
+{
+  "v": 1,
+  "proto": {
+    "min": 0,
+    "max": 1
+  },
+  "caps": [
+    "v0",
+    "gz",
+    "osrm",
+    "cancel",
+    "bare_destination",
+    "lanes",
+    "keep"
+  ],
+  "exec_providers": [
+    "valhalla_osrm",
+    "fixture_osm",
+    "sim"
+  ],
+  "boot": "00000000000000000000000000000001",
+  "seq": 11,
+  "ts_ms": 1765900008300,
+  "onroad": true,
+  "route": {
+    "id": "trip-3",
+    "state": "ended",
+    "reason": "repeatedReroutes",
+    "provider": "valhalla_osrm",
+    "executable": false,
+    "running": null,
+    "waiting": null,
+    "turns": "driver"
+  },
+  "progress": null,
+  "next": null,
+  "lane": {
+    "need": "none",
+    "why": null,
+    "stage": "Off",
+    "by": null
+  },
+  "car": {
+    "pilot": "Engaged",
+    "blinker": null,
+    "blindSpot": null,
+    "laneTimer": 0
+  },
+  "vehicle": {
+    "fingerprint": "TOYOTA_PRIUS",
+    "brand": "toyota",
+    "name": "Toyota Prius 2016"
+  },
+  "request": null,
+  "phone": {
+    "state": "ok",
+    "link": "ble"
+  },
+  "alert": {
+    "event": "tpNavHandback",
+    "text": "Navigation ended: repeated reroutes"
+  },
+  "abandoned": [
+    "trip-1",
+    "trip-2",
+    "trip-3"
+  ],
+  "request_seq": 2
+}

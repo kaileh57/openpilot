@@ -59,7 +59,7 @@ from unittest import mock
 import numpy as np
 import zstandard as zstd
 
-from openpilot.tools.turnpilot import desire_probe as probe  # enables the offline guard on import
+from openpilot.tools.turnpilot import desire_probe as probe
 from openpilot.tools.turnpilot import offline
 from openpilot.tools.turnpilot import replay_follow as follow
 from openpilot.tools.turnpilot import track_to_doc

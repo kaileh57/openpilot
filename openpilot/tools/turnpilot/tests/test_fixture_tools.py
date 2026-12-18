@@ -1,5 +1,6 @@
 """WP12: track_to_doc.py, check_fixture.py and valhalla_route.py, on the committed demo fixtures. No network: Valhalla is a
-stub module (and, when this machine has them, the real vh-venv on local tiles), and logs are fake LogReader messages."""
+stub module (and, when this machine has them, the real vh-venv on local tiles), and logs are fake LogReader messages. Also
+green.py's defaults for the test_runner child (SCALE and -j), with the child mocked out."""
 import contextlib
 import io
 import json
@@ -15,7 +16,7 @@ from unittest import mock
 import numpy as np
 
 from openpilot.common.params import Params
-from openpilot.tools.turnpilot import check_fixture, offline, phone, track_to_doc, valhalla_route
+from openpilot.tools.turnpilot import check_fixture, green, offline, phone, track_to_doc, valhalla_route
 from openpilot.tools.turnpilot.tests.test_phone import DEMO_END, DEMO_START, Car, PhoneCase, demo_response
 from openpilot.turnpilot.nav.link import ROUTE_KEY
 from openpilot.turnpilot.nav.maneuvers import derive
@@ -268,6 +269,56 @@ class TestValhallaRoute(unittest.TestCase):
     self.assertGreater(len(route.steps), 2)
     self.assertFalse(any('voiceInstructions' in step for step in doc['osrm']['steps']))
     mini_schema.validate(doc, mini_schema.load('route.v1.json'))
+
+
+class TestGreen(unittest.TestCase):
+  """green.py runs test_runner with SCALE=1 (importing a UI module then opens no raylib window) and min(4, CPUs) workers,
+  unless the caller set them, and says which it used. The child is mocked: these tests start no process."""
+
+  def run_green(self, argv: list[str], scale: str | None, cpus: int | None) -> tuple[list[str], dict, str]:
+    calls = []
+
+    def run(cmd, **kwargs):
+      calls.append((cmd, kwargs['env']))
+      return green.subprocess.CompletedProcess(cmd, 0, '==== 3 passed in 0.1s ====\n', '')
+
+    out = io.StringIO()
+    with mock.patch.dict(os.environ), mock.patch.object(green.subprocess, 'run', run), \
+         mock.patch.object(green.os, 'cpu_count', lambda: cpus), contextlib.redirect_stdout(out):
+      os.environ.pop('SCALE', None)
+      if scale is not None:
+        os.environ['SCALE'] = scale
+      self.assertEqual(green.main(argv), 0)
+    self.assertEqual(len(calls), 1)
+    return calls[0][0], calls[0][1], out.getvalue()
+
+  def jobs(self, cmd: list[str]) -> list[str]:
+    """Every -j value test_runner gets, in order (argparse keeps the last)."""
+    return [cmd[i + 1] for i, a in enumerate(cmd) if a == '-j']
+
+  def test_defaults_scale_and_jobs_when_the_caller_gave_neither(self):
+    cmd, env, out = self.run_green(['some/tests'], scale=None, cpus=18)
+    self.assertEqual(env['SCALE'], '1')
+    self.assertEqual(cmd[2:], ['-v', '-j', '4', 'some/tests'])
+    said = [ln for ln in out.splitlines() if ln.startswith('green: using')]
+    self.assertEqual(len(said), 1, out)
+    self.assertIn('-j 4 (default', said[0])
+    self.assertIn('SCALE=1 (default', said[0])
+
+  def test_default_jobs_never_exceed_the_cpus(self):
+    for cpus, want in ((2, '2'), (1, '1'), (None, '1'), (4, '4'), (5, '4')):
+      with self.subTest(cpus=cpus):
+        cmd, _, _ = self.run_green(['t'], scale=None, cpus=cpus)
+        self.assertEqual(self.jobs(cmd), [want])
+
+  def test_keeps_the_callers_jobs_and_scale(self):
+    for argv in (['-j', '2', 't'], ['-j2', 't'], ['--jobs', '2', 't'], ['--jobs=2', 't'], ['t', '-j', '2']):
+      with self.subTest(argv=argv):
+        cmd, env, out = self.run_green(argv, scale='2', cpus=18)
+        self.assertEqual(env['SCALE'], '2')
+        self.assertEqual(cmd[2:], ['-v', *argv])  # nothing added: the caller's -j is the only one
+        self.assertIn('-j 2 (given)', out)
+        self.assertIn('SCALE=2 (given)', out)
 
 
 class TestRerouteFixtureDrives(PhoneCase):

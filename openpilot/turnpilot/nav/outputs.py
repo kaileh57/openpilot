@@ -107,6 +107,19 @@ class Counters:
 
 
 @dataclass(frozen=True)
+class Signal:
+  """The turn prompt the car plays (plan 5.3), for status next.signal: the maneuver's side and road, the exact first line the
+  car shows and speaks, and the driver's answer. Until turn-in: 'on' while the driver's same-side blinker is on (not hazards;
+  a same-side stalk still on from the maneuver before counts), 'wanted' while it is off, except that a keep stays 'on' once
+  its blinker has been on since the prompt. At turn-in it latches: 'on', or 'late' (turn-in passed unsignalled, the
+  maneuver's 'unsignalled' log)."""
+  side: str  # 'left' or 'right'
+  road: str | None
+  text: str
+  state: str  # 'wanted', 'on' or 'late'
+
+
+@dataclass(frozen=True)
 class Guidance:
   """What the executor returns each tick: the intent fields it owns, plus what the link and status act on.
 
@@ -138,6 +151,8 @@ class Guidance:
   arrived: bool = False  # within 40 m of the destination: navigation ends (5.12)
   lane_why: str | None = None
   lane_stage: str = 'Off'  # the app's LaneStage: Off, Waiting or Changing
+  # the turn prompt up now: the route's current maneuver's, which for up to 10 m after a turn is the one after the turn shown
+  signal: Signal | None = None
 
 
 def idle_guidance(counters: Counters) -> Guidance:

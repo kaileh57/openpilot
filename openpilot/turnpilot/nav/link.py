@@ -21,16 +21,19 @@ Every failure is loud: a status reason and an alert with its cause. TurnPilot ne
 import json
 import math
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+
+import numpy as np
 
 from openpilot.common.swaglog import cloudlog
 from openpilot.turnpilot.nav import providers, route_doc
 from openpilot.turnpilot.nav.maneuvers import Maneuver, derive
 from openpilot.turnpilot.nav.outputs import Alert, Guidance, NavPath, next_maneuver, raw_parts, seconds_left, step_index
 from openpilot.turnpilot.nav.position import LOST, OK, Progress
-from openpilot.turnpilot.nav.route_doc import (ABANDONED, CANCEL, DESTINATION, FAR_FROM_CAR, NEAR_CAR_MIN, NOT_PARENT, PROVIDER,
-                                               PROVIDERS, STALE, STARTS_BEHIND, UNKNOWN_PROVIDER, Control, Destination, Pose, Reject,
-                                               RouteDoc, parse)
+from openpilot.selfdrive.navigation.route import local_meters
+from openpilot.turnpilot.nav.route_doc import (ABANDONED, CANCEL, DESTINATION, FAR_FROM_CAR, HEADING_SPEED_MIN, NEAR_CAR_MIN, NOT_PARENT,
+                                               PROVIDER, PROVIDERS, STALE, STARTS_BEHIND, UNKNOWN_PROVIDER, Control, Destination, Pose,
+                                               Reject, RouteDoc, parse)
 
 ROUTE_KEY = 'TurnPilotRoute'
 STATUS_KEY = 'TurnPilotNavStatus'
@@ -46,6 +49,7 @@ EXPIRY_S = 30 * 60.
 REROUTE_TIMEOUT_S = 15.
 ROUTE_PROMPT_S = 30.  # "Route needed from phone" repeats this often while a bare destination waits
 STATUS_REFRESH_S = 60.
+CAR_WRITE_S = 1.  # a change confined to the car section is written at most this often: the phone polls status at 1 Hz
 REJECT_SHOW_S = 10.  # status shows a rejected document this long, then the route that kept running
 REROUTE_CAP = 3  # this many reroutes in a row ...
 REROUTE_CAP_M = 2000.  # ... within this much driving end navigation
@@ -54,6 +58,14 @@ REMOVAL_WINDOW_S = 3.  # NavDestination removal rule: started this long before a
 RETRY_WINDOW_S = 10.  # and no ChestnutRetry or OnroadCycleRequested in this long before it
 SAME_MANEUVER_M = 30.  # a replacement whose next maneuver lies this close, with the same kind and side, changes nothing
 ABANDONED_LISTED = 8  # status lists this many of the latest abandoned ids, so a restarted navd refuses them too
+ABANDONED_KEPT = 64  # the link remembers this many, oldest forgotten first: a manager session's routes, kept small
+CARRY_MARGIN_M = 50.  # carried_start looks this far either side of where the replacement was parsed and the car drove since
+# status.car is written on a change of the whole section while the next maneuver is near (these phases), a lane need is
+# active or a turn prompt is up (next.signal): the phone shows the blinker against what the car asks for (the BLE driving
+# topic has none). car.blinker is written on every change, parked and with no route too, so the owner can check the
+# stalk's read (0x614) from the app. A change confined to the car section, or to next.signal.state (which follows the
+# stalk), is written at most once per CAR_WRITE_S.
+CAR_PHASES = ('prepare', 'armed', 'committed', 'executing')
 CHECK_ACCURACY_M = NEAR_CAR_MIN  # the near-car check of an unchecked route waits for a fix at least this accurate
 
 # Route states as status reports them (status.v1.json); the intent's NavState for each
@@ -92,6 +104,7 @@ class Prepared:
   raw: bytes | None = None  # the route param's bytes it was parsed from, so navd can put the document back (item 6)
   parent: str | None = None  # a bare destination's parent (handshake rule 5); a route's is doc.parent
   athena: bool = False  # comma connect's setNavDestination, read from NavDestination
+  odometer: float | None = None  # navd's odometer when the car's pose for the parse was taken (posed), for carried_start
 
 
 def _scrub(doc: RouteDoc) -> None:
@@ -159,6 +172,10 @@ class Context:
   progress: Progress | None = None
   odometer: float = 0.  # m driven since navd started, by vEgo
   car: dict | None = None  # status `car` section
+  vehicle: dict | None = None  # status `vehicle`: the last car seen (CarParamsPersistent), across drives and boots
+  # navd's reason the driver takes the turns of the route the link executes (navd._driver_turns): 'noProfile', 'capLost' or
+  # 'degraded'; None while, as far as navd knows, the car steers them. Status route.turns and route.reason
+  driver: str | None = None
 
 
 @dataclass(eq=False)
@@ -168,6 +185,9 @@ class Route:
   last_active: float  # monotonic time it was last followed onroad
   executable: bool
   checked: bool = False  # passed the near-car check against a fix this drive (parsed with the pose, or checked since)
+  # where the car was on it as it took over from the route before (carried_start): navd's tracker starts there, the tick
+  # after (navd._start uses it once). None: from doc.start_s, the car's projection when it was parsed
+  start_s: float | None = None
 
   @property
   def doc(self) -> RouteDoc:
@@ -308,6 +328,35 @@ def _provider(provider: str | None) -> str | None:
   return provider if provider is None or provider in (*PROVIDERS, UNKNOWN_PROVIDER) else UNKNOWN_PROVIDER
 
 
+def carried_start(old: Route, progress: Progress | None, doc: RouteDoc, travelled: float | None = None) -> float | None:
+  """Where the car is on `doc` as it takes over from `old`: the car's s on old (its tracker's, fix-corrected or dead
+  reckoned) as a point on old's path, projected onto doc. A replacement parsed while a turn is committed takes over once the
+  turn winds down, up to WIND_HOLD_S later and 40 m on: its doc.start_s, the car's projection when it was parsed, then lies
+  behind the car, with the turn just taken ahead of it. None without a usable s, or off doc.
+
+  Where doc passes that point more than once (review3 M2: a replacement back over the car's own road), the car's heading,
+  old's direction at s, picks the pass it drives along; with none along it, the nearest, as before. With `travelled`, the
+  odometer meters since doc was parsed with the car's pose, only the part of doc from CARRY_MARGIN_M before doc.start_s to
+  CARRY_MARGIN_M past doc.start_s + travelled counts: the same street twice the same way is then the pass the parse chose."""
+  if progress is None or progress.off_route is not None or not math.isfinite(progress.s) or not math.isfinite(progress.s_std):
+    return None
+  path, path_s = old.doc.path, old.doc.path_s
+  lon, lat = (float(np.interp(progress.s, path_s, path[:, i])) for i in (0, 1))
+  k = int(np.clip(np.searchsorted(path_s, progress.s, side='right') - 1, 0, len(path_s) - 2))
+  east, north = local_meters(path[k + 1], path[k])
+  bearing = math.degrees(math.atan2(east, north)) if east or north else None
+  window = None
+  if travelled is not None and math.isfinite(travelled):
+    window = (doc.start_s - CARRY_MARGIN_M, doc.start_s + max(travelled, 0.) + CARRY_MARGIN_M)
+  for heading in dict.fromkeys((bearing, None)):
+    try:
+      return route_doc._start(doc, Pose(lat, lon, heading, HEADING_SPEED_MIN if heading is not None else 0.), window)
+    except route_doc._Refused as e:
+      if e.reject.cause != STARTS_BEHIND:
+        return None
+  return None
+
+
 def _ahead(route: Route, s: float) -> Maneuver | None:
   return next((m for m in route.maneuvers if m.kind != 'none' and m.s > s), None)
 
@@ -375,9 +424,21 @@ class Mirror:
     return 'cancel' if now - self.removed_at >= REMOVAL_WINDOW_S else None
 
 
+@dataclass(frozen=True)
+class StatusKey:
+  """What decides a status write: main, everything the phone acts on, and car, the watched part of the car section and
+  next.signal.state."""
+  main: object
+  car: object = None
+
+
 class StatusWriter:
-  """Writes TurnPilotNavStatus on every transition and every STATUS_REFRESH_S while a route is present. Params.put is
-  non-blocking by default, so a write never stalls the 20 Hz loop."""
+  """Writes TurnPilotNavStatus on every transition and every STATUS_REFRESH_S while a route is present. A transition
+  confined to the car section or next.signal.state (a StatusKey whose main part is unchanged) is written at most once per
+  CAR_WRITE_S: a hand resting on the wheel flips car.pilot, and a stalk at the detent edge the signal's state, faster than
+  the phone polls, and each write is a fsync'd params file. Its latest
+  state lands within CAR_WRITE_S, on the first tick after. Params.put is non-blocking by default, so a write never stalls
+  the 20 Hz loop."""
 
   def __init__(self, params) -> None:
     self.params = params
@@ -387,7 +448,11 @@ class StatusWriter:
     self.last: dict | None = None
 
   def write(self, doc: dict, key: object, now: float, refresh: bool) -> bool:
-    if key == self.key and not (refresh and now - self.last_write >= STATUS_REFRESH_S):
+    if key == self.key:
+      if not (refresh and now - self.last_write >= STATUS_REFRESH_S):
+        return False
+    elif isinstance(key, StatusKey) and isinstance(self.key, StatusKey) and key.main == self.key.main and \
+         now - self.last_write < CAR_WRITE_S:
       return False
     self.seq += 1
     doc['seq'] = self.seq
@@ -431,6 +496,7 @@ class Link:
     self.reopen = self.previous  # read back at the first tick, which brings the clock
     self.restoring: str | None = None  # the abandoned route a reopened request belongs to, until its document is read
     self.restoring_since = 0.  # monotonic time of the restore, for expiry
+    self.arrived_id: str | None = None  # the route a restarted navd found arrived: never taken again (_restore)
 
   # Alerts and small helpers
 
@@ -464,17 +530,49 @@ class Link:
     return self.restoring
 
   @property
+  def running(self) -> str | None:
+    """status route.running: the route the car drives (any state, arrived until the arrival is final), or, after a navd
+    restart, the one it waits to read back. route.id, except while status shows a refused document (REJECT_SHOW_S): the
+    phone keeps that route's readouts and names it as parent. Whenever `guarded` names a route, it is this one."""
+    if self.route is not None and self.route.executable:
+      return self.route.doc.id
+    return self.restoring
+
+  @property
+  def waiting(self) -> str | None:
+    """status route.waiting: the id of a document the link took and holds until the turn winds down (deferred), a route or
+    a bare destination. A cancel naming it ends guidance (`cancels`)."""
+    if self.deferred is None or self.deferred[0] == 'cancel':
+      return None
+    kind, value = self.deferred
+    return (value[0] if kind == 'route' else value).doc_id
+
+  def cancels(self, cancel_id: str | None) -> bool:
+    """A cancel the link takes: one with no id, or naming the route it holds, the bare destination it waits on, the route a
+    restarted navd waits to read back, or the document waiting for the turn to wind down. navd's quick cancel asks too."""
+    pending = self.destination.id if self.destination is not None else None
+    return cancel_id is None or cancel_id in (self.current_id, pending, self.restoring, self.waiting)
+
+  def _abandon(self, route_id: str) -> None:
+    """The link never takes this id again, for the rest of the manager session (status lists the latest for a restarted
+    navd). An id already listed keeps its place. The oldest beyond ABANDONED_KEPT are forgotten."""
+    self.abandoned.setdefault(route_id, None)
+    while len(self.abandoned) > ABANDONED_KEPT:
+      del self.abandoned[next(iter(self.abandoned))]
+
+  @property
   def kept(self) -> Prepared | None:
     """The document the route param should hold after one the link did not take (item 6): the route or bare destination
     waiting to replace the current one, else the waiting bare destination, else the current route, unless the reroute
-    handshake abandoned it. None, with a cancel waiting or no route: then the link removes a refused document that a
-    restarted navd would act on (offer)."""
+    handshake abandoned it or the car arrived on it. None, with a cancel waiting or no route: then the link removes a
+    refused document that a restarted navd would act on (offer). An arrived route is not put back: a navd restart while
+    status shows the refusal would read it back as a new route (review5 F2)."""
     if self.deferred is not None:
       kind, value = self.deferred
       return value[0] if kind == 'route' else value if kind == 'destination' else None
     if self.destination is not None:
       return self.destination_doc
-    if self.route is None or self.route.doc.id in self.abandoned:
+    if self.route is None or self.route.doc.id in self.abandoned or self.state == ARRIVED:
       return None
     return self.route.prepared
 
@@ -504,6 +602,19 @@ class Link:
       return
     self.abandoned.update(dict.fromkeys(previous.abandoned))
     self.request_seq = max(self.request_seq, previous.request_seq)
+    if previous.state == ARRIVED and previous.route_id is not None:
+      # arrived before the restart: the arrival stands. Not yet final, the document read back is not taken again (review4
+      # F3: it was, as a new route with "Route accepted"), and the mirror the last navd wrote for it goes as the final
+      # arrival's would (review5 F3). Final, the id is already abandoned and a resend is refused as without a restart
+      if previous.route_id not in self.abandoned:
+        self.arrived_id = previous.route_id
+        self._abandon(previous.route_id)
+        self.mirror.route_id = previous.route_id
+        self.mirror.clear()
+      self._set_state(ARRIVED)
+      self.shown = Shown(previous.route_id, ARRIVED, None)
+      cloudlog.event('turnpilot.arrival_restored', route_id=previous.route_id)
+      return
     reroute = previous.reroute
     held = previous.state in (REROUTING, SUSPENDED) and previous.route_id in self.abandoned
     route_id = previous.route_id if held else previous.abandoned[-1] if previous.abandoned else None
@@ -538,6 +649,8 @@ class Link:
     has read (the route, a waiting one, or the cancel); a document the phone wrote since stays for the next poll (NAV-9).
     openpilot keeps driving."""
     route_id = self.current_id or (self.destination.id if self.destination is not None else None) or self.restoring
+    if route_id is not None:
+      self._abandon(route_id)  # ended (cancelled, expired, arrived, repeated reroutes): a resend, as on a reconnect, is refused
     provider = self.route.doc.provider if self.route is not None else None
     waiting = self.kept
     self._remove_route_param((self.offered_raw, self.route.prepared.raw if self.route is not None else None,
@@ -561,6 +674,8 @@ class Link:
     self._restore(ctx)
     if prepared.raw is not None:
       self.offered_raw = prepared.raw
+    if prepared.posed and prepared.odometer is None:
+      prepared.odometer = ctx.odometer  # navd records it as it submits the parse; this is the next best
     taken = self._offer(prepared, ctx)
     if not taken and prepared.raw is not None and _drivable(prepared.result) and (self.kept is None or self.kept.raw is None):
       self._remove_route_param((prepared.raw,), 'refused')
@@ -573,6 +688,8 @@ class Link:
     if isinstance(result, Control) and result.kind == CANCEL:
       return self._cancel_doc(result, ctx)
     if isinstance(result, Control):
+      if result.id is not None and result.id in self.abandoned:
+        return self._reject(ctx.now, prepared, Reject(ABANDONED, result.id))
       if ctx.onroad and (held := self.guarded) is not None and prepared.parent != held:
         if prepared.athena:
           return self._athena_refused(held, ctx)
@@ -593,14 +710,34 @@ class Link:
     return False
 
   def _cancel_doc(self, cancel: Control, ctx: Context) -> bool:
-    pending_id = self.destination.id if self.destination is not None else None
-    if cancel.id is not None and cancel.id not in (self.current_id, pending_id, self.restoring):
+    if not self.cancels(cancel.id):
       cloudlog.event('turnpilot.cancel_ignored', cancel_id=cancel.id, route_id=self.current_id)
       return False
-    self._wait_free(('cancel', 'cancelled'), ctx)
+    self._cancel('cancelled', ctx)
     return True
 
+  def _cancel(self, reason: str, ctx: Context) -> None:
+    """Navigation ends, once no turn is committed. A document waiting for the turn is dropped now, never takes over, and is
+    not taken again: the cancel takes its place (APP_FINDINGS trip-end-ignored-while-answer-waits)."""
+    if (dropped := self.waiting) is not None:
+      self._abandon(dropped)
+      if self.route is not None and self.route.doc.id in self.abandoned:
+        # a reroute request stays open until the cancel applies: its route stays the latest abandoned, the one a restarted
+        # navd reads back (_restore)
+        self.abandoned.pop(self.route.doc.id)
+        self._abandon(self.route.doc.id)
+      cloudlog.event('turnpilot.waiting_dropped', route_id=dropped, reason=reason)
+      self.deferred = None
+      if self.state == REPLACE_PENDING:
+        self._set_state(ACTIVE)
+    self._wait_free(('cancel', reason), ctx)
+
   def _offer_route(self, prepared: Prepared, doc: RouteDoc, ctx: Context) -> bool:
+    if doc.id is not None and (doc.id == self.arrived_id or (self.state == ARRIVED and doc.id == self.current_id)):
+      # the route the car arrived on, resent (a phone reconnect) or read back by a restarted navd: the trip is over, so it is
+      # not taken again and nothing plays (review4 F3). The param does not keep it (kept): offer removes the resend
+      cloudlog.event('turnpilot.arrived_route_ignored', route_id=doc.id)
+      return False
     executable = providers.executable(doc.provider)
     if doc.id in self.abandoned:
       if doc.id == self.restoring and executable and self.route is None and self.destination is None:
@@ -691,6 +828,10 @@ class Link:
   def _activate(self, prepared: Prepared, answered: bool, ctx: Context) -> None:
     doc: RouteDoc = prepared.result
     old, late = self.route, self.request is not None and self.request.timed_out
+    # a replacement of the route the car drives (not a reroute answer, nor one after a suspension: the old route's s may
+    # then lie on a road the car has left, or be dead reckoned through a long GPS loss)
+    replacing = old is not None and old.executable
+    following = replacing and self.state in EXECUTING
     received, last_active = self._times(doc.id, ctx.now)
     self.route = Route(prepared, received, last_active, executable=True, checked=prepared.posed)
     self.destination = self.destination_doc = self.request = self.deferred = self.restoring = None
@@ -704,8 +845,12 @@ class Link:
     if not self._near_car(ctx):
       return  # parsed without the car's pose, and far from it: rerouting instead
     s = ctx.progress.s if ctx.progress is not None else 0.
-    before, after = (_ahead(old, s) if old is not None and old.executable else None), _ahead(self.route, doc.start_s)
-    if old is not None and old.executable and not _same(before, after) and after is not None:
+    if following and ctx.onroad:
+      travelled = ctx.odometer - prepared.odometer if prepared.posed and prepared.odometer is not None else None
+      self.route.start_s = carried_start(old, ctx.progress, doc, travelled)
+    here = doc.start_s if self.route.start_s is None else self.route.start_s
+    before, after = (_ahead(old, s) if replacing else None), _ahead(self.route, here)
+    if replacing and not _same(before, after) and after is not None:
       self.raise_alert(Alert('tpNavPrompt', f'New route: {describe(after)}'))
     elif not late:
       self.raise_alert(ROUTE_ACCEPTED)
@@ -748,7 +893,7 @@ class Link:
     """Abandon the current route and ask the phone for a new one (plan 3.6). The third in a row within 2 km ends navigation."""
     if self.route is None:
       return
-    self.abandoned[self.route.doc.id] = None
+    self._abandon(self.route.doc.id)
     self.marks = [*self.marks, ctx.odometer][-REROUTE_CAP:]
     if len(self.marks) == REROUTE_CAP and self.marks[-1] - self.marks[0] <= REROUTE_CAP_M:
       return self._end(ENDED, 'repeatedReroutes', REPEATED_REROUTES)
@@ -817,9 +962,9 @@ class Link:
       self._end(ARRIVED, None, None)
     request = self.request
     # A route waiting behind a committed turn or the wind-down (deferred) closes the request when it applies: the phone has
-    # answered, so the 15 s clock stops (K8). The wait is bounded: while a request is open the executor steps only through
-    # the wind-down (navd's WIND_HOLD_S).
-    answered = self.deferred is not None and self.deferred[0] == 'route'
+    # answered, so the 15 s clock stops (K8). So does a cancel waiting there: navigation ends then. The wait is bounded: while
+    # a request is open the executor steps only through the wind-down (navd's WIND_HOLD_S).
+    answered = self.deferred is not None and self.deferred[0] in ('route', 'cancel')
     if request is not None and not request.timed_out and not answered and now - request.since >= REROUTE_TIMEOUT_S:
       request.timed_out = True
       if self.phone_state == 'lost':
@@ -907,25 +1052,45 @@ class Link:
     elif decision == 'cancel':
       cloudlog.event('turnpilot.nav_destination_cleared', route_id=self.mirror.route_id)
       self.mirror.removed_at = None
-      self._wait_free(('cancel', 'clearNavDestination'), ctx)
+      self._cancel('clearNavDestination', ctx)
 
   # Status
 
-  def _route_section(self, now: float) -> dict:
+  def _turns(self, ctx: Context, nxt: dict | None) -> tuple[str, str | None]:
+    """status route.turns, and the cause route.reason names while the route is active: 'car' while TurnPilot will steer
+    the upcoming turns of the route it drives, 'driver' for as long as it will not. Only an executing route's turns are the
+    car's (route.state says why not: pending, held, rerouting, suspended, arrived, ended or none), and of those not while
+    navd cannot execute it (ctx.driver: noProfile, capLost, degraded) or the next maneuver is handed to the driver
+    (manual: "... ahead: you take it", until "Navigation resumed")."""
+    if not self.executing:
+      return 'driver', None
+    if ctx.driver is not None:
+      return 'driver', ctx.driver
+    if nxt is not None and nxt['phase'] == 'manual':
+      return 'driver', 'manual'
+    return 'car', None
+
+  def _route_section(self, ctx: Context, nxt: dict | None) -> dict:
+    now = ctx.now
+    turns, cause = self._turns(ctx, nxt)
+    # the app contract (CONTRACT.md status): the route the car drives, a document waiting for the turn, who takes the turns
+    contract = {'running': self.running, 'waiting': self.waiting, 'turns': turns}
     shown = self.shown
     if shown is not None and shown.state == REJECTED and now >= shown.until:
       shown = self.shown = None
     if shown is not None and (shown.state == REJECTED or (self.route is None and self.destination is None)):
-      return {'id': shown.id, 'state': shown.state, 'reason': shown.reason, 'provider': _provider(shown.provider), 'executable': False}
+      return {'id': shown.id, 'state': shown.state, 'reason': shown.reason, 'provider': _provider(shown.provider), 'executable': False,
+              **contract}
     if self.route is not None:
       doc = self.route.doc
-      return {'id': doc.id, 'state': self.state, 'reason': self.reason, 'provider': _provider(doc.provider), 'answers': doc.answers,
-              'received_mono': self.route.received, 'executable': self.route.executable}
+      reason = cause if cause is not None and self.state in EXECUTING else self.reason
+      return {'id': doc.id, 'state': self.state, 'reason': reason, 'provider': _provider(doc.provider), 'answers': doc.answers,
+              'received_mono': self.route.received, 'executable': self.route.executable, **contract}
     if self.destination is not None:
-      return {'id': self.destination.id, 'state': self.state, 'reason': self.reason, 'provider': None, 'executable': False}
+      return {'id': self.destination.id, 'state': self.state, 'reason': self.reason, 'provider': None, 'executable': False, **contract}
     if self.restoring is not None:  # a reopened request whose abandoned route the restarted navd has not read back yet
-      return {'id': self.restoring, 'state': self.state, 'reason': self.reason, 'provider': None, 'executable': False}
-    return {'id': None, 'state': IDLE, 'reason': None}
+      return {'id': self.restoring, 'state': self.state, 'reason': self.reason, 'provider': None, 'executable': False, **contract}
+    return {'id': None, 'state': IDLE, 'reason': None, **contract}
 
   def _progress_sections(self, ctx: Context, guidance: Guidance) -> tuple[dict | None, dict | None]:
     if self.route is None or not self.route.executable or ctx.progress is None or not self.fresh:
@@ -939,36 +1104,54 @@ class Link:
       return progress, None
     m = maneuvers[index]
     phase = guidance.phase if index == guidance.maneuver_idx else 'pending'
+    # signal is the turn prompt the car plays, with its own side and road: up to 10 m past a turn, next still shows that
+    # turn while the prompt of the one after it already plays. None unless the executor steps this route (not while
+    # rerouting or suspended, though an executor winding down a turn still steps); the executor's own None covers off route
+    # and no position (Executor._signal)
+    signal = None if guidance.signal is None or not self.executing else asdict(guidance.signal)
     return progress, {'step': m.step, 'turn': m.turn, 'kind': m.kind, 'side': m.side, 'angle': round(max(-180., min(180., m.theta)), 1),
-                      'road': m.road, 'phase': phase, 'v_turn': None if m.v_turn is None else round(m.v_turn, 2), 'manual': m.manual}
+                      'road': m.road, 'phase': phase, 'v_turn': None if m.v_turn is None else round(m.v_turn, 2), 'manual': m.manual,
+                      'signal': signal}
 
   def write_status(self, ctx: Context, guidance: Guidance) -> bool:
     """Write status if anything the phone acts on changed, or the 60 s refresh is due while a route is present."""
-    route = self._route_section(ctx.now)
     progress, nxt = self._progress_sections(ctx, guidance)
+    route = self._route_section(ctx, nxt)
     lane = {'need': guidance.lane_need, 'why': guidance.lane_why, 'stage': guidance.lane_stage,
             'by': 'nav' if guidance.lane_need != 'none' else None}
     request = None
     if self.request is not None:
       r = self.request
-      request = {'seq': r.seq, 'kind': r.kind, 'reason': r.reason, 'since_ms': r.since_ms, 'avoid': r.avoid}
+      request = {'seq': r.seq, 'kind': r.kind, 'reason': r.reason, 'since_ms': r.since_ms, 'avoid': r.avoid, 'destination': None}
       if r.pose is not None:
         request['pose'] = r.pose
+      if r.kind == 'route' and self.destination is not None and self.destination.destination is not None:
+        # where a route request wants to go (a bare destination, comma connect's included): the phone routes there only
+        goal = self.destination.destination
+        request['destination'] = {'lat': goal.lat, 'lon': goal.lon, 'name': goal.name}
     alert = None if self.last_alert is None else {'event': self.last_alert.event, 'text': self.last_alert.text1}
     phone = {'state': self.phone_state, 'link': self.phone_link}
     last_active = self.route.last_active if self.route is not None else None
     abandoned = list(self.abandoned)[-ABANDONED_LISTED:]
     doc = {'v': 1, 'proto': PROTO, 'caps': CAPS, 'exec_providers': providers.exec_providers(), 'boot': self.boot, 'seq': 0,
            'ts_ms': wall_ms(), 'onroad': ctx.onroad, 'route': route, 'progress': progress, 'next': nxt, 'lane': lane,
-           'car': ctx.car, 'request': request, 'phone': phone, 'alert': alert, 'abandoned': abandoned,
+           'car': ctx.car, 'vehicle': ctx.vehicle, 'request': request, 'phone': phone, 'alert': alert, 'abandoned': abandoned,
            'request_seq': self.request_seq}
     if last_active is not None:
       doc['last_active_mono'] = last_active
     # progress itself moves every tick and is not a transition, but its arrival is: a route released on this tick is written
     # without the old route's progress, and again once navd tracks it (NAV-16)
-    key = (json.dumps(route, sort_keys=True), None if nxt is None else (nxt['step'], nxt['phase']), lane['need'], lane['stage'],
-           None if request is None else (request['seq'], request['kind'], self.request.timed_out), self.phone_state, self.phone_link,
-           self.alert_seq, ctx.onroad, json.dumps(ctx.car, sort_keys=True) if guidance.lane_need != 'none' else None,
-           progress is None, tuple(abandoned))
+    signal = None if nxt is None else nxt['signal']
+    car_watched = guidance.lane_need != 'none' or (nxt is not None and (nxt['phase'] in CAR_PHASES or signal is not None))
+    car = None if ctx.car is None else (ctx.car.get('blinker'), json.dumps(ctx.car, sort_keys=True) if car_watched else None)
+    # the prompt (its side, road and text) is a transition; its state follows the stalk, and a stalk resting at the detent
+    # edge flips it faster than the phone polls: written as a change of the car section is (review3 L3)
+    prompt = None if signal is None else {k: v for k, v in signal.items() if k != 'state'}
+    limited = (car, None if signal is None else signal['state'])
+    main = (json.dumps(route, sort_keys=True), None if nxt is None else (nxt['step'], nxt['phase']), json.dumps(prompt, sort_keys=True),
+            lane['need'], lane['stage'],
+            None if request is None else (request['seq'], request['kind'], self.request.timed_out), self.phone_state,
+            self.phone_link, self.alert_seq, ctx.onroad, json.dumps(ctx.vehicle, sort_keys=True), progress is None,
+            tuple(abandoned))
     present = self.route is not None or self.destination is not None
-    return self.status.write(doc, key, ctx.now, refresh=present)
+    return self.status.write(doc, StatusKey(main, limited), ctx.now, refresh=present)

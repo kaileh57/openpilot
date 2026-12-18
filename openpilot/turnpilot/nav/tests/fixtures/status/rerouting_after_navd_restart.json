@@ -1,0 +1,78 @@
+{
+  "v": 1,
+  "proto": {
+    "min": 0,
+    "max": 1
+  },
+  "caps": [
+    "v0",
+    "gz",
+    "osrm",
+    "cancel",
+    "bare_destination",
+    "lanes",
+    "keep"
+  ],
+  "exec_providers": [
+    "valhalla_osrm",
+    "fixture_osm",
+    "sim"
+  ],
+  "boot": "00000000000000000000000000000002",
+  "seq": 1,
+  "ts_ms": 1765900005050,
+  "onroad": true,
+  "route": {
+    "id": "trip-1",
+    "state": "rerouting",
+    "reason": "offRoute",
+    "provider": null,
+    "executable": false,
+    "running": "trip-1",
+    "waiting": null,
+    "turns": "driver"
+  },
+  "progress": null,
+  "next": null,
+  "lane": {
+    "need": "none",
+    "why": null,
+    "stage": "Off",
+    "by": null
+  },
+  "car": {
+    "pilot": "Engaged",
+    "blinker": null,
+    "blindSpot": null,
+    "laneTimer": 0
+  },
+  "vehicle": {
+    "fingerprint": "TOYOTA_PRIUS",
+    "brand": "toyota",
+    "name": "Toyota Prius 2016"
+  },
+  "request": {
+    "seq": 1,
+    "kind": "reroute",
+    "reason": "offRoute",
+    "since_ms": 1765900004000,
+    "avoid": null,
+    "destination": null,
+    "pose": {
+      "lat": 32.7005396,
+      "lon": -117.0995725,
+      "bearing": 0.0,
+      "speed": 10.0,
+      "acc": 1.0
+    }
+  },
+  "phone": {
+    "state": "ok",
+    "link": "ble"
+  },
+  "alert": null,
+  "abandoned": [
+    "trip-1"
+  ],
+  "request_seq": 1
+}

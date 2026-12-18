@@ -1,0 +1,83 @@
+{
+  "v": 1,
+  "proto": {
+    "min": 0,
+    "max": 1
+  },
+  "caps": [
+    "v0",
+    "gz",
+    "osrm",
+    "cancel",
+    "bare_destination",
+    "lanes",
+    "keep"
+  ],
+  "exec_providers": [
+    "valhalla_osrm",
+    "fixture_osm",
+    "sim"
+  ],
+  "boot": "00000000000000000000000000000001",
+  "seq": 3,
+  "ts_ms": 1765900003050,
+  "onroad": true,
+  "route": {
+    "id": "dest-1",
+    "state": "pending",
+    "reason": null,
+    "provider": null,
+    "executable": false,
+    "running": null,
+    "waiting": null,
+    "turns": "driver"
+  },
+  "progress": null,
+  "next": null,
+  "lane": {
+    "need": "none",
+    "why": null,
+    "stage": "Off",
+    "by": null
+  },
+  "car": {
+    "pilot": "Engaged",
+    "blinker": null,
+    "blindSpot": null,
+    "laneTimer": 0
+  },
+  "vehicle": {
+    "fingerprint": "TOYOTA_PRIUS",
+    "brand": "toyota",
+    "name": "Toyota Prius 2016"
+  },
+  "request": {
+    "seq": 1,
+    "kind": "route",
+    "reason": "destination",
+    "since_ms": 1765900003050,
+    "avoid": null,
+    "destination": {
+      "lat": 32.705396,
+      "lon": -117.096794,
+      "name": "Office"
+    },
+    "pose": {
+      "lat": 32.7004542,
+      "lon": -117.1,
+      "bearing": 0.0,
+      "speed": 10.0,
+      "acc": 1.0
+    }
+  },
+  "phone": {
+    "state": "ok",
+    "link": "ble"
+  },
+  "alert": {
+    "event": "tpNavPrompt",
+    "text": "Route needed from phone"
+  },
+  "abandoned": [],
+  "request_seq": 1
+}

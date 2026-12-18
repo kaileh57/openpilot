@@ -45,7 +45,7 @@ from openpilot.turnpilot.events import ALERT_DURATION
 from openpilot.turnpilot.intent import NO_CAP
 from openpilot.turnpilot.nav import lanes
 from openpilot.turnpilot.nav.maneuvers import MANUAL_ANGLE, PRIUS, Maneuver
-from openpilot.turnpilot.nav.outputs import ALERT_LIST_S, Alert, Counters, Guidance, Reroute
+from openpilot.turnpilot.nav.outputs import ALERT_LIST_S, Alert, Counters, Guidance, Reroute, Signal
 from openpilot.turnpilot.nav.position import Progress
 from openpilot.turnpilot.nav.resume import RES_TEXT, ResumePrompt
 from openpilot.turnpilot.nav.speed_model import (Cap, TurnSpeed, approach_hold, braked_speed, corner_command, corner_limits,
@@ -96,9 +96,40 @@ MAX_DT = 1.  # s: a longer gap between steps integrates as this much
 PROMPT_SIGNAL_M = 30.5  # 100 ft of signal before turn-in (Texas 545.104(b), California 22108)
 PROMPT_REACT_S = 2.
 PROMPT_REPEAT_S = 3.
+# The turn prompt chimes at most PROMPT_CHIMES times per maneuver, never repeated at standstill (below MOVING_MPS: 60 s at
+# a red inside the prompt zone chimed 19 times), though while the car brakes for a red it does, the last only within
+# PROMPT_LAST_S of turn-in at the car's speed, so one still lands close to it. Approaches from 10 to 45 mph chime 3 or 4
+# times as before; a crawl is trimmed (EX10-LANE-PROMPT-NAG's spirit).
+PROMPT_CHIMES = 4
+PROMPT_LAST_S = 3.
+# A same-side blinker that goes off before turn-in brings the prompt back once it has stayed off this long: the driver of the
+# ladder's 874 s right on track 14-15 (r4) let the stalk off for 0.55 s and put it straight back. A lane change's tail
+# that goes off as the prompt falls due chimes SIGNAL_OFF_S later.
+SIGNAL_OFF_S = 1.
+# A keep (a fork, a ramp, or a 15-45 deg slight turn) is signalled for good once the driver's same-side blinker, put on after
+# its prompt fell due, has stayed on this long: its blinker goes off as the car moves over (the ladder's keep onto La Jolla
+# Village Drive, r4 OSM: on 2.1 s, off 38 m before turn-in, chimed 0.53 s before turn-in and logged unsignalled). A blinker
+# already on as the prompt falls due (a lane change's tail, the stalk of a turn just done) does not latch it (review5 F1)
+KEEP_SIGNAL_S = 1.
+# Signal.state: the driver's answer to the turn prompt (status next.signal)
+SIGNAL_WANTED, SIGNAL_ON, SIGNAL_LATE = 'wanted', 'on', 'late'
+# A stalk carried from the maneuver before: a Toyota stalk self-cancels only as the wheel comes back after a turn, which the
+# executor marks done at angle - 10 deg turned, before that (0-2 s after the done). A blinker on the side of the last
+# maneuver the executor acted on, on without a break since its done, is no signal away from the next maneuver until CARRY_S
+# after that done, or while under CARRY_M driven since it, but never past CARRY_MAX_S: above 3.3 m/s the window is 3 s, from
+# 2.5 m/s down (a standstill included) it is 4 s. The cap leaves 2 s over the 0-2 s cancel measured at the 1.44 m/s crawl
+# out of a turn (2.9 m) for a wheel that comes back slower, and ends before a left 25 m after a right commits at that crawl
+# (4.7 s; held, the right stalk skips it 4.2 s after the done): CARRY_M alone took 6.9 s there, and a left 30 m on
+# committed inside it against the driver's held right (review3 M1). Once it has been off, the next on is the driver's;
+# still on past the window, it is a signal. A blinker on the other side is never carried: the driver moved the stalk. The
+# turn prompt does not use the window: a same-side stalk still on is the next maneuver's signal, and one that cancels
+# brings the prompt back SIGNAL_OFF_S later (review3 L1).
+CARRY_S = 3.
+CARRY_M = 10.
+CARRY_MAX_S = 4.
 ZONE_MIN_M = 40.
 ZONE_S = 4.
-OVERRIDE_S = 0.15  # an opposite blinker held this long before commit is a driverOverride (3 ticks)
+OVERRIDE_S = 0.15  # an opposite blinker held this long in turnZone before commit is a driverOverride (3 ticks)
 # plan 5.2: exits from executing
 EXIT_PAST_VERTEX_M = 30.
 EXIT_CALM_DPS = 3.
@@ -255,7 +286,14 @@ class _Track:
   ahead_said: bool = False
   slow_said: bool = False
   zone: bool = False
-  prompt_t: float = -math.inf
+  prompted: bool = False  # the turn prompt fell due: up from here until the maneuver ends (Guidance.signal)
+  prompt_t: float = -math.inf  # its last chime
+  due_t: float = math.inf  # when the prompt fell due
+  keep_signalled: bool = False  # a keep's blinker, put on after due_t, held KEEP_SIGNAL_S
+  off_t: float = -math.inf  # when the same-side blinker last went off before turn-in
+  chimes: int = 0
+  # the driver's same-side blinker (not hazards; a stalk still on from the maneuver before counts) is on, from the prompt on;
+  # a keep's stays set once keep_signalled; latched at turn-in
   signalled: bool = False
   turned_in: bool = False
   override_s: float = 0.
@@ -375,6 +413,9 @@ class Executor:
     self.regular = False  # this step followed the last within MAX_DT, so the odometer covers the gap
     self.stopping = False
     self.done_now = False
+    self.blinker_on: dict[str, float | None] = dict.fromkeys(lanes.SIDES)  # when each blinker last came on; None: off
+    # (time, odometer, side) of the last done of a maneuver the executor acted on
+    self.carry: tuple[float, float, str] | None = None
     self.placed = False  # the tracker's s is good enough to act on: s_std within the gate, with PLACED_HYST_M (EX-1)
     self.coarse = False  # good enough to cap on its near edge: s_std within COARSE_STD_M, with PLACED_HYST_M
     self.underway = False  # a maneuver has been seen ahead of the car: one first seen behind from now on was not reached
@@ -442,6 +483,7 @@ class Executor:
       self._log(now, 'curbSide', None, **self.curb_note)
       self.curb_note = None
     self.odometer += max(sm['carState'].vEgo, 0.) * dt
+    self._update_blinkers(sm['carState'], now)
     self._update_yaw(sm['deviceMotion'].orientationNED.z, dt)
     self._update_lane_change(sm['modelV2'].meta.laneChangeState)
     if self.lc_done:
@@ -468,6 +510,29 @@ class Executor:
     return self._guidance(progress, sm, now, hold, reroute)
 
   # shared state
+
+  def _update_blinkers(self, cs, now: float) -> None:
+    for side, on in ((lanes.LEFT, cs.leftBlinker), (lanes.RIGHT, cs.rightBlinker)):
+      if not on:
+        self.blinker_on[side] = None
+      elif self.blinker_on[side] is None:
+        self.blinker_on[side] = now
+
+  def _carried(self, side: str, now: float) -> bool:
+    """The stalk of the last maneuver the executor acted on, not yet cancelled by the wheel coming back: `side` is that
+    maneuver's side, its blinker has been on since the done, and the done is within CARRY_S, or under CARRY_M of driving
+    and within CARRY_MAX_S."""
+    on, carry = self.blinker_on[side], self.carry
+    if on is None or carry is None or side != carry[2] or on > carry[0]:
+      return False
+    elapsed = now - carry[0]
+    return elapsed < CARRY_S or (self.odometer - carry[1] < CARRY_M and elapsed < CARRY_MAX_S)
+
+  @staticmethod
+  def _blinker(side: str, cs) -> bool:
+    """The `side` blinker is on, without hazards."""
+    on = cs.rightBlinker if side == lanes.RIGHT else cs.leftBlinker
+    return bool(on) and not (cs.leftBlinker and cs.rightBlinker)
 
   def _update_yaw(self, raw: float, dt: float) -> None:
     deg = math.degrees(raw)
@@ -662,7 +727,7 @@ class Executor:
     self._prompt(t, cs, v, d, now)
     if t.zone:
       self._lateral_seen(t, sm['carControl'].latActive, now)
-    if t.zone and self._override(t, cs, dt):
+    if t.zone and self._override(t, cs, dt, now):
       return self._skip(t, DRIVER_OVERRIDE, now)
     gate = self.profile.position.gate_std_m
     s_std = t.hold_std if t.hold is not None else self.est_std  # a held d carries the s_std of the reading it holds
@@ -746,6 +811,7 @@ class Executor:
     self.passing = t
     t.cause = POSITION_JUMP if t.jumped else NO_PULSE if t.lat_seen else DRIVER
     self.done_now = True
+    self.carry = (now, self.odometer, t.m.side)
     self._log(now, 'done', t, turned=round(self._turned(t), 1), cause=t.cause, pulsed=False)
 
   def _not_taken(self, t: _Track, cause: str, now: float) -> Reroute:
@@ -954,31 +1020,84 @@ class Executor:
     return max(self._prompt_distance(v), ZONE_MIN_M, ZONE_S * v)
 
   def _prompt(self, t: _Track, cs, v: float, d: float, now: float) -> None:
-    """turnZone and the chimed "Signal left" prompt, repeated every 3 s until a same-side blinker or turn-in (plan 5.3)."""
+    """turnZone and the chimed "Signal left" prompt (plan 5.3). The prompt falls due at the prompt distance (or at commit)
+    short of turn-in, and is up from then until the maneuver ends (Guidance.signal). Until turn-in the maneuver is signalled
+    while the driver's same-side blinker is on (_blinker: not hazards), and at turn-in that latches: unsignalled there, it is
+    logged. The stalk of a same-side maneuver just done counts too (not _carried): held through both, it signals this one;
+    cancelled by the wheel, it goes off like any other. The prompt chimes as it falls due unless the driver already
+    signals, then while unsignalled PROMPT_REPEAT_S after the last chime, never at standstill, PROMPT_CHIMES at most, the
+    last only within PROMPT_LAST_S of turn-in. A blinker that goes off before turn-in brings the chimes back once it has
+    stayed off SIGNAL_OFF_S, except on a keep the driver signalled after its prompt for KEEP_SIGNAL_S: that stays signalled."""
     if not t.zone and d <= self._zone_distance(v):
       t.zone = True
       t.need = None
     if t.zone and t.phase == PREPARE:
       t.phase = ARMED
-    blinker = cs.rightBlinker if t.m.side == lanes.RIGHT else cs.leftBlinker
-    if t.prompt_t > -math.inf and blinker and not (cs.leftBlinker and cs.rightBlinker):
-      t.signalled = True
     turned_in = d <= self._turn_in(t) or t.phase == EXECUTING
-    due = t.prompt_t == -math.inf and (d <= self._prompt_distance(v) or t.latch is not None)
-    repeat = t.prompt_t > -math.inf and not t.signalled and now - t.prompt_t >= PROMPT_REPEAT_S
-    if (due or repeat) and not turned_in:
-      t.prompt_t = now
-      text = f"Signal {t.m.side}"
-      self.alerts.post(Alert(PROMPT, f"{text}: {t.m.road}" if t.m.road else text))
+    due = not t.prompted and not turned_in and (d <= self._prompt_distance(v) or t.latch is not None)
+    t.prompted = t.prompted or due
+    if due:
+      t.due_t = now
+    if not t.turned_in:
+      on = self._blinker(t.m.side, cs)
+      since = self.blinker_on[t.m.side]
+      # a keep's blinker goes off as the car moves over: put on after the prompt and held KEEP_SIGNAL_S, it signals the keep
+      # for good. A turn's stays on through the turn, so it has to be on at turn-in
+      t.keep_signalled = t.keep_signalled or (t.m.kind == 'keep' and on and since is not None and since >= t.due_t and
+                                              now - since >= KEEP_SIGNAL_S)
+      signalled, t.signalled = t.signalled, t.prompted and (on or t.keep_signalled)
+      if signalled and not t.signalled:
+        t.off_t = now
+    still = bool(cs.standstill) or v < MOVING_MPS
+    if not turned_in and self._prompt_chime(t, due, still, v, d, now):
+      self.alerts.post(Alert(PROMPT, self._signal_text(t)))
     if turned_in and not t.turned_in:
       t.turned_in = True
       if not t.signalled:
         self._log(now, 'unsignalled', t)
 
-  def _override(self, t: _Track, cs, dt: float) -> bool:
-    """A driver blinker opposite the maneuver side before commit (plan 5.3); hazards are not a signal."""
-    opposite = cs.leftBlinker if t.m.side == lanes.RIGHT else cs.rightBlinker
-    t.override_s = t.override_s + dt if opposite and not (cs.leftBlinker and cs.rightBlinker) else 0.
+  def _prompt_chime(self, t: _Track, due: bool, still: bool, v: float, d: float, now: float) -> bool:
+    """Whether the turn prompt chimes now: when it falls due, and while unsignalled PROMPT_REPEAT_S after the last chime,
+    unless the car stands still (a red inside the prompt zone chimed every 3 s; braking for it, the car still moves and the
+    prompt still chimes), PROMPT_CHIMES at most, the last held until turn-in is within PROMPT_LAST_S at the car's speed, as
+    LANE_LAST_S holds a lane request's last chime."""
+    if t.signalled or not t.prompted or t.chimes >= PROMPT_CHIMES:
+      return False
+    if not due:
+      if still or now - t.prompt_t < PROMPT_REPEAT_S or now - t.off_t < SIGNAL_OFF_S:
+        return False
+      if t.chimes == PROMPT_CHIMES - 1 and (d - self._turn_in(t)) / max(v, 1.) > PROMPT_LAST_S:
+        return False
+    t.chimes += 1
+    t.prompt_t = now
+    return True
+
+  @staticmethod
+  def _signal_text(t: _Track) -> str:
+    """The turn prompt's first line, as the car shows and speaks it and status next.signal carries it."""
+    text = f"Signal {t.m.side}"
+    return f"{text}: {t.m.road}" if t.m.road else text
+
+  def _signal(self) -> Signal | None:
+    """The turn prompt up now, for status next.signal: the route's current maneuver's, from the tick its prompt falls due
+    until the maneuver ends. That may be the maneuver after the one the guidance shows: a turn just done stays shown to 10 m
+    past its vertex (_held) while the next one's prompt already plays. None while the car does not play it: off the route
+    or without a position (_route_step stops before the approach), unless the maneuver is committed (_committed prompts)."""
+    t = self.tracks[self.idx] if self.idx < len(self.tracks) else None
+    if t is None or not t.prompted or t.phase in TERMINAL:
+      return None
+    progress = self.progress
+    if t is not self.active and progress is not None and (progress.off_route is not None or not math.isfinite(progress.s_std)):
+      return None
+    state = SIGNAL_ON if t.signalled else SIGNAL_LATE if t.turned_in else SIGNAL_WANTED
+    return Signal(t.m.side, t.m.road or None, self._signal_text(t), state)
+
+  def _override(self, t: _Track, cs, dt: float, now: float) -> bool:
+    """The driver signals away from the maneuver in turnZone before commit (plan 5.3): the opposite blinker held
+    OVERRIDE_S, one already on as the zone begins included. Hazards are no signal, and neither is the stalk of the maneuver
+    before while it is carried (_carried: that maneuver's side only); still on past that, it is one."""
+    away = lanes.other_side(t.m.side)
+    t.override_s = t.override_s + dt if self._blinker(away, cs) and not self._carried(away, now) else 0.
     return t.override_s >= OVERRIDE_S
 
   def _far_lead(self, t: _Track, v: float) -> float:
@@ -1084,6 +1203,7 @@ class Executor:
     t.phase = DONE
     self.active = None
     self.done_now = True
+    self.carry = (now, self.odometer, t.m.side)
     if t.turn:
       self.clear_seq += 1
       self.watch, t.watch_until = t, self.odometer + EXIT_PAST_VERTEX_M
@@ -1463,7 +1583,7 @@ class Executor:
     counters = Counters(self.pulse_seq, self.clear_seq, self.lane_need_id)
     common = {'counters': counters, 'v_target': self._v_target(progress, sm), 'stopping': self.stopping, 'hold_prompt': hold,
               'alerts': self.alerts.raised(now), 'committed': self.active is not None, 'reroute': reroute,
-              'done': self.done_now, 'arrived': self.arrived}
+              'done': self.done_now, 'arrived': self.arrived, 'signal': self._signal()}
     t = self.active or self._held() or (self.tracks[self.idx] if self.idx < len(self.tracks) else None)
     if t is None:
       return Guidance(**common)

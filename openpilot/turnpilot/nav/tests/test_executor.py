@@ -28,8 +28,8 @@ from openpilot.turnpilot.nav import speed_model, tuning
 from openpilot.turnpilot.nav.adapters import Lane, Opening
 from openpilot.turnpilot.nav.executor import (ANCHOR, CHIME_GAP_S, DEFAULT_Q, DRIVER_OVERRIDE, ENTRY, GPS, LANE_NOT_REACHED, LEAD,
                                               MISSED_TURN, MODEL, NO_RESPONSE, NOT_TAKEN, POSITION_UNTRUSTED, RES_TEXT, RESUME, RETRY,
-                                              SKIPPED_TURN, START_HEADING, TOO_FAST, WRONG_EXIT, Alerts, Executor, plan_response,
-                                              stopping_verdict)
+                                              KEEP_SIGNAL_S, SIGNAL_OFF_S, SKIPPED_TURN, START_HEADING, TOO_FAST, WRONG_EXIT, Alerts, Executor,
+                                              plan_response, stopping_verdict)
 from openpilot.turnpilot.nav.maneuvers import Maneuver
 from openpilot.turnpilot.nav.outputs import Alert, Counters, Guidance, intent_msg
 from openpilot.turnpilot.nav.position import Progress
@@ -504,6 +504,320 @@ class TestPrompt(unittest.TestCase):
     sim.blinkers = (True, False)
     g = sim.until(lambda g: g.phase in ('done', 'missed', 'skipped'))
     self.assertEqual(g.phase, 'done')
+
+  def test_opposite_signal_before_the_zone_overrides(self):
+    # R1: an opposite blinker the driver turns on 50-250 m out and holds is a signal away when turnZone begins (base
+    # behaviour): skipped, driverOverride, no pulse. Only a stalk carried from the maneuver before is ignored
+    # (TestBlinkerAfterATurn); the first maneuver of a route has none
+    for v, make, opposite in ((6., curb_right, (True, False)), (13.4, far_left, (False, True))):
+      for d_on in (250., 100., 60.):
+        with self.subTest(v=v, turn=make.__name__, d_on=d_on):
+          sim = Sim(make(s=400.), v=v, anchor_before=2.)
+          sim.until(lambda g, sim=sim, d_on=d_on: sim.d <= d_on)
+          sim.blinkers = opposite
+          g = sim.until(lambda g: g.phase in ('done', 'missed', 'skipped'), limit_s=200.)
+          self.assertEqual((g.phase, g.reroute.reason), ('skipped', SKIPPED_TURN))
+          self.assertEqual([e['cause'] for e in sim.events if e['event'] == 'skipped'], [DRIVER_OVERRIDE])
+          self.assertEqual(sim.pulses(), [])
+    # turned on in the zone, off, and on again: still a signal away
+    sim = Sim(curb_right(s=200.), anchor_before=2.)
+    sim.until(lambda g: g.turn_zone)
+    sim.blinkers = (True, False)
+    sim.tick(1)
+    sim.blinkers = (False, False)
+    sim.tick(2)
+    self.assertEqual(sim.g.phase, 'armed')
+    sim.blinkers = (True, False)
+    g = sim.until(lambda g: g.phase == 'skipped', limit_s=1.)
+    self.assertEqual([e['cause'] for e in sim.events if e['event'] == 'skipped'], [DRIVER_OVERRIDE])
+
+
+SIGNAL_RIGHT = "Signal right: Elm St"
+
+
+def signal_of(g: Guidance) -> tuple | None:
+  return None if g.signal is None else (g.signal.side, g.signal.road, g.signal.text, g.signal.state)
+
+
+def states_of(sim: Sim) -> list[str]:
+  """next.signal's state at each change, from the first tick the prompt is up."""
+  states = [g.signal.state for _, _, g in sim.log if g.signal is not None]
+  return [s for k, s in enumerate(states) if k == 0 or s != states[k - 1]]
+
+
+class TestSignalPrompt(unittest.TestCase):
+  """The turn prompt as the phone sees it (status next.signal) and its bounds (plan 5.3). It is up from the tick it falls due
+  until the maneuver ends. Before turn-in it is 'on' while the driver's same-side blinker is on (hazards do not count; a
+  stalk still on from a same-side maneuver before does: test_executor_phases.TestBlinkerAfterATurn) and 'wanted' while it
+  is off; at turn-in it latches, 'on' if the blinker is on then and 'late' (logged unsignalled) if not. It chimes when it
+  falls due unless the blinker is on, then every 3 s while the blinker is off and the car moves, at most 4 times, the
+  last held for the final 3 s before turn-in."""
+
+  def test_states_follow_the_blinker_until_turn_in(self):
+    sim = Sim(curb_right(s=200.), anchor_before=2.)
+    g = sim.until(lambda g: any(a.text1.startswith("Signal right") for a in g.alerts))
+    self.assertIsNone(sim.log[-2][2].signal)  # nothing before the prompt falls due
+    self.assertEqual(signal_of(g), ('right', 'Elm St', SIGNAL_RIGHT, 'wanted'))
+    self.assertIn(g.signal.text, [a.text1 for a in g.alerts])  # the exact line the car shows and speaks
+    sim.tick(int(1. / DT))
+    self.assertEqual(sim.g.signal.state, 'wanted')
+    sim.blinkers = (False, True)
+    self.assertEqual(sim.tick().signal.state, 'on')
+    sim.tick(int(4. / DT))
+    self.assertEqual(len(sim.raised(SIGNAL_RIGHT)), 1)  # no chime while the driver signals
+    sim.blinkers = (False, False)  # the driver cancels it: the prompt wants it again, and chimes once it stays off
+    off = sim.now
+    self.assertEqual(sim.tick().signal.state, 'wanted')
+    sim.until(lambda g: sim.raised(SIGNAL_RIGHT)[-1] >= off, limit_s=SIGNAL_OFF_S + 1.)
+    self.assertAlmostEqual(sim.raised(SIGNAL_RIGHT)[-1] - off, SIGNAL_OFF_S, delta=DT + 1e-6)
+    sim.blinkers = (False, True)  # on again, and on at turn-in: the maneuver is signalled
+    sim.until(lambda g: sim.d <= D_TI)
+    sim.blinkers = (False, False)  # the stalk cancels as the wheel comes back: latched at turn-in
+    g = sim.until(lambda g: g.phase in ('done', 'missed'))
+    self.assertEqual(g.phase, 'done')
+    self.assertIsNone(g.signal)  # the prompt ends with the maneuver
+    self.assertEqual(states_of(sim), ['wanted', 'on', 'wanted', 'on'])
+    self.assertNotIn('unsignalled', [e['event'] for e in sim.events])
+
+  def test_late_once_turn_in_passes_unsignalled(self):
+    sim = Sim(curb_right(s=200.), anchor_before=2.)
+    g = sim.until(lambda g: g.phase in ('done', 'missed'))
+    self.assertEqual(g.phase, 'done')
+    unsignalled = [e['t'] for e in sim.events if e['event'] == 'unsignalled']
+    self.assertEqual(len(unsignalled), 1)
+    shown = [(t, g.signal.state) for t, _, g in sim.log if g.signal is not None]
+    late = [t for t, state in shown if state == 'late']
+    self.assertEqual(late[0], unsignalled[0])  # the tick the car logs it
+    self.assertEqual([state for _, state in shown], ['wanted'] * (len(shown) - len(late)) + ['late'] * len(late))
+    self.assertIsNone(g.signal)
+    # a road without a name: the bare prompt, and no road
+    sim = Sim(route(maneuver('turn', 'right', s=200., road='')), anchor_before=2.)
+    g = sim.until(lambda g: g.signal is not None)
+    self.assertEqual(signal_of(g), ('right', None, "Signal right", 'wanted'))
+    self.assertIn("Signal right", [a.text1 for a in g.alerts])
+
+  def test_late_stays_late(self):
+    # R6c: a blinker after turn-in does not make an unsignalled turn signalled; the log already says unsignalled
+    sim = Sim(curb_right(s=200.), anchor_before=2.)
+    sim.until(lambda g: g.signal is not None and g.signal.state == 'late')
+    sim.blinkers = (False, True)
+    g = sim.until(lambda g: g.phase in ('done', 'missed'))
+    self.assertEqual(g.phase, 'done')
+    self.assertEqual(states_of(sim), ['wanted', 'late'])
+    self.assertEqual([e['event'] for e in sim.events if e['event'] == 'unsignalled'], ['unsignalled'])
+
+  def test_held_signal_is_not_chimed(self):
+    # the driver signals before the prompt falls due and holds it to turn-in (the ladder's 874 s right on track 14-15): no
+    # chime, on from the tick it falls due, signalled
+    sim = Sim(curb_right(s=200.), anchor_before=2.)
+    sim.blinkers = (False, True)
+    sim.until(lambda g: sim.d <= D_TI - 1.)
+    sim.blinkers = (False, False)
+    g = sim.until(lambda g: g.phase in ('done', 'missed'))
+    self.assertEqual(g.phase, 'done')
+    self.assertEqual(sim.raised(SIGNAL_RIGHT), [])
+    self.assertNotIn('unsignalled', [e['event'] for e in sim.events])
+    shown = [(d, g.signal.state) for _, d, g in sim.log if g.signal is not None]
+    self.assertEqual({state for _, state in shown}, {'on'})
+    self.assertGreaterEqual(shown[0][0] - D_TI, 30.5 + 2. * 6. - 1.)  # up from where the prompt falls due
+
+  def test_brief_gap_in_a_held_signal_is_not_chimed(self):
+    # the ladder's 874 s right on track 14-15 (r4): signalled before the prompt, the stalk off for 0.55 s 36 m before
+    # turn-in, then on through it. The state follows the stalk; no chime
+    sim = Sim(curb_right(s=200.), v=10., anchor_before=2.)
+    sim.blinkers = (False, True)
+    sim.until(lambda g: sim.d - D_TI <= 36.)
+    sim.blinkers = (False, False)
+    sim.tick(int(0.55 / DT))
+    sim.blinkers = (False, True)
+    sim.until(lambda g: sim.d <= D_TI - 1.)
+    sim.blinkers = (False, False)
+    g = sim.until(lambda g: g.phase in ('done', 'missed'))
+    self.assertEqual(g.phase, 'done')
+    self.assertEqual(sim.raised(SIGNAL_RIGHT), [])
+    self.assertEqual(states_of(sim), ['on', 'wanted', 'on'])
+    self.assertNotIn('unsignalled', [e['event'] for e in sim.events])
+
+  def test_blinker_at_due_then_off_resumes_the_prompt(self):
+    # R3b: a blinker on as the prompt falls due (a lane change's tail) that goes off before turn-in: the due chime is
+    # skipped, and the prompt chimes once it has stayed off SIGNAL_OFF_S, then repeats; turn-in unsignalled is late
+    for off_after in (0.05, 1., 2.):
+      with self.subTest(off_after=off_after):
+        sim = Sim(curb_right(s=300.), v=8., anchor_before=2.)
+        sim.blinkers = (False, True)
+        g = sim.until(lambda g: g.signal is not None)
+        self.assertEqual(g.signal.state, 'on')
+        sim.tick(max(int(off_after / DT), 1))
+        sim.blinkers = (False, False)
+        off = sim.now
+        g = sim.until(lambda g: g.phase in ('done', 'missed'))
+        self.assertEqual(g.phase, 'done')
+        raised = sim.raised(SIGNAL_RIGHT)
+        self.assertAlmostEqual(raised[0] - off, SIGNAL_OFF_S, delta=DT + 1e-6)
+        self.assertTrue(2 <= len(raised) <= 4)
+        self.assertEqual(states_of(sim), ['on', 'wanted', 'late'])
+        self.assertIn('unsignalled', [e['event'] for e in sim.events])
+
+  def test_keep_stays_signalled_once_on(self):
+    # the ladder's keep onto La Jolla Village Drive (r4 OSM): the driver signalled 2.1 s, and the blinker went off 38 m before
+    # turn-in as the car moved over. A keep is a lane change: once on since the prompt it stays 'on', no chime comes back and
+    # nothing is logged unsignalled (it chimed 0.53 s before turn-in and logged unsignalled). A turn's must still be on at
+    # turn-in (test_blinker_at_due_then_off_resumes_the_prompt)
+    keep = maneuver('keep', 'right', s=700., theta=30., R=200., action='off ramp', road='Exit 12')
+    sim = Sim(route(keep), v=20., v_set=20., lines='twoCurb')
+    g = sim.until(lambda g: g.signal is not None)
+    self.assertEqual(g.signal.state, 'wanted')
+    sim.tick(int(1. / DT))
+    sim.blinkers = (False, True)
+    sim.tick(int(2.1 / DT))
+    sim.blinkers = (False, False)
+    off = sim.now
+    g = sim.until(ended)
+    self.assertEqual(g.phase, 'done')
+    self.assertEqual([t for t in sim.raised("Signal right: Exit 12") if t > off], [])
+    self.assertEqual(states_of(sim), ['wanted', 'on'])
+    self.assertNotIn('unsignalled', [e['event'] for e in sim.events])
+    # review5 F1: only a blinker put on after the prompt and held KEEP_SIGNAL_S latches it. A lane change's tail already on
+    # as the prompt falls due, or a blink shorter than KEEP_SIGNAL_S, goes off like a turn's: the prompt comes back
+    # SIGNAL_OFF_S later, and unsignalled at turn-in the keep is late
+    for case in ('tail on at due', 'short blink'):
+      with self.subTest(case=case):
+        sim = Sim(route(keep), v=20., v_set=20., lines='twoCurb')
+        if case == 'tail on at due':
+          sim.blinkers = (False, True)
+          sim.until(lambda g: g.signal is not None)
+          sim.tick(int(0.55 / DT))
+        else:
+          sim.until(lambda g: g.signal is not None)
+          sim.tick(int(1. / DT))
+          sim.blinkers = (False, True)
+          sim.tick(int((KEEP_SIGNAL_S - 0.5) / DT))
+        sim.blinkers = (False, False)
+        off = sim.now
+        g = sim.until(ended)
+        self.assertEqual(g.phase, 'done')
+        raised = [t for t in sim.raised("Signal right: Exit 12") if t > off]
+        self.assertTrue(raised)
+        if case == 'tail on at due':  # no due chime: SIGNAL_OFF_S after the off
+          self.assertAlmostEqual(raised[0] - off, SIGNAL_OFF_S, delta=DT + 1e-6)
+        else:  # the due chime played: the next one waits for its 3 s gap too
+          self.assertGreaterEqual(raised[0] - off, SIGNAL_OFF_S - 1e-6)
+        self.assertEqual(states_of(sim)[-2:], ['wanted', 'late'])
+        self.assertIn('unsignalled', [e['event'] for e in sim.events])
+
+  def test_hazards_are_no_signal(self):
+    sim = Sim(curb_right(s=200.), anchor_before=2.)
+    sim.blinkers = (True, True)
+    g = sim.until(lambda g: g.phase in ('done', 'missed'))
+    self.assertEqual(g.phase, 'done')
+    self.assertGreaterEqual(len(sim.raised(SIGNAL_RIGHT)), 2)
+    self.assertEqual(states_of(sim), ['wanted', 'late'])
+
+  def test_no_signal_off_route_or_without_a_position(self):
+    # R6: the approach stops (no chimes) off the route and without a position; next.signal said 'wanted' all the while
+    for case in ('off route', 'no position'):
+      with self.subTest(case=case):
+        sim = Sim(curb_right(s=200.), anchor_before=2.)
+        sim.until(lambda g: g.signal is not None)
+        sim.tick(20)
+        sim.follow_cap, sim.v, sim.a = False, 0., 0.  # parked: the turn is not reached meanwhile
+        if case == 'off route':
+          sim.off_route = 'lateral'
+        else:
+          sim.s_std = math.inf
+        start = sim.now
+        g = sim.tick(int(20. / DT))
+        self.assertIsNone(g.signal)
+        self.assertEqual([t for t in sim.raised(SIGNAL_RIGHT) if t > start], [])
+        sim.off_route, sim.s_std = None, 1.  # back: the prompt is up again, where it was
+        g = sim.tick()
+        self.assertEqual((g.signal.text, g.signal.state), (SIGNAL_RIGHT, 'wanted'))
+
+  def test_signal_stays_through_a_committed_turn(self):
+    # committed, the turn runs on yaw whatever the position says, and its prompt still plays (_committed)
+    sim = Sim(curb_right(s=200.), anchor_before=2.)
+    sim.until(lambda g: g.phase == 'committed')
+    sim.s_std = math.inf
+    g = sim.tick()
+    self.assertEqual(g.phase, 'committed')
+    self.assertEqual(g.signal.text, SIGNAL_RIGHT)
+
+  def test_no_repeats_at_standstill(self):
+    # stopped 60 s at a red inside the prompt zone, never signalling: 19 chimes before. None while stopped; moving off, the
+    # prompt goes on, 4 chimes at most, the last close to turn-in
+    sim = Sim(curb_right(s=200.), anchor_before=2.)
+    sim.until(lambda g: any(a.text1 == SIGNAL_RIGHT for a in g.alerts))
+    self.assertGreater(sim.d - D_TI, 30.)
+    sim.follow_cap, sim.v, sim.a = False, 0., 0.
+    start = sim.now
+    sim.tick(int(60. / DT))
+    self.assertEqual([t for t in sim.raised(SIGNAL_RIGHT) if t >= start], [])
+    self.assertEqual(sim.g.phase, 'armed')
+    self.assertEqual(sim.g.signal.state, 'wanted')  # still up, silently
+    moved = sim.now
+    sim.follow_cap = True  # green
+    g = sim.until(lambda g: g.phase in ('done', 'missed'))
+    self.assertEqual(g.phase, 'done')
+    raised = sim.raised(SIGNAL_RIGHT)
+    self.assertLessEqual(len(raised), 4)
+    self.assertGreaterEqual(len([t for t in raised if t >= moved]), 1)
+    self.assertTrue(all(b - a >= 3. - 1e-6 for a, b in itertools.pairwise(raised)))
+    t_last = raised[-1]
+    d_last = next(d for t, d, _ in sim.log if t == t_last)
+    self.assertGreater(d_last, D_TI)
+    self.assertLessEqual((d_last - D_TI) / max(sim_speed(sim, t_last), 1.), 3. + DT)
+    self.assertIn('unsignalled', [e['event'] for e in sim.events])
+
+  def test_repeats_while_braking_for_a_red(self):
+    # R7: at 20 mph the model asks to stop from 60 m and the car brakes at 1.5 m/s^2 to a stop line 4 m before the vertex,
+    # inside turn-in, then waits 30 s. Repeats waited on the planned stop's verdict, so the due chime, 38 s before the turn,
+    # was the only one. Gated on standstill they land while the car slows, the last within 3 s of turn-in
+    sim = Sim(curb_right(s=300.), v=8.94, v_set=8.94, anchor_before=2.)
+    sim.until(lambda g: sim.d <= 60.)
+    sim.follow_cap, sim.should_stop = False, True
+    braking = sim.now
+    while sim.v > 0.:
+      left = sim.d - 4.
+      sim.v = min(sim.v, (2. * 1.5 * max(left, 0.)) ** 0.5) if left > 0.05 else 0.
+      sim.tick()
+    stopped = sim.now
+    sim.tick(int(30. / DT))
+    sim.should_stop, sim.follow_cap = False, True
+    g = sim.until(lambda g: g.phase in ('done', 'missed'), limit_s=60.)
+    self.assertEqual(g.phase, 'done')
+    raised = sim.raised(SIGNAL_RIGHT)
+    self.assertLessEqual(len(raised), 4)
+    while_braking = [t for t in raised if braking <= t < stopped]
+    self.assertGreaterEqual(len(while_braking), 1)
+    t_last = raised[-1]
+    d_last = next(d for t, d, _ in sim.log if t == t_last)
+    self.assertGreater(d_last, D_TI)
+    self.assertLessEqual((d_last - D_TI) / max(sim_speed(sim, t_last), 1.), 3. + DT)
+    self.assertEqual([t for t in raised if t >= stopped], [])  # never at standstill, and past turn-in when it moves off
+
+  def test_crawl_is_capped(self):
+    # a 5 mph crawl through the prompt zone chimed 5 times (6 on a wide corner): 4 at most, the last within 3 s of turn-in
+    for R in (12., 25.):
+      with self.subTest(R=R):
+        sim = Sim(route(maneuver('turn', 'right', s=150., R=R)), v=5. * MPH, anchor_before=2.)
+        sim.until(lambda g: g.phase in ('done', 'missed'), limit_s=300.)
+        raised = sim.raised(SIGNAL_RIGHT)
+        self.assertEqual(len(raised), 4)
+        self.assertEqual([round(t - raised[0], 2) for t in raised[:3]], [0., 3.1, 6.2])
+        d_last = next(d for t, d, _ in sim.log if t == raised[-1])
+        self.assertLessEqual((d_last - D_TI) / max(sim_speed(sim, raised[-1]), 1.), 3. + DT)
+
+  def test_normal_approach_unchanged(self):
+    # from 10 to 45 mph the prompt chimes as before: at the prompt distance, then every 3.1 s (CHIME_GAP_S on the tick
+    # grid) until turn-in, 3 times (4 at 10 mph into a tight corner)
+    for R, mph, n in ((8., 10., 4), (12., 10., 3), (12., 15., 3), (8., 20., 3), (12., 25., 3), (25., 35., 3), (8., 45., 3)):
+      with self.subTest(R=R, mph=mph):
+        sim = Sim(route(maneuver('turn', 'right', s=500., R=R)), v=mph * MPH, anchor_before=2.)
+        sim.until(lambda g: g.phase in ('done', 'missed'), limit_s=300.)
+        raised = sim.raised(SIGNAL_RIGHT)
+        self.assertEqual([round(t - raised[0], 2) for t in raised], [0., 3.1, 6.2, 9.3][:n])
+        d_first = next(d for t, d, _ in sim.log if t == raised[0])
+        self.assertGreaterEqual(d_first - D_TI, 30.5 + 2. * sim_speed(sim, raised[0]))
 
 
 def sim_speed(sim: Sim, t: float) -> float:

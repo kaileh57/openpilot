@@ -14,6 +14,7 @@ import threading
 import time
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -325,7 +326,7 @@ class TestRoutes(NavdCase):
   def test_offroad_acknowledgement(self):
     h = self.harness()
     h.tick()
-    self.assertEqual(h.status['route'], {'id': None, 'state': 'idle', 'reason': None})
+    self.assertEqual(h.status['route'], {'id': None, 'state': 'idle', 'reason': None, 'running': None, 'waiting': None, 'turns': 'driver'})
     h.send(load(DEMO_OSM))
     route = h.status['route']
     self.assertEqual((route['id'], route['state'], route['provider'], route['executable']),
@@ -446,6 +447,7 @@ class TestRoutes(NavdCase):
         h = self.harness()
         doc = load(DEMO_OSM)
         doc['created_ms'] = now_ms + offset_h * 3_600_000
+        doc['id'] = f'expiry{offset_h:+d}h'  # an expired route stays refused for the manager session: each case its own id
         h.send(doc)
         received = h.t
         h.tick(dt=1799. - (h.t - received))
@@ -1104,6 +1106,448 @@ class TestQuickCancel(NavdCase):
     h.navd.job.result()
     h.tick()
     self.assertEqual(h.navd.link.current_id, 'next')  # the replacement, then the cancel it does not match
+
+
+
+class TestEndedRoutes(NavdCase):
+  """APP_FINDINGS route-ended-resent-on-reconnect: a route the car ended is refused as abandoned when the phone resends it,
+  as it does on a reconnect, for the rest of the manager session (a navd restart included)."""
+
+  def test_resent_after_a_cancel(self):
+    h = self.harness()
+    h.send(route_doc('trip-A'))
+    h.drive(2.)
+    h.send({'v': 1, 'cancel': True, 'id': 'trip-A'})
+    self.assertEqual((h.status['route']['state'], h.status['route']['running'], h.status['abandoned']), ('ended', None, ['trip-A']))
+    h.drive(1.)
+    for navd in ('running', 'restarted'):
+      with self.subTest(navd=navd):
+        if navd == 'restarted':
+          h = self.harness()
+          h.drive(1.)
+        h.send(route_doc('trip-A'))  # the phone reconnects and resends its trip
+        route = h.status['route']
+        self.assertEqual((route['id'], route['state'], route['reason'], route['running']), ('trip-A', 'rejected', 'abandoned', None))
+        self.assertIsNone(h.navd.link.route)
+        self.assertIsNone(h.params.get(ROUTE_KEY))  # nothing left in the param for a restarted navd to drive
+        self.assertIn(('tpNavSkip', 'Route rejected: abandoned'), h.alerts())
+
+
+class TestRunningThroughARefusal(NavdCase):
+  """APP_FINDINGS parent-hidden-in-reject-window: for REJECT_SHOW_S after the car refuses a document from another sender,
+  route.id names that document, and route.running the route the car keeps driving, whose id the phone's next document
+  names as parent."""
+
+  def test_parent_from_running(self):
+    h = self.harness()
+    h.send(route_doc('trip-1'))
+    h.drive(2.)
+    h.send(route_doc('trip-9', parent='someone-else'))
+    route = h.status['route']
+    self.assertEqual((route['id'], route['state'], route['reason'], route['running']), ('trip-9', 'rejected', 'notParent', 'trip-1'))
+    self.assertEqual(h.navd.link.current_id, 'trip-1')
+    h.drive(1.)
+    h.send(route_doc('trip-2', parent=h.status['route']['running']))  # inside the window
+    route = h.status['route']
+    self.assertEqual((h.navd.link.current_id, route['id'], route['state'], route['running']), ('trip-2', 'trip-2', 'active', 'trip-2'))
+
+
+class FakeSubMaster:
+  """The two services car_section reads, as SimpleNamespace readers."""
+
+  def __init__(self, seen: bool = True, **car) -> None:
+    self.seen = {'carState': seen, 'selfdriveState': seen}
+    blinkers = {'leftBlinker': False, 'rightBlinker': False, 'leftBlindspot': False, 'rightBlindspot': False}
+    self.msgs = {'carState': SimpleNamespace(**{**blinkers, **car}),
+                 'selfdriveState': SimpleNamespace(state='enabled', enabled=True, engageable=True)}
+
+  def __getitem__(self, service: str):
+    return self.msgs[service]
+
+
+class TestCarSection(unittest.TestCase):
+  """status.car (navd.car_section): what the phone shows of the car's blinkers, blind spots, engagement and lane timer."""
+
+  def test_fields(self):
+    self.assertEqual(navd_module.car_section(FakeSubMaster(), 0),
+                     {'pilot': 'Engaged', 'blinker': None, 'blindSpot': None, 'laneTimer': 0})
+    self.assertEqual(navd_module.car_section(FakeSubMaster(leftBlinker=True, rightBlindspot=True), -1),
+                     {'pilot': 'Engaged', 'blinker': 'Left', 'blindSpot': 'Right', 'laneTimer': -1})
+    self.assertEqual(navd_module.car_section(FakeSubMaster(rightBlinker=True, leftBlindspot=True), 3),
+                     {'pilot': 'Engaged', 'blinker': 'Right', 'blindSpot': 'Left', 'laneTimer': 3})
+
+  def test_lane_timer_and_pilot(self):
+    for value in (None, '1', 1.5):  # AutoLaneChangeTimer unread, or not an int
+      with self.subTest(value=value):
+        self.assertEqual(navd_module.car_section(FakeSubMaster(), value)['laneTimer'], 0)
+    sm = FakeSubMaster()
+    for sd, pilot in (({'state': 'overriding', 'enabled': True, 'engageable': True}, 'Overriding'),
+                      ({'state': 'enabled', 'enabled': True, 'engageable': True}, 'Engaged'),
+                      ({'state': 'disabled', 'enabled': False, 'engageable': True}, 'Ready'),
+                      ({'state': 'disabled', 'enabled': False, 'engageable': False}, 'Off')):
+      sm.msgs['selfdriveState'] = SimpleNamespace(**sd)
+      self.assertEqual(navd_module.car_section(sm, 0)['pilot'], pilot)
+
+  def test_nothing_before_both_services(self):
+    self.assertIsNone(navd_module.car_section(FakeSubMaster(seen=False), 0))
+    sm = FakeSubMaster()
+    sm.seen['selfdriveState'] = False
+    self.assertIsNone(navd_module.car_section(sm, 0))
+
+
+NNLC = 'NeuralNetworkLateralControl'
+
+
+def prius_seen(params: Params):
+  """card's start for a 2016 Prius (TSS-P, SmartDSU): sunnypilot's interface setup reads NNLC, as card.py does before it
+  writes CarParams. Returns the CarInterface; CarParams and CarParamsPersistent are written as card writes them."""
+  from opendbc.car.car_helpers import interfaces
+  from opendbc.car.toyota.values import CAR
+  from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
+  car_interface = interfaces[CAR.TOYOTA_PRIUS]
+  CP = car_interface.get_non_essential_params(CAR.TOYOTA_PRIUS)
+  CI = car_interface(CP, car_interface.get_non_essential_params_sp(CP, CAR.TOYOTA_PRIUS))
+  sunnypilot_interfaces.setup_interfaces(CI, params)
+  cp_bytes = CI.CP.to_bytes()
+  params.put('CarParams', cp_bytes, block=True)
+  params.put('CarParamsPersistent', cp_bytes, block=True)
+  return CI
+
+
+UI_STATE = Path(__file__).resolve().parents[3] / 'selfdrive/ui/sunnypilot/ui_state.py'
+
+
+def enforce_constraints():
+  """sunnypilot's UIStateSP._enforce_constraints, compiled from ui_state.py's own source without importing the module:
+  ui_state imports the UI application (gui_app), and that opens a raylib window wherever SCALE is unset (review3 M3). The
+  method runs as written, with the two names it reads from its module (car, has_bsm); one it gained since fails loudly."""
+  import ast
+  from opendbc.car.structs import car
+  from opendbc.sunnypilot.car.interfaces import has_bsm
+  tree = ast.parse(UI_STATE.read_text(), str(UI_STATE))
+  cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'UIStateSP')
+  method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == '_enforce_constraints')
+  scope = {'car': car, 'has_bsm': has_bsm}
+  exec(compile(ast.Module(body=[method], type_ignores=[]), str(UI_STATE), 'exec'), scope)
+  return scope['_enforce_constraints']
+
+
+def mock_car_params() -> bytes:
+  """CarParams as card writes them when it recognises no car: opendbc's mock interface (dashcam mode)."""
+  from opendbc.car.car_helpers import interfaces
+  from opendbc.car.mock.values import CAR as MOCK
+  return interfaces[MOCK.MOCK].get_non_essential_params(MOCK.MOCK).to_bytes()
+
+
+def empty_car_params() -> bytes:
+  from opendbc.car.structs import car
+  return car.CarParams.new_message().to_bytes()
+
+
+def ui_constraints(params: Params) -> None:
+  """sunnypilot's UI gating (ui_state.UIStateSP._enforce_constraints) as its params thread runs it, 5 times a second on the
+  device: on the CarParamsPersistent it reads, or with none (no car seen yet)."""
+  from opendbc.car.structs import car
+  raw = params.get('CarParamsPersistent')
+  CP = None if raw is None else messaging.log_from_bytes(raw, car.CarParams)
+  enforce_constraints()(SimpleNamespace(params=params, CP=CP, CP_SP=None, has_longitudinal_control=False, has_icbm=False))
+
+
+NO_WINDOW_CHECK = """
+import sys
+from openpilot.common.params import Params
+from openpilot.common.prefix import OpenpilotPrefix
+from openpilot.turnpilot.nav.tests.test_navd import ui_constraints
+with OpenpilotPrefix():
+  ui_constraints(Params())
+print(sorted(m for m in sys.modules if m == 'openpilot.system.ui.lib.application' or m.split('.')[0] in ('pyray', 'raylib')))
+"""
+
+
+class TestUiConstraints(unittest.TestCase):
+  def test_opens_no_window(self):
+    """review3 M3: running sunnypilot's UI gating imports no UI application, so a run without SCALE opens no window. The
+    check runs in a child with SCALE=1, so that it opens none either."""
+    out = subprocess.run([sys.executable, '-c', NO_WINDOW_CHECK], cwd=REPO, env={**os.environ, 'SCALE': '1'},
+                         capture_output=True, text=True, timeout=120)
+    self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+    self.assertEqual(out.stdout.strip().splitlines()[-1], '[]')
+
+  def test_same_gating_as_the_ui(self):
+    """The compiled method is ui_state's: the NNLC key goes with no car seen, and against an angle-steered car."""
+    params = SimpleNamespace(removed=[], get_bool=lambda key: False, remove=lambda key: params.removed.append(key),
+                             put_bool=lambda *a, **kw: None)
+    enforce_constraints()(SimpleNamespace(params=params, CP=None, CP_SP=None, has_longitudinal_control=False, has_icbm=False))
+    self.assertIn(NNLC, params.removed)
+
+
+def blinkers(left: bool, right: bool):
+  msg = messaging.new_message('carState', valid=True)
+  msg.carState.leftBlinker, msg.carState.rightBlinker = left, right
+  return msg.as_reader()
+
+
+class TestParkedBlinker(NavdCase):
+  def test_blinker_reaches_status_parked_without_a_route(self):
+    # R4: ignition on, parked, no route: the owner checks the stalk's read (0x614) from the app. car.blinker reaches status
+    # within about 1 s of each change (status.car is null offroad: carState comes with the ignition)
+    h = self.harness()
+    h.speed = 0.
+    h.drive(2.)
+    self.assertEqual((h.status['route']['id'], h.status['route']['state']), (None, 'idle'))
+    for left, right, shown in ((True, False, 'Left'), (False, False, None), (False, True, 'Right'), (False, False, None)):
+      with self.subTest(shown=shown):
+        h.extra = [blinkers(left, right)]
+        h.tick(round(1.05 / h.navd.period))
+        self.assertEqual(h.status['car']['blinker'], shown)
+
+
+class TestVehicle(NavdCase):
+  """status.vehicle: the last car the comma saw (CarParamsPersistent), with the 2 Hz param poll, parked or not."""
+
+  def poll(self, h: Harness) -> None:
+    h.navd.next_poll = -math.inf
+    h.tick()
+
+  def test_vehicle_from_car_params_persistent(self):
+    params = Params()
+    params.remove('CarParamsPersistent')
+    h = self.harness()
+    h.tick()
+    self.assertIsNone(h.status['vehicle'])  # no car seen yet
+    prius_seen(params)
+    self.poll(h)
+    self.assertEqual(h.status['vehicle'], {'fingerprint': 'TOYOTA_PRIUS', 'brand': 'toyota', 'name': 'Toyota Prius 2016'})
+    h.drive(1.)
+    h.started = False
+    h.tick(2)
+    self.assertEqual(h.status['vehicle']['fingerprint'], 'TOYOTA_PRIUS')  # offroad too: the last car seen
+    h2 = self.harness()  # a restart reads it at once
+    h2.tick()
+    self.assertEqual(h2.status['vehicle']['name'], 'Toyota Prius 2016')
+
+  def test_read_once_per_change(self):
+    params = Params()
+    prius_seen(params)
+    calls = []
+    real = navd_module.vehicle_section
+    with patch.object(navd_module, 'vehicle_section', lambda raw, *last: calls.append(raw) or real(raw, *last)):
+      h = self.harness()
+      for _ in range(10):
+        self.poll(h)
+      self.assertEqual(len(calls), 1)
+      from opendbc.car.structs import car
+      CP = messaging.log_from_bytes(params.get('CarParamsPersistent'), car.CarParams).as_builder()
+      CP.carFingerprint = 'CHEVROLET_VOLT'  # opendbc lists no car_docs for it: the name is the fingerprint
+      CP.brand = 'gm'
+      params.put('CarParamsPersistent', CP.to_bytes(), block=True)
+      self.poll(h)
+      self.assertEqual(len(calls), 2)
+      self.assertEqual(h.status['vehicle'], {'fingerprint': 'CHEVROLET_VOLT', 'brand': 'gm', 'name': 'CHEVROLET_VOLT'})
+
+  def test_unreadable_is_none(self):
+    self.assertIsNone(navd_module.vehicle_section(b'not a CarParams'))
+    self.assertIsNone(navd_module.vehicle_section(None))
+
+  def test_an_unrecognised_car_is_not_a_car(self):
+    """review3 L7: card writes CarParamsPersistent for a car it does not recognise too (a bench, or a car openpilot does not
+    support): opendbc's mock interface, fingerprint MOCK, brand mock, dashcamOnly. An empty CarParams names no car either.
+    Neither is a car the comma saw: status.vehicle keeps the last real car, or null before any."""
+    params = Params()
+    params.put('CarParamsPersistent', mock_car_params(), block=True)
+    h = self.harness()
+    h.tick()
+    self.assertIsNone(h.status['vehicle'])
+    prius_seen(params)
+    self.poll(h)
+    prius = h.status['vehicle']
+    self.assertEqual(prius['fingerprint'], 'TOYOTA_PRIUS')
+    for name, raw in (('mock', mock_car_params()), ('empty', empty_car_params())):
+      with self.subTest(name=name):
+        params.put('CarParamsPersistent', raw, block=True)
+        self.poll(h)
+        self.assertEqual(h.status['vehicle'], prius)
+    h2 = self.harness()  # a restart on the empty CarParams: no car to name
+    h2.tick()
+    self.assertIsNone(h2.status['vehicle'])
+
+  def test_not_a_car_rows(self):
+    from opendbc.car.structs import car
+    prius = {'fingerprint': 'TOYOTA_PRIUS', 'brand': 'toyota', 'name': 'Toyota Prius 2016'}
+    dashcam = car.CarParams.new_message(carFingerprint='TOYOTA_PRIUS', brand='toyota', dashcamOnly=True).to_bytes()
+    for name, raw, last, expected in (('mock, none before', mock_car_params(), None, None),
+                                      ('mock after the Prius', mock_car_params(), prius, prius),
+                                      ('empty after the Prius', empty_car_params(), prius, prius),
+                                      ('fingerprint MOCK alone', car.CarParams.new_message(carFingerprint='MOCK').to_bytes(), prius, prius),
+                                      ('brand mock alone', car.CarParams.new_message(carFingerprint='X', brand='mock').to_bytes(), None,
+                                       None),
+                                      ('a real platform in dashcam mode is a car', dashcam, None, prius),
+                                      ('unreadable', b'not a CarParams', prius, None),
+                                      ('none', None, prius, None)):
+      with self.subTest(name=name):
+        self.assertEqual(navd_module.vehicle_section(raw, prius if last else None), expected)
+
+
+NNLC_MIGRATED = 'TurnPilotNnlcMigrated'
+
+
+def nnlc_of(params: Params) -> tuple:
+  return params.get(NNLC), params.get(NNLC_MIGRATED)
+
+
+class TestNnlc(NavdCase):
+  """NNLC on for the Prius (comma four has no toggle). The default is "1", but sunnypilot's UI removes the key while no car
+  has been seen, and card reads it before it writes CarParams: navd turns it on where the key is unset once a car sunnypilot
+  allows NNLC on has been seen, at start and after every drive. Once per install (TurnPilotNnlcMigrated, set only once such
+  a car has been seen), it turns it on over a stored "0" too: sunnypilot's old default, and every v2 build before this one
+  wrote it for the Prius. A "0" after that is the owner's, and stands."""
+
+  def test_fresh_device_ends_with_nnlc_on_after_the_prius_is_seen(self):
+    params = Params()
+    for key in (NNLC, 'LateralJerkTorqueController', 'NavigationEnabled'):  # manager_init: unset keys get their default
+      params.put(key, params.get_default_value(key), block=True)
+    self.assertTrue(params.get_bool(NNLC))
+    ui_constraints(params)
+    self.assertIsNone(params.get(NNLC))  # no car seen: the UI removes it
+    h = self.harness()  # navd starts: no car to go on, so nothing is migrated yet
+    ui_constraints(params)
+    self.assertEqual(nnlc_of(params), (None, None))
+    # the first drive: card sees the Prius, reads NNLC unset (off for this drive) and writes CarParams
+    CI = prius_seen(params)
+    self.assertEqual((CI.CP_SP.neuralNetworkLateralControl.model.name, CI.CP_SP.neuralNetworkLateralControl.fuzzyFingerprint),
+                     ('TOYOTA_PRIUS', False))
+    h.drive(5.)
+    ui_constraints(params)
+    self.assertFalse(params.get_bool(NNLC))
+    h.started = False
+    h.tick(2)  # the drive ends
+    ui_constraints(params)
+    self.assertEqual(nnlc_of(params), (True, True))
+    # the next drive steers with NNLC, on the Prius's own model
+    CI = prius_seen(params)
+    self.assertTrue(params.get_bool(NNLC))
+    self.assertEqual(CI.CP.lateralTuning.which(), 'torque')
+    from openpilot.sunnypilot.selfdrive.car.interfaces import _initialize_neural_network_lateral_control
+    self.assertTrue(_initialize_neural_network_lateral_control(CI.CP, CI.CP_SP, params))
+    h.drive(5.)
+    h.started = False
+    h.tick(2)
+    ui_constraints(params)
+    self.assertTrue(params.get_bool(NNLC))
+
+  def test_ignition_cycle_without_moving_turns_it_on(self):
+    # INSTALL.md: switch the car on once and off before the first drive. The car never moves: card still sees the Prius at
+    # its start, and navd turns NNLC on as the car goes offroad, so the first drive steers with it
+    params = Params()
+    params.remove(NNLC)  # the UI removed it: no car seen yet
+    h = self.harness()
+    h.speed = 0.
+    h.started = True
+    h.tick(2)
+    prius_seen(params)  # card's start
+    h.tick(round(3. / h.navd.period))
+    self.assertEqual(nnlc_of(params), (None, None))
+    h.started = False
+    h.tick(2)
+    self.assertEqual(nnlc_of(params), (True, True))
+    self.assertEqual(h.navd.odometer, 0.)
+
+  def test_upgraded_device_turns_a_stored_off_on_once(self):
+    # R5: a device that ran an earlier v2 build has TurnPilotNavMigrated, and the manager wrote NNLC's old default "0" once
+    # the Prius was seen. This build turns it on once, at navd's start; the owner's "0" after that stands
+    params = Params()
+    prius_seen(params)
+    params.put_bool(NNLC, False, block=True)
+    params.put_bool(MIGRATED_KEY, True, block=True)
+    params.remove(NNLC_MIGRATED)
+    self.harness()
+    self.assertEqual(nnlc_of(params), (True, True))
+    ui_constraints(params)
+    self.assertTrue(params.get_bool(NNLC))
+    params.put_bool(NNLC, False, block=True)  # the owner turns it off afterwards (sunnylink or the app)
+    h = self.harness()
+    h.drive(1.)
+    h.started = False
+    h.tick(2)
+    self.assertEqual(nnlc_of(params), (False, True))
+    # a fresh install's migration does it too (a sunnypilot install, where the default was "0")
+    params.remove(MIGRATED_KEY)
+    params.remove(NNLC_MIGRATED)
+    self.harness()
+    self.assertEqual(nnlc_of(params), (True, True))
+    self.assertTrue(params.get_bool(MIGRATED_KEY))
+
+  def test_stored_off_waits_for_a_car(self):
+    # a "0" with no car seen yet is not migrated: TurnPilotNnlcMigrated waits for a car NNLC can run on
+    params = Params()
+    params.put_bool(NNLC, False, block=True)
+    params.remove(NNLC_MIGRATED)
+    h = self.harness()
+    h.drive(1.)
+    h.started = False
+    h.tick(2)
+    self.assertEqual(nnlc_of(params), (False, None))
+    prius_seen(params)
+    h.drive(1.)
+    h.started = False
+    h.tick(2)
+    self.assertEqual(nnlc_of(params), (True, True))
+
+  def test_never_against_another_torque_controller(self):
+    # sunnypilot clears both when NNLC and EnforceTorqueControl or LateralJerkTorqueController are on together
+    for other in ('EnforceTorqueControl', 'LateralJerkTorqueController'):
+      with self.subTest(other=other):
+        params = Params()
+        prius_seen(params)
+        params.put_bool(NNLC, False, block=True)
+        params.put_bool(other, True, block=True)
+        params.remove(NNLC_MIGRATED)
+        h = self.harness()
+        self.assertEqual((*nnlc_of(params), params.get_bool(other)), (False, None, True))
+        params.remove(NNLC)
+        h.drive(1.)
+        h.started = False
+        h.tick(2)
+        ui_constraints(params)
+        self.assertEqual((*nnlc_of(params), params.get_bool(other)), (None, None, True))
+        params.remove(other)
+
+  def test_not_for_an_unrecognised_car(self):
+    """review3 L7: card's CarParams for a car it does not recognise (opendbc's mock interface) or an empty one steer by torque
+    by default, but name no car NNLC runs on: NNLC stays as stored, and TurnPilotNnlcMigrated waits for a real car."""
+    params = Params()
+    for name, raw in (('mock', mock_car_params()), ('empty', empty_car_params())):
+      params.put('CarParamsPersistent', raw, block=True)
+      self.assertFalse(navd_module.nnlc_allowed(params))
+      for stored in (None, False):
+        with self.subTest(name=name, stored=stored):
+          params.remove(NNLC) if stored is None else params.put_bool(NNLC, stored, block=True)
+          params.remove(NNLC_MIGRATED)
+          h = self.harness()
+          h.drive(1.)
+          h.started = False
+          h.tick(2)
+          self.assertEqual(nnlc_of(params), (stored, None))
+    prius_seen(params)
+    self.assertTrue(navd_module.nnlc_allowed(params))
+
+  def test_not_for_a_car_that_steers_by_angle(self):
+    params = Params()
+    prius_seen(params)
+    raw = params.get('CarParamsPersistent')
+    from opendbc.car.structs import car
+    CP = messaging.log_from_bytes(raw, car.CarParams).as_builder()
+    CP.steerControlType = car.CarParams.SteerControlType.angle
+    params.put('CarParamsPersistent', CP.to_bytes(), block=True)
+    for stored in (None, False):
+      with self.subTest(stored=stored):
+        params.remove(NNLC) if stored is None else params.put_bool(NNLC, stored, block=True)
+        params.remove(NNLC_MIGRATED)
+        h = self.harness()
+        h.drive(1.)
+        h.started = False
+        h.tick(2)
+        self.assertEqual(nnlc_of(params), (stored, None))
 
 
 if __name__ == "__main__":

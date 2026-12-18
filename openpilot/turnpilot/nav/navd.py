@@ -55,6 +55,7 @@ from typing import Protocol
 
 import openpilot.cereal.messaging as messaging
 from opendbc.car.structs import car
+from opendbc.car.values import PLATFORMS
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
@@ -79,10 +80,17 @@ FAULT_TICKS = 3  # consecutive failed ticks before the intent reports fault
 SELFDRIVE_FRESH_S = 1.  # selfdriveState this recent means selfdrived relays the alerts navd lists
 INPUT_STALE_S = 1.  # an executor input older than this (by recv_time) is not arriving
 START_WAIT_S = 15.  # a followed route still without an executor this long after it started says what it waits for
+MOCK_FINGERPRINT, MOCK_BRAND = 'MOCK', 'mock'  # opendbc's mock interface: card's CarParams for a car it does not recognise
 CLEAR_CONFIRM_S = 2.  # the desire helper reports a published clearSeq applied within this (2 Hz poll, async param write)
 CAR_PARAMS_WAIT_S = 2.  # onroad this long before CarParams is read: the manager clears the last drive's at the transition
 WIND_HOLD_S = 10.  # a turn that ended holds its executor (cap, over-rotation watch) at most this long, e.g. stopped past it
 MIGRATED_KEY = 'TurnPilotNavMigrated'
+NNLC_KEY = 'NeuralNetworkLateralControl'
+NNLC_MIGRATED_KEY = 'TurnPilotNnlcMigrated'  # navd's one-time NNLC flip over a stored "0" is done (nnlc_on)
+CAR_PARAMS_PERSISTENT_KEY = 'CarParamsPersistent'  # the last car card saw, across drives and boots: the key the UI gates on
+# sunnypilot turns NNLC off together with either of these when both are on (ui_state._enforce_constraints, card's
+# _cleanup_unsupported_params), so navd never turns NNLC on against them
+NNLC_EXCLUSIVE = ('EnforceTorqueControl', 'LateralJerkTorqueController')
 MODEL_STATUS_KEY = 'TurnPilotModelStatus'
 CAR_PARAMS_KEY = 'CarParams'
 RHD_KEY = 'IsRhdDetected'
@@ -149,6 +157,74 @@ def migrate(params) -> None:
     params.put_bool('NavigationEnabled', True, block=True)
     params.put_bool(MIGRATED_KEY, True, block=True)
     cloudlog.event('turnpilot.nav_migrated')
+
+
+def a_car(CP) -> bool:
+  """CarParams that name a car. card writes them for a car it does not recognise too (a bench, or a car openpilot does not
+  support): opendbc's mock interface, fingerprint MOCK and brand mock, in dashcam mode. Those, and an empty CarParams, name
+  no car the comma saw (review3 L7). A recognised platform in dashcam mode is a car."""
+  fingerprint = str(CP.carFingerprint)
+  return bool(fingerprint) and fingerprint != MOCK_FINGERPRINT and str(CP.brand) != MOCK_BRAND
+
+
+def nnlc_allowed(params) -> bool:
+  """The last car card saw (CarParamsPersistent, the key sunnypilot's UI gates on) is one sunnypilot runs NNLC on: a car
+  (a_car), steered by torque, with neither EnforceTorqueControl nor LateralJerkTorqueController on (sunnypilot turns NNLC off
+  with either, ui_state._enforce_constraints and card's _cleanup_unsupported_params)."""
+  raw = params.get(CAR_PARAMS_PERSISTENT_KEY)
+  if raw is None or any(params.get_bool(key) for key in NNLC_EXCLUSIVE):
+    return False
+  try:
+    CP = messaging.log_from_bytes(raw, car.CarParams)
+    steer, known = CP.steerControlType, a_car(CP)
+  except Exception:
+    cloudlog.exception('navd: CarParamsPersistent unreadable')
+    return False
+  return known and steer == car.CarParams.SteerControlType.torque
+
+
+def nnlc_on(params) -> bool:
+  """Neural-network lateral control on, its default (NAV_PLAN 2.3): the comma four has no NNLC toggle, and the Prius's
+  NNLC model matches TOYOTA_PRIUS exactly. sunnypilot's UI removes the key while no car has been seen or for a car that
+  does not steer by torque (ui_state._enforce_constraints), the manager writes the default back only at its next start,
+  and card reads the key once per drive, before it writes CarParams. So a fresh device drives the first time without
+  NNLC, and would stay without it until a reboot. navd calls this at its start and as every drive ends (a drive that
+  never moved included), and once a car NNLC can run on has been seen (nnlc_allowed) turns it on where the key is unset,
+  and once per install (TurnPilotNnlcMigrated) over a stored "0" too: sunnypilot's old default, which every v2 build before
+  this one wrote for the Prius. The flag is set only once such a car has been seen, so a "0" after it is the owner's and
+  stands. Returns whether it wrote NNLC."""
+  value, migrated = params.get(NNLC_KEY), params.get_bool(NNLC_MIGRATED_KEY)
+  if migrated and value is not None:
+    return False
+  if not nnlc_allowed(params):
+    return False
+  wrote = value is not True
+  if wrote:
+    params.put_bool(NNLC_KEY, True, block=True)
+  if not migrated:
+    params.put_bool(NNLC_MIGRATED_KEY, True, block=True)
+  cloudlog.event('turnpilot.nnlc_on', stored=value, migrated=not migrated)
+  return wrote
+
+
+def vehicle_section(raw: bytes | None, last: dict | None = None) -> dict | None:
+  """status.vehicle from CarParamsPersistent's bytes: the platform, its brand and a human name for it (the first car_docs
+  name opendbc lists for the platform, or the fingerprint where it lists none). None before any car has been seen. CarParams
+  that name no car (a_car: an unrecognised car, an empty CarParams) leave `last`, the last car seen, as it was."""
+  if raw is None:
+    return None
+  try:
+    CP = messaging.log_from_bytes(raw, car.CarParams)
+    fingerprint, brand, known = str(CP.carFingerprint), str(CP.brand), a_car(CP)
+  except Exception:
+    cloudlog.exception('navd: CarParamsPersistent unreadable')
+    return None
+  if not known:
+    cloudlog.event('turnpilot.vehicle_not_a_car', fingerprint=fingerprint, brand=brand, kept=last is not None)
+    return last
+  platform = PLATFORMS.get(fingerprint)
+  docs = platform.config.car_docs if platform is not None else []
+  return {'fingerprint': fingerprint, 'brand': brand, 'name': docs[0].name if docs and docs[0].name else fingerprint}
 
 
 def read_bytes(path: str) -> bytes | None:
@@ -238,7 +314,12 @@ class NavD:
                tracker_factory: TrackerFactory = Position, car: Car | None = None) -> None:
     self.sm, self.params = sm, params
     migrate(params)
+    nnlc_on(params)
     self.route_path = params.get_param_path(ROUTE_KEY)
+    # status.vehicle: CarParamsPersistent's bytes are read with the 2 Hz poll (one small file) and parsed when they change
+    self.vehicle_path = params.get_param_path(CAR_PARAMS_PERSISTENT_KEY)
+    self.vehicle_raw = read_bytes(self.vehicle_path)
+    self.vehicle = vehicle_section(self.vehicle_raw)
     self.link = Link(params, uuid.uuid4().hex)
     self.outputs = Outputs(pm)
     self.alerts = AlertList()
@@ -249,7 +330,9 @@ class NavD:
     self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='navd-parse')
     self.job: Future | None = None
     self.job_raw = b''  # the param bytes the job parses
+    self.job_odometer = 0.  # the odometer when the job's pose was taken (Prepared.odometer, for link.carried_start)
     self.queued: tuple[bytes, Pose | None] | None = None  # the newest document waiting for the worker
+    self.queued_odometer = 0.
     self.last_raw: bytes | None = None
     self.next_poll = -math.inf
     self.lane_timer: object = 0
@@ -389,7 +472,7 @@ class NavD:
     self._track(ctx)
     self._profile(now)
     self._watch_mapsd(now)
-    ctx = replace(ctx, progress=self.progress)
+    ctx = replace(ctx, progress=self.progress, vehicle=self.vehicle, driver=self._driver_turns(now))
     # a committed turn, and an ended one while it winds down, hold replacements and cancels (link._wait_free)
     self.winding = self._winding(now)
     self.link.update(ctx, replace(self.guidance, committed=self.guidance.committed or self.winding))
@@ -439,6 +522,7 @@ class NavD:
         self.gate = self.alerts.raise_alert(alert, ctx.now, urgent=True)
     else:
       self.link.on_offroad()
+      nnlc_on(self.params)  # card has written this drive's car; the next drive reads NNLC at its start
 
   def _once(self, alert: Alert, now: float, cause: str = '', any_time: bool = False) -> None:
     """A notice the driver hears at most once per drive, logged with its cause when raised. Only while navd follows a route
@@ -502,6 +586,9 @@ class NavD:
       self.last_raw = raw
       if raw is not None:
         self._submit(raw, ctx)
+    vehicle_raw = read_bytes(self.vehicle_path)
+    if vehicle_raw != self.vehicle_raw:
+      self.vehicle_raw, self.vehicle = vehicle_raw, vehicle_section(vehicle_raw, self.vehicle)
     values = {key: self.params.get(key) for key in POLLED}
     self.lane_timer = values[LANE_TIMER_KEY]
     self.destination_set = values[DESTINATION_KEY] is not None
@@ -557,9 +644,9 @@ class NavD:
   def _submit(self, raw: bytes, ctx: Context) -> None:
     pose = ctx.pose if ctx.onroad else None
     if self.job is None:
-      self.job, self.job_raw = self.pool.submit(prepare, raw, pose), raw
+      self.job, self.job_raw, self.job_odometer = self.pool.submit(prepare, raw, pose), raw, ctx.odometer
     elif not self._quick_cancel(raw, ctx):
-      self.queued = (raw, pose)
+      self.queued, self.queued_odometer = (raw, pose), ctx.odometer
 
   def _quick_cancel(self, raw: bytes, ctx: Context) -> bool:
     """NAV-3: a cancel must not wait behind the worker, which can be busy for seconds with a large document. A small plain
@@ -581,8 +668,7 @@ class NavD:
       cloudlog.exception('navd: a small cancel failed to parse on the loop; it waits for the worker')
       return False
     result, link = prepared.result, self.link
-    pending = link.destination.id if link.destination is not None else None
-    if not (isinstance(result, Control) and result.kind == CANCEL and (result.id is None or result.id in (link.current_id, pending))):
+    if not (isinstance(result, Control) and result.kind == CANCEL and link.cancels(result.id)):
       return False
     self.superseded, self.queued = True, None
     cloudlog.event('turnpilot.quick_cancel', cancel_id=result.id, route_id=link.current_id)
@@ -592,11 +678,11 @@ class NavD:
   def _collect(self, ctx: Context) -> None:
     if self.job is None or not self.job.done():
       return
-    job, raw, self.job = self.job, self.job_raw, None
+    job, raw, odometer, self.job = self.job, self.job_raw, self.job_odometer, None
     superseded, self.superseded = self.superseded, False
     if self.queued is not None:
       queued, self.queued = self.queued, None
-      self.job, self.job_raw = self.pool.submit(prepare, *queued), queued[0]
+      self.job, self.job_raw, self.job_odometer = self.pool.submit(prepare, *queued), queued[0], self.queued_odometer
     if superseded:  # a cancel read on the loop took its place
       cloudlog.event('turnpilot.route_superseded', bytes=len(raw), failed=job.exception() is not None)
       return
@@ -606,6 +692,8 @@ class NavD:
       self.link.unusable(ctx.now)  # status and tpNavSkip say so; the exception fails this tick
       self._put_back(raw, ctx.now)
       raise
+    if prepared.posed:
+      prepared.odometer = odometer
     self._offer(prepared, raw, ctx)
 
   def _offer(self, prepared, raw: bytes, ctx: Context) -> None:
@@ -631,8 +719,13 @@ class NavD:
     self.tracking = self.tracker = self.executor = self.progress = None
 
   def _start(self, route: Route, now: float) -> None:
+    """The tracker for the route followed now: from where the car was on it as it took over from the route before
+    (Route.start_s, used once: the tick after the takeover), else from the car's projection when it was parsed this drive,
+    else from its first fix."""
     posed = route.prepared.posed and route.received >= self.onroad_since
-    self.tracker = self.tracker_factory(route.doc, route.doc.start_s if posed else None)
+    start_s = route.start_s if route.start_s is not None else route.doc.start_s if posed else None
+    route.start_s = None
+    self.tracker = self.tracker_factory(route.doc, start_s)
     self.executor = None
     self.tracking = route
     self.following_since = now
@@ -750,6 +843,19 @@ class NavD:
       if self.cap_told and self.tracking is not None:
         self._notice(CAP_BACK, now)
       self.cap_told = False
+
+  def _driver_turns(self, now: float) -> str | None:
+    """Why the driver takes the turns of the route the link executes, as status route.turns and route.reason say for as
+    long as it lasts (CONTRACT.md status): no turn timing profile ('noProfile', for navd's run), plannerd not applying the
+    cap ('capLost': no edge goes out), or no executor START_WAIT_S into following the route ('degraded': this drive's
+    CarParams or an executor input missing, the alert names which). None while, as far as navd knows, the car steers them."""
+    if self.profiles is None:
+      return 'noProfile'
+    if self.cap_lost:
+      return 'capLost'
+    if self.car is not None and self.tracking is not None and self.executor is None and now - self.following_since >= START_WAIT_S:
+      return 'degraded'
+    return None
 
   def _gate_open(self, now: float) -> bool:
     """The resume prompt goes out, and finishes its listing, before the executor steps (plan 3.2)."""

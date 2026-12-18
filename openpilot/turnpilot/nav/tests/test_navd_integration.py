@@ -40,7 +40,8 @@ from openpilot.turnpilot.events import ALERT_DURATION, NAV_STOPPED, PROFILE_UNRE
 from openpilot.turnpilot.intent import INTENT_VERSION, NO_CAP, TP_INTENT, IntentReader
 from openpilot.turnpilot.nav import navd as navd_module, tuning
 from openpilot.turnpilot.nav.executor import CHIME_GAP_S, DEFAULT_Q, PRIUS, Executor
-from openpilot.turnpilot.nav.link import DESTINATION_KEY, ROUTE_KEY
+from openpilot.turnpilot.nav import link as link_module
+from openpilot.turnpilot.nav.link import CAR_WRITE_S, DESTINATION_KEY, ROUTE_KEY
 from openpilot.turnpilot.nav.navd import (CAP_BACK, CAP_LOST, CAP_LOST_MID_TURN, CAR_PARAMS_KEY, CAR_PARAMS_WAIT_S, CLEAR_CONFIRM_S,
                                           CLEAR_UNSUPPORTED, EXECUTOR_INPUTS,
                                           LANE_TIMER_KEY, MAP_STOPPED, MAPSD, MODEL_CHANGED, MODEL_STATUS_KEY, NO_PROFILE, NO_SPEED_CONTROL,
@@ -55,7 +56,7 @@ from openpilot.turnpilot.nav.tests.test_executor import PROFILE, Sim, make_model
 from openpilot.turnpilot.nav.tests.test_navd import REPO, Recorder, device_state, route_doc, selfdrive_state
 from openpilot.turnpilot.nav.tests.test_position import (EXTERNAL, FUSER_PHASE, LATENCY, YAW_SPEED_MIN, demo_fixes, demo_route, fused_message,
                                                          gps_message, route_s)
-from openpilot.turnpilot.nav.tests.test_route_doc import DEMO_OSM, ORIGIN, PLANO, app_doc, gz, load
+from openpilot.turnpilot.nav.tests.test_route_doc import DEMO_OSM, METERS_PER_DEGREE, ORIGIN, PLANO, app_doc, gz, load
 from openpilot.turnpilot.tests.test_desire import FakeReader
 from openpilot.turnpilot.nav_speed import HANDBACK_FRAMES
 from openpilot.turnpilot.tests.test_nav_speed import LPS, broken_provisional, feed, plan_model, planner_sm, toyota_params
@@ -465,6 +466,15 @@ class Seat:
     return []
 
 
+def overriding(t: float):
+  """selfdriveState while the driver overrides (status car.pilot 'Overriding')."""
+  msg = messaging.new_message('selfdriveState', valid=True)
+  msg.selfdriveState.enabled = True
+  msg.selfdriveState.state = 'overriding'
+  msg.logMonoTime = int(t * 1e9)
+  return msg.as_reader()
+
+
 def corner(rig: Rig, seat: Seat) -> Sim:
   """A route with a right turn at 300 m sent parked, then the car 180 m before the corner at 12 m/s."""
   rig.t = CLOCK - 5.
@@ -495,6 +505,72 @@ class TestClosedLoop(Case):
     self.assertLess(whats.index('responded'), whats.index('done'))
     self.assertEqual(rising(intents, CLEAR_UNSUPPORTED.text1), 0)  # the desire helper reported the clear applied
 
+  def test_signal_and_car_reach_the_phone(self):
+    """status next.signal follows the corner's turn prompt: the prompt written at once, each change of its state alone
+    (wanted, then on with the driver's blinker) within CAR_WRITE_S (review3 L3), and while the turn is near the car section
+    is written on a change too, at most once per CAR_WRITE_S: here selfdrived's override, with nothing else changing, lands
+    within CAR_WRITE_S, and so does its end."""
+    override = [False]
+    rig = self.rig()
+    seat = Seat(rig, lambda t: [manager_state(t)] + ([overriding(t)] if override[0] else []))
+    rig.navd.tracker_factory = lambda doc, start_s: seat
+    sim = corner(rig, seat)
+    status = rig.navd.link.status
+    seen, writes = [], 0  # (state, car pilot, car blinker, phase) at each write
+    wanted_t = None
+    pilot_writes = []  # (s after the prompt, car pilot) at each write from the prompt on
+    while sim.now < CLOCK + 60. and not (seen and seen[-1][3] == 'done'):
+      seq = status.seq
+      sim.tick()
+      doc = status.last
+      signal = doc['next']['signal'] if doc['next'] else None
+      if status.seq != seq:
+        writes += 1
+        seen.append((signal and signal['state'], doc['car'] and doc['car']['pilot'], doc['car'] and doc['car']['blinker'],
+                     doc['next'] and doc['next']['phase']))
+        if wanted_t is not None and doc['car']:
+          pilot_writes.append((sim.now - wanted_t, doc['car']['pilot']))
+      if signal and signal['state'] == 'wanted' and wanted_t is None:
+        wanted_t = sim.now
+        self.assertEqual((signal['side'], signal['road'], signal['text']), ('right', 'Road 1', 'Signal right: Road 1'))
+      if wanted_t is not None:
+        override[0] = 0.25 <= sim.now - wanted_t < 1.5
+        if sim.now - wanted_t >= 2.5:
+          sim.blinkers = (False, True)
+    self.assertIsNotNone(wanted_t)
+    states = [state for state, *_ in seen]
+    self.assertEqual([s for k, s in enumerate(states) if k == 0 or s != states[k - 1]][-3:], ['wanted', 'on', None])
+    # the override and its end, each its own write while the prompt is up and nothing else changed, within CAR_WRITE_S
+    pilots = [(state, pilot) for state, pilot, _, _ in seen if state == 'wanted']
+    self.assertIn(('wanted', 'Overriding'), pilots)
+    self.assertEqual(pilots[-1], ('wanted', 'Engaged'))
+    override_t = next(t for t, pilot in pilot_writes if pilot == 'Overriding')
+    self.assertLessEqual(override_t, 0.25 + CAR_WRITE_S + DT)
+    self.assertLessEqual(next(t for t, pilot in pilot_writes if t > override_t and pilot == 'Engaged'), 1.5 + CAR_WRITE_S + DT)
+    self.assertIn(('on', 'Engaged', 'Right'), [(state, pilot, blinker) for state, pilot, blinker, _ in seen])
+
+  def no_signal(self, case: str) -> dict:
+    """R6: next.signal is null while the car does not play the prompt: off the route (the link reroutes) or without a
+    position (s_std not finite). The corner's prompt is up, then the car parks and loses the route or its position."""
+    rig, _, sim = self.drive()
+    status = rig.navd.link.status
+    sim.until(lambda g: (status.last['next'] or {}).get('signal') is not None, limit_s=30.)
+    self.assertEqual(status.last['next']['signal']['state'], 'wanted')
+    sim.follow_cap, sim.v, sim.a = False, 0., 0.
+    if case == 'off route':
+      sim.off_route = 'lateral'
+    else:
+      sim.s_std = math.inf
+    sim.tick(10)
+    self.assertIsNone(status.last['next']['signal'] if status.last['next'] else None)
+    return status.last
+
+  def test_no_signal_off_route(self):
+    self.assertEqual(self.no_signal('off route')['route']['state'], 'rerouting')
+
+  def test_no_signal_without_a_position(self):
+    self.assertEqual(self.no_signal('no position')['route']['state'], 'active')
+
   def test_cap_and_watch_outlive_a_replacement(self):
     """A new route that arrives as a turn ends waits until the turn's speed cap and over-rotation watch end (WP7)."""
     rig, _, sim = self.drive()
@@ -514,6 +590,43 @@ class TestClosedLoop(Case):
     self.assertLess(held[0][3], sim.m.v_turn + 1.)  # the turn's cap still holds 6 m past the vertex
     sim.tick(2)
     self.assertEqual(rig.navd.link.route.doc.id, 'next')
+
+  def test_replacement_starts_where_the_car_is(self):
+    """N7: a replacement sent as the corner is committed, parsed with the car's pose 5 m before the vertex, waits while the
+    turn winds down and takes over 20-40 m past it. Its tracker starts where the car is then, not where the document was
+    parsed (with no fix in the last 2 s, position.py dead-reckoned from there, the turn just taken 5 m ahead: "Turn skipped:
+    too close at start" and a reroute), and its alert names the maneuver still ahead, not the turn just taken."""
+    rig = self.rig()
+    fixes: list[tuple[float, float]] = []
+    seat = Seat(rig, lambda t: [manager_state(t)] + [gps_message(EXTERNAL, t, *fix) for fix in fixes])
+    starts = []
+
+    def tracker(doc, start_s):
+      starts.append((doc.id, start_s))
+      return seat
+
+    rig.navd.tracker_factory = tracker
+    sim = corner(rig, seat)
+    sim.until(lambda g: g.phase == 'committed' and sim.d <= 5.5, limit_s=60.)
+    fixes.append((ORIGIN[0] + sim.s / METERS_PER_DEGREE, ORIGIN[1]))  # on the first leg, north of the start
+    sim.tick()
+    # the same road to the corner and past it, then right where the corner route goes left
+    rig.params.put(ROUTE_KEY, route_doc('next', legs=[(0, 300), (90, 300), (180, 300)], parent='corner'), block=True)
+    rig.navd.next_poll = -math.inf
+    sim.tick(2)
+    fixes.clear()
+    parsed = rig.navd.link.deferred
+    self.assertIsNotNone(parsed)
+    self.assertAlmostEqual(parsed[1][0].result.start_s, 295., delta=1.5)  # parsed with the pose: 5 m before the vertex
+    sim.until(lambda g: rig.navd.link.current_id == 'next', limit_s=20.)
+    taken_at = sim.s
+    self.assertGreater(taken_at - sim.m.s, 15.)
+    sim.tick()
+    self.assertEqual(starts[-1][0], 'next')
+    # both at once, so a failure shows both: the tracker's start (the car's s then, within 2 m) and the takeover's alert
+    start_s = starts[-1][1]
+    self.assertEqual((start_s is not None and abs(start_s - taken_at) <= 2., rig.navd.link.last_alert.text1),
+                     (True, 'New route: Turn right: Road 2'), f'start_s {start_s}, the car at {taken_at:.1f}')
 
   def test_arrival_as_a_turn_ends_keeps_the_cap(self):
     """Arrival 40 m past the corner: the link arrives on the tick the turn ends, and navd keeps stepping the executor, its
@@ -644,6 +757,102 @@ class Plannerd:
     return [event('longitudinalPlanSP', t, plan)]
 
 
+def route_writes(test: unittest.TestCase) -> list[dict]:
+  """The route section of every status document the link writes from now on, in order."""
+  writes: list[dict] = []
+  real = link_module.StatusWriter.write
+
+  def write(writer, doc, key, now, refresh):
+    wrote = real(writer, doc, key, now, refresh)
+    if wrote:
+      writes.append({**copy.deepcopy(doc['route']), 'request': copy.deepcopy(doc['request'])})
+    return wrote
+
+  test.enterContext(patch.object(link_module.StatusWriter, 'write', write))
+  return writes
+
+
+class TestPhoneContract(Case):
+  """The companion's contract additions through the real navd and its executor (research/integ/xcheck/APP_FINDINGS.md,
+  'Car-side changes'): route.waiting, a cancel naming the waiting document, and route.turns."""
+
+  def missed(self) -> tuple[Rig, Sim]:
+    """The corner with a model that never takes the pulse: the car goes straight on, the executor reports the missed turn
+    and the link reroutes while the turn's cap and watch wind down (navd.winding)."""
+    rig = self.rig()
+    seat = Seat(rig, lambda t: [manager_state(t)])
+    rig.navd.tracker_factory = lambda doc, start_s: seat
+    sim = corner(rig, seat)
+    sim.responds = False
+    sim.until(lambda g: rig.navd.link.state == 'rerouting', limit_s=60.)
+    self.assertTrue(rig.navd.winding)
+    return rig, sim
+
+  @staticmethod
+  def send(rig: Rig, doc: dict) -> None:
+    rig.params.put(ROUTE_KEY, doc, block=True)
+    rig.navd.next_poll = -math.inf
+
+  def test_cancel_naming_the_waiting_answer_ends_guidance(self):
+    """APP_FINDINGS trip-end-ignored-while-answer-waits: after a missed turn the phone answers the reroute while the turn
+    winds down, so the answer waits (route.waiting). The driver taps End and the phone cancels the id it sent. Guidance
+    ends as the wind-down ends: the answer never takes over, nor goes back into the route param, and is not taken again."""
+    rig, sim = self.missed()
+    link = rig.navd.link
+    self.send(rig, route_doc('answer', legs=[(0, 600), (90, 300)], answers=link.request.seq, parent='corner'))
+    sim.tick(3)
+    route = link.status.last['route']
+    self.assertEqual((route['id'], route['state'], route['running'], route['waiting']), ('corner', 'rerouting', 'corner', 'answer'))
+    self.send(rig, {'v': 1, 'cancel': True, 'id': 'answer'})
+    held = []
+    for _ in range(round((WIND_HOLD_S + 1.) / DT)):
+      sim.tick()
+      held.append(link.current_id)
+    self.assertNotIn('answer', held)
+    status = link.status.last
+    self.assertEqual((link.route, link.deferred, status['request']), (None, None, None))
+    self.assertEqual((status['route']['id'], status['route']['state'], status['route']['reason'], status['route']['running'],
+                      status['route']['waiting']), ('corner', 'ended', 'cancelled', None, None))
+    self.assertIn('answer', status['abandoned'])
+    self.assertIsNone(rig.params.get(ROUTE_KEY))  # the answer was not put back for a restarted navd to drive
+    self.assertEqual(rig.intents()[-1].vTarget, NO_CAP)
+    self.assertEqual(rising(rig.intents(), 'No new route'), 0)
+    self.send(rig, route_doc('answer', legs=[(0, 600), (90, 300)], answers=1, parent='corner'))  # resent on a reconnect
+    sim.tick(3)
+    self.assertEqual((link.route, link.status.last['route']['reason']), (None, 'abandoned'))
+
+  def test_answer_waits_then_takes_over(self):
+    """Without the cancel, route.waiting names the answer until it takes over as the wind-down ends."""
+    rig, sim = self.missed()
+    link = rig.navd.link
+    self.send(rig, route_doc('answer', legs=[(0, 600), (90, 300)], answers=link.request.seq, parent='corner'))
+    waiting = []
+    for _ in range(round((WIND_HOLD_S + 1.) / DT)):
+      sim.tick()
+      route = link.status.last['route']
+      waiting.append((route['id'], route['state'], route['waiting']))
+    self.assertIn(('corner', 'rerouting', 'answer'), waiting)
+    self.assertEqual(waiting[-1], ('answer', 'active', None))
+
+  def test_turns_while_navd_lacks_the_car(self):
+    """route.turns 'driver' with route.reason 'degraded' once navd has waited START_WAIT_S for this drive's CarParams, for
+    as long as that lasts, and 'car' again once the executor is built."""
+    writes = route_writes(self)
+    rig = self.rig(long_control=None)
+    rig.t = CLOCK - 5.
+    rig.send(route_doc('facts'))
+    rig.navd.tracker_factory = lambda doc, start_s: Seat(rig)
+    rig.run(START_WAIT_S - 1., lambda t: inputs(t))
+    self.assertEqual({(w['state'], w['reason'], w['turns']) for w in writes if w['id'] == 'facts'}, {('active', None, 'car')})
+    rig.run(13., lambda t: inputs(t))
+    self.assertEqual((writes[-1]['state'], writes[-1]['reason'], writes[-1]['turns']), ('active', 'degraded', 'driver'))
+    self.assertEqual(rig.navd.link.status.last['route']['turns'], 'driver')  # still, 10 s on
+    rig.params.put(CAR_PARAMS_KEY, car_params(), block=True)
+    rig.run(1., lambda t: inputs(t))
+    self.assertIsInstance(rig.navd.executor, Executor)
+    self.assertEqual((writes[-1]['state'], writes[-1]['reason'], writes[-1]['turns']), ('active', None, 'car'))
+
+
 class TestCapLost(Case):
   """navd stops pulsing, loudly, while plannerd does not apply its cap (a NavSpeed fault): the driver takes the turns."""
 
@@ -684,6 +893,15 @@ class TestCapLost(Case):
     whats = [e['what'] for e in rig.maneuver_events()]
     self.assertNotIn('pulse', whats)
     self.assertIn('missed', whats)  # the driver did not turn, the car went straight on: the missed path reroutes, loudly
+
+  def test_status_says_the_driver_takes_the_turns(self):
+    """route.turns 'driver' with route.reason 'capLost' while plannerd does not apply the cap (APP_FINDINGS F7)."""
+    writes = route_writes(self)
+    self.drive(fault_at=lambda rig: True)
+    shown = [(w['state'], w['reason'], w['turns']) for w in writes if w['id'] == 'corner']
+    self.assertIn(('active', 'capLost', 'driver'), shown)
+    lost = shown.index(('active', 'capLost', 'driver'))
+    self.assertNotIn(('active', None, 'car'), shown[lost:])
 
   def test_healthy_planner_keeps_the_cap(self):
     rig, sim, lost = self.drive()
@@ -813,6 +1031,20 @@ class TestNoProfile(Case):
     self.assertGreater(len(shown), 3)
     self.assertFalse(planner.nav_speed.faulted)
     self.assertTrue(all(cap == NO_CAP for cap in caps))
+
+  def test_status_says_the_driver_takes_the_turns(self):
+    """route.turns 'driver' with route.reason 'noProfile' from the route's first status write, for as long as navd runs
+    without a profile, parked or driving (APP_FINDINGS F7: not a 10 s notice)."""
+    writes = route_writes(self)
+    broken = tuning.ProfileError('the running model profile: schema must be 1, got 2')
+    with patch.object(navd_module.tuning, 'ProfileTracker', side_effect=broken), patch.object(navd_module.cloudlog, 'exception'):
+      rig = self.rig()
+    rig.t = CLOCK - 5.
+    rig.send(route_doc('noProfile'))
+    rig.run(30., lambda t: inputs(t))
+    self.assertEqual({(w['state'], w['reason'], w['turns']) for w in writes if w['id'] == 'noProfile'},
+                     {('active', 'noProfile', 'driver')})
+    self.assertEqual(rig.navd.link.status.last['route']['turns'], 'driver')
 
   def test_broken_provisional_handback_reaches_the_driver(self):
     """provisional.json itself broken: navd, plannerd's NavSpeed and selfdrived's view all lack a profile. NavSpeed faults as
@@ -1300,6 +1532,18 @@ n.close()
 """
 
 
+BACKGROUND_QOS = 'TP_BACKGROUND_QOS'  # set to 1 by a run under taskpolicy -b: wall-clock bounds then measure the scheduler
+QOS_SKIP = 'wall-clock timing means nothing under background QoS (TP_BACKGROUND_QOS=1): run it alone at normal priority'
+
+
+def skip_under_background_qos(test: unittest.TestCase) -> None:
+  """The two wall-clock tests below time the real loop against real msgq. Under macOS background QoS (taskpolicy -b) the
+  scheduler throttles the child and fails them by design, so a run that sets TP_BACKGROUND_QOS=1 skips them, saying why;
+  any other run keeps them (review3 L6)."""
+  if os.environ.get(BACKGROUND_QOS) == '1':
+    test.skipTest(QOS_SKIP)
+
+
 class TestCpu(unittest.TestCase):
   def test_loop_under_five_percent(self):
     """The real loop in its own process at 20 Hz, onroad on the demo route approaching the keep onto the off-ramp with the
@@ -1308,6 +1552,7 @@ class TestCpu(unittest.TestCase):
     gz-wrapped (12 kB, 71 kB inside, parsed and then refused in prepare as far from the car). process_time() covers both
     threads, the parse worker included. A 50,000-point document parsed without a pose takes about 4.4 s of CPU on its own,
     so this bound is for the loop with phone-sized documents, not for that parse."""
+    skip_under_background_qos(self)
     with OpenpilotPrefix():
       params = Params()
       params.put(CAR_PARAMS_KEY, car_params(), block=True)
@@ -1384,6 +1629,7 @@ class TestIntentCadence(unittest.TestCase):
     at shutdown. The real loop in its own process, with deviceState at hardwared's 2 Hz going offroad, onroad and offroad
     again: the intent's age at a reader, sampled every 5 ms from the first message it sees, never exceeds 0.1 s. No route
     document is parsed meanwhile, so the bound measures the loop's cadence alone."""
+    skip_under_background_qos(self)
     phases = ((False, 3.), (True, 4.), (False, 3.))  # parked, a drive, shutdown
     with OpenpilotPrefix():
       pm = messaging.PubMaster(['deviceState'])
@@ -1424,6 +1670,25 @@ class TestIntentCadence(unittest.TestCase):
       t += seconds
       out.append((on, t))
     return out
+
+
+class TestBackgroundQos(unittest.TestCase):
+  """review3 L6: under TP_BACKGROUND_QOS=1 both wall-clock tests skip with the reason, before they start anything."""
+
+  def test_timing_tests_skip(self):
+    tests = ((TestCpu, 'test_loop_under_five_percent'), (TestIntentCadence, 'test_intent_fresh_across_drive_start_and_shutdown'))
+    for cls, name in tests:
+      with self.subTest(name=name), patch.dict(os.environ, {BACKGROUND_QOS: '1'}), \
+           patch(f'{__name__}.OpenpilotPrefix', side_effect=AssertionError('the timing test ran')):
+        result = unittest.TestResult()
+        cls(name).run(result)
+        self.assertEqual(([reason for _, reason in result.skipped], result.errors, result.failures), ([QOS_SKIP], [], []))
+
+  def test_otherwise_unchanged(self):
+    with patch.dict(os.environ, {BACKGROUND_QOS: '0'}), patch(f'{__name__}.OpenpilotPrefix', side_effect=RuntimeError('ran')):
+      result = unittest.TestResult()
+      TestCpu('test_loop_under_five_percent').run(result)
+    self.assertEqual((result.skipped, len(result.errors)), ([], 1))  # it ran (and met the stub)
 
 
 if __name__ == '__main__':

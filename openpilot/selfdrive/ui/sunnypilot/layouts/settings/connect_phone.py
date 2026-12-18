@@ -178,8 +178,8 @@ class ConnectPhoneLayout(PairingDialog):
   def _render_instructions(self, rect: rl.Rectangle) -> None:
     window = self._window if self._is_open() else None
     instructions = [
-      tr("Open the sunnylink app and tap Connect phone"),
-      tr("Scan the QR code on the right, or type {}").format(format_code(int(window["code"]))) if window else tr("Scan the QR code on the right"),
+      tr("Open the companion app and tap Pair comma"),
+      tr("Type {} in the app").format(format_code(int(window["code"]))) if window else tr("Type the code in the app"),
       tr("Check that both screens show the same code, then tap Allow"),
     ]
     font = gui_app.font(FontWeight.BOLD)

@@ -28,7 +28,13 @@
         "provider": {"anyOf": [{"$ref": "#/$defs/provider"}, {"type": "null"}]},
         "answers": {"type": ["integer", "null"], "minimum": 0},
         "received_mono": {"type": ["number", "null"], "minimum": 0},
-        "executable": {"type": "boolean"}
+        "executable": {"type": "boolean"},
+        "running": {"type": ["string", "null"], "minLength": 1, "maxLength": 128,
+                    "description": "The route the car drives: route.id, except while status shows a refused document (state rejected), when it names the route that keeps running. Null when the car drives none (idle, pending, held, ended, arrived once final). Gate live readouts and pick parent from it."},
+        "waiting": {"type": ["string", "null"], "minLength": 1, "maxLength": 128,
+                    "description": "A document the car took and holds until the current turn winds down (at most WIND_HOLD_S); a cancel naming it ends guidance."},
+        "turns": {"enum": ["car", "driver"],
+                  "description": "Whether TurnPilot will steer the upcoming turns of the route it drives, for as long as that lasts; when driver, route.state and route.reason (noProfile, capLost, degraded, manual while active) say why."}
       }
     },
     "progress": {
@@ -53,7 +59,18 @@
         "road": {"type": "string"},
         "phase": {"enum": ["pending", "prepare", "armed", "committed", "executing", "done", "skipped", "missed", "manual"]},
         "v_turn": {"type": ["number", "null"], "minimum": 0},
-        "manual": {"type": "boolean"}
+        "manual": {"type": "boolean"},
+        "signal": {
+          "description": "The turn prompt the car plays now, or null. Up from the tick the prompt falls due until its maneuver ends; for up to 10 m past a turn it is the next maneuver's, with its own side and road. Null while the car does not play it: the route rerouting or suspended, off route or without a position (unless the maneuver is committed). text is the exact first line the car shows and speaks. state, until turn-in: on while the driver's same-side blinker is on (not hazards; a same-side stalk still on from the maneuver before counts), wanted while it is off, except that a keep stays on once its blinker has been on since the prompt; at turn-in it latches: on if signalled then, late (logged unsignalled) if not.",
+          "type": ["object", "null"],
+          "required": ["side", "road", "text", "state"],
+          "properties": {
+            "side": {"enum": ["left", "right"]},
+            "road": {"type": ["string", "null"]},
+            "text": {"type": "string", "minLength": 1},
+            "state": {"enum": ["wanted", "on", "late"]}
+          }
+        }
       }
     },
     "lane": {
@@ -72,6 +89,16 @@
         "blinker": {"enum": ["Left", "Right", null]},
         "blindSpot": {"enum": ["Left", "Right", null]},
         "laneTimer": {"type": "integer"}
+      }
+    },
+    "vehicle": {
+      "description": "The last car the comma saw (CarParamsPersistent), kept across drives and restarts; null before any car has been seen. fingerprint is the platform (CarParams.carFingerprint, e.g. TOYOTA_PRIUS), brand its CarParams.brand (e.g. toyota), name a human name for the platform (the first opendbc car_docs name, e.g. Toyota Prius 2016; the fingerprint where opendbc has none).",
+      "type": ["object", "null"],
+      "required": ["fingerprint", "brand", "name"],
+      "properties": {
+        "fingerprint": {"type": "string", "minLength": 1},
+        "brand": {"type": "string"},
+        "name": {"type": "string", "minLength": 1}
       }
     },
     "request": {
@@ -100,6 +127,16 @@
             "lon": {"type": "number", "minimum": -180, "maximum": 180},
             "kind": {"enum": ["none", "turn", "keep", "manual", "arrive"]},
             "side": {"enum": ["none", "left", "right"]}
+          }
+        },
+        "destination": {
+          "type": ["object", "null"],
+          "description": "Where a route request (kind route, a bare destination) wants to go; null for a reroute.",
+          "required": ["lat", "lon"],
+          "properties": {
+            "lat": {"type": "number", "minimum": -90, "maximum": 90},
+            "lon": {"type": "number", "minimum": -180, "maximum": 180},
+            "name": {"type": ["string", "null"]}
           }
         }
       }

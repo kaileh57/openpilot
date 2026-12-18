@@ -29,10 +29,6 @@ from pathlib import Path
 
 import numpy as np
 
-from openpilot.tools.turnpilot import offline
-
-offline.enable()
-
 from openpilot.cereal import log, messaging
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.common.realtime import DT_MDL
@@ -43,6 +39,7 @@ from openpilot.selfdrive.modeld.fill_model_msg import PublishState, fill_model_m
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.tools.lib.framereader import FrameReader
 from openpilot.tools.lib.logreader import LogReader
+from openpilot.tools.turnpilot import offline
 from openpilot.turnpilot.nav import lanes, tuning
 
 Desire = log.Desire
@@ -159,7 +156,8 @@ def load_segment(name: str, replay: bool) -> Segment:
   if replay:
     seg.fcamera = offline.cached_file(name, 'fcamera.hevc')
     seg.ecamera = offline.cached_file(name, 'ecamera.hevc')
-  msgs = list(LogReader(offline.cached_file(name, 'rlog.zst'), sort_by_time=True))
+  with offline.offline():  # main turns the guard on for the whole run; a caller that did not still reads offline
+    msgs = list(LogReader(offline.cached_file(name, 'rlog.zst'), sort_by_time=True))
   cp = _first(msgs, 'carParams').carParams
   init = _first(msgs, 'initData').initData
   seg.device_version = f"{init.version} {init.gitCommit[:8]}"
@@ -701,6 +699,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.error('at least one --route is needed')
   if args.report is None:
     ap.error('--report is needed when TP_DATA is not set')
+  offline.enable()  # here, not at import: importing this module (replay_nav_model, tests) must leave URLFile alone
 
   def log_fn(s: str) -> None:
     print(s, flush=True)

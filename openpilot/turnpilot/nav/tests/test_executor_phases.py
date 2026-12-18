@@ -10,8 +10,9 @@ import numpy as np
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.controls.lib import longitudinal_planner as lp
 from openpilot.turnpilot.intent import NO_CAP
-from openpilot.turnpilot.nav.executor import (ALREADY_PASSED, CHIME_GAP_S, DEFAULT_Q, LEAD, MISSED_TURN, NOT_TAKEN, PROMPT, SKIP, SKIPPED_TURN,
-                                              TERMINAL, Alerts, Executor)
+from openpilot.turnpilot.nav.executor import (ALREADY_PASSED, CARRY_M, CARRY_MAX_S, CARRY_S, CHIME_GAP_S, DEFAULT_Q, DRIVER_OVERRIDE, LEAD,
+                                              MISSED_TURN, NOT_TAKEN, OVERRIDE_S, PROMPT, SIGNAL_OFF_S, SKIP, SKIPPED_TURN, TERMINAL,
+                                              Alerts, Executor)
 from openpilot.turnpilot.nav.outputs import Alert
 from openpilot.turnpilot.nav.maneuvers import derive
 from openpilot.turnpilot.nav.position import Position
@@ -343,6 +344,178 @@ class TestCloseTurns(unittest.TestCase):
           self.assertEqual(said, ["Turn skipped: already passed"])
           self.assertLessEqual(len(said[0]), len("Turn skipped: too close at start"))
           self.assertTrue(all(g.reroute is None for _, _, g in sim.log))  # the tracker tells whether it was taken
+
+
+def drive_pair_signalled(second: str, gap: float, hold_s: float, switch_deg: float | None = None) -> PairSim:
+  """drive_pair with a driver who obeys the first turn's "Signal right" from its first chime and never signals the second,
+  and whose stalk self-cancels hold_s after the first turn is done (inf: never): the executor marks done at angle - 10 deg
+  turned, before the wheel is back. With switch_deg the driver instead moves the stalk straight from right to left once
+  the committed right has turned that far, before its done, and holds it to the end (sim.switched: when)."""
+  heading = 180. if second == 'Right' else 0.
+  sim = PairSim(derive(route_doc([(0., 300.), (90., gap), (heading, 200.)], ['Ahead', 'Right', second])), v=8.,
+                anchor_before=2.)
+  done1, sim.stalk_in_zone, sim.switched = None, False, None
+  while sim.ex.tracks[2].phase not in TERMINAL:
+    g = sim.tick()
+    sim.stalk_in_zone |= sim.ex.tracks[2].zone and sim.ex.tracks[2].latch is None and sim.blinkers == (False, True)
+    if done1 is None and sim.blinkers == (False, False) and any(a.text1.startswith("Signal right") for a in g.alerts):
+      sim.blinkers = (False, True)
+    first = sim.ex.tracks[1]
+    if (switch_deg is not None and sim.switched is None and sim.blinkers == (False, True) and first.latch is not None and
+        sim.ex._turned(first) >= switch_deg):
+      sim.blinkers, sim.switched = (True, False), sim.now
+    if done1 is None and first.phase == 'done':
+      done1 = sim.now
+    if switch_deg is None and done1 is not None and sim.now - done1 >= hold_s:
+      sim.blinkers = (False, False)
+    assert sim.now < 1090., 'the second turn never ended'
+  sim.done1 = next(e['t'] for e in sim.events if e['event'] == 'done' and e['idx'] == 1)  # the tick the right is done
+  return sim
+
+
+def states_for(sim: PairSim, road: str) -> list[str]:
+  """next.signal's state for the maneuver on `road` at each change, from the first right's done tick."""
+  states = [g.signal.state for t, _, g in sim.log if t >= sim.done1 and g.signal is not None and g.signal.road == road]
+  return [s for k, s in enumerate(states) if k == 0 or s != states[k - 1]]
+
+
+def chimes_for(sim: PairSim, text: str) -> list[float]:
+  return [t for t in sim.raised(text) if t >= sim.done1]
+
+
+class TestBlinkerAfterATurn(unittest.TestCase):
+  """The stalk of the turn before. A Toyota stalk self-cancels only as the wheel comes back after a turn, which the executor
+  marks done at angle - 10 deg turned, before that: on for 0-2 s after the done. A blinker on the side of the maneuver just
+  done, on without a break since that done, is carried: no signal away from the next maneuver until CARRY_S after the done,
+  or while under CARRY_M driven since it, but never past CARRY_MAX_S. Once off, the next on is the driver's; still on past
+  that window, it is a signal (base: every blinker counted, and a left 20-40 m after a right was skipped as "signalled
+  away" for a stalk that cancelled 0.1-2 s after the right's done). A blinker on the other side is never carried: the
+  driver moved the stalk. The turn prompt counts any same-side blinker, a carried one included: a stalk held through two
+  rights signals the second (it is 'on', no chime), and one that cancels brings the prompt back SIGNAL_OFF_S later."""
+
+  def test_carry_window(self):
+    # M1: the window, on the executor itself. 10 m at the 1.44 m/s crawl out of a turn took 6.9 s, and a left 30 m on
+    # committed 6.35 s after the right's done with the right stalk held: driven, where base skipped it
+    ex = Sim(curb_right(s=200.)).ex
+    ex.carry, ex.odometer = (100., 50., 'right'), 50.
+    ex.blinker_on.update(left=99., right=99.)  # both on since before the done
+    self.assertTrue(ex._carried('right', 100. + CARRY_S - DT))
+    self.assertFalse(ex._carried('left', 100. + DT))  # only the done maneuver's side is carried
+    ex.odometer = 50. + CARRY_M - 1.  # crawling: under CARRY_M driven, carried past CARRY_S up to CARRY_MAX_S
+    self.assertTrue(ex._carried('right', 100. + CARRY_MAX_S - DT))
+    self.assertFalse(ex._carried('right', 100. + CARRY_MAX_S + DT))
+    ex.odometer = 50.  # standing at the done: the same bound
+    self.assertFalse(ex._carried('right', 100. + CARRY_MAX_S + DT))
+    ex.odometer = 50. + CARRY_M + 1.  # past both
+    self.assertFalse(ex._carried('right', 100. + CARRY_S + DT))
+    ex.odometer = 50.
+    ex.blinker_on['right'] = 100. + DT  # on after the done: the driver's
+    self.assertFalse(ex._carried('right', 100. + 2 * DT))
+    ex.blinker_on['right'] = 100.  # on at the done's tick: the maneuver's own stalk
+    self.assertTrue(ex._carried('right', 100. + 2 * DT))
+    ex.carry = None
+    self.assertFalse(ex._carried('right', 100. + 2 * DT))
+
+  def test_stalk_moved_away_during_the_turn_is_an_override(self):
+    # M1a: right, then right 20-30 m on. The driver signals the first right, then moves the stalk straight to left while
+    # the right is under way (45 or 70 deg turned, 3.4 or 0.95 s before its done) and holds it: he does not want the second
+    # right. A blinker opposite the done maneuver's side is never carried, so it skips the second right before its commit,
+    # as at base (the side-blind window drove it 20 m on, committed 5 s after the done)
+    for gap, deg in itertools.product((20., 30.), (45., 70.)):
+      with self.subTest(gap=gap, deg=deg):
+        sim = drive_pair_signalled('Right', gap, math.inf, switch_deg=deg)
+        self.assertLess(sim.switched, sim.done1)
+        self.assertEqual([sim.ex.tracks[1].phase, sim.ex.tracks[2].phase], ['done', 'skipped'])
+        self.assertEqual([(e['idx'], e['cause']) for e in sim.events if e['event'] in ('skipped', 'missed')],
+                         [(2, DRIVER_OVERRIDE)])
+        self.assertEqual([e for e in sim.events if e['event'] == 'pulse' and e['idx'] == 2], [])
+        self.assertIn("Turn skipped: signalled away", alerts_text(sim))
+
+  def test_stalk_moved_to_the_next_side_signals_it(self):
+    # L1b: right, then left 10-30 m on. The driver moves the stalk straight from right to left during the right and holds
+    # it: that is the left's signal from the tick its prompt falls due. No chime, 'on', not unsignalled (the side-blind
+    # window ignored it: 1-3 chimes, and at 10-20 m 'late' with unsignalled logged)
+    for gap, deg in itertools.product((10., 20., 30.), (45., 70.)):
+      with self.subTest(gap=gap, deg=deg):
+        sim = drive_pair_signalled('Left', gap, math.inf, switch_deg=deg)
+        self.assertLess(sim.switched, sim.done1)
+        self.assertEqual([sim.ex.tracks[1].phase, sim.ex.tracks[2].phase], ['done', 'done'])
+        self.assertEqual(chimes_for(sim, "Signal left: Road 2"), [])
+        self.assertEqual(states_for(sim, 'Road 2'), ['on'])
+        self.assertEqual([e['idx'] for e in sim.events if e['event'] == 'unsignalled'], [])
+
+  def test_stalk_held_through_two_rights_signals_the_second(self):
+    # L1a: right, then right 10-40 m on, the right stalk held through both (the wheel did not come back far enough to cancel
+    # it, or the driver holds it). It is the second right's signal from the tick its prompt falls due: no chime, 'on', and
+    # 'on' latched at turn-in (the carried stalk counted as no signal: 1-3 chimes, and at 10-15 m unsignalled logged;
+    # base: 1 chime). 5-8 m on the second right is inside its turn-in at the done: no prompt, unsignalled at base too
+    for gap in (10., 15., 20., 30., 40.):
+      with self.subTest(gap=gap):
+        sim = drive_pair_signalled('Right', gap, math.inf)
+        self.assertEqual([sim.ex.tracks[1].phase, sim.ex.tracks[2].phase], ['done', 'done'])
+        self.assertEqual(chimes_for(sim, "Signal right: Road 2"), [])
+        self.assertEqual(states_for(sim, 'Road 2'), ['on'])
+        self.assertEqual([e['idx'] for e in sim.events if e['event'] == 'unsignalled'], [])
+
+  def test_stalk_of_the_last_turn_is_not_an_override(self):
+    for gap, hold in itertools.product((20., 25., 40.), (0.1, 1., 2.)):
+      with self.subTest(gap=gap, hold=hold):
+        sim = drive_pair_signalled('Left', gap, hold)
+        self.assertEqual([sim.ex.tracks[1].phase, sim.ex.tracks[2].phase], ['done', 'done'])
+        self.assertEqual([(e['idx'], e['cause']) for e in sim.events if e['event'] in ('skipped', 'missed')], [])
+        self.assertNotIn("Turn skipped: signalled away", alerts_text(sim))
+        self.assertTrue(all(g.reroute is None for _, _, g in sim.log))
+        self.assertTrue(sim.stalk_in_zone)  # the right blinker was on in the left's turnZone, before it committed
+
+  def test_stalk_held_past_the_window_is_an_override(self):
+    # the right stalk stays on: the driver means right, not the route's left. Past the window it is a signal away, and the
+    # left, not yet committed, is skipped without a pulse. The car crawls out of the right at 1.44 m/s, where CARRY_M took
+    # 6.9 s: the window ends at CARRY_MAX_S, and a left 30-40 m on (commit 6.35 and 7.95 s after the done unsignalled) is
+    # skipped OVERRIDE_S later (M1b: the 10 m window drove the 30 m left). 20 m on, the left commits 1.25 s after the
+    # right's done, inside the window, where a held stalk and one about to cancel look the same: it is driven
+    for gap in (30., 40., 60.):
+      with self.subTest(gap=gap):
+        sim = drive_pair_signalled('Left', gap, math.inf)
+        self.assertEqual([sim.ex.tracks[1].phase, sim.ex.tracks[2].phase], ['done', 'skipped'])
+        self.assertEqual([(e['idx'], e['cause']) for e in sim.events if e['event'] == 'skipped'], [(2, DRIVER_OVERRIDE)])
+        self.assertEqual([e for e in sim.events if e['event'] == 'pulse' and e['idx'] == 2], [])
+        skipped = next(e['t'] for e in sim.events if e['event'] == 'skipped')
+        self.assertGreaterEqual(skipped - sim.done1, CARRY_MAX_S)
+        if gap < 60.:  # in turnZone from the done: skipped as the window ends (60 m on, the zone begins later)
+          self.assertLessEqual(skipped - sim.done1, CARRY_MAX_S + OVERRIDE_S + 2 * DT)
+    sim = drive_pair_signalled('Left', 20., math.inf)
+    self.assertEqual([sim.ex.tracks[1].phase, sim.ex.tracks[2].phase], ['done', 'done'])
+
+  def test_stalk_of_the_last_right_does_not_silence_the_next(self):
+    # R3a: a right, then a right 15-40 m on. The first right's stalk, still on when the second's prompt falls due (on the
+    # first one's done tick), cancels 0.1-1 s later: 'on' while it is on (no chime then), and once it has stayed off
+    # SIGNAL_OFF_S the prompt chimes; unsignalled the second right is late
+    for gap, hold in itertools.product((15., 25., 40.), (0.1, 1.)):
+      with self.subTest(gap=gap, hold=hold):
+        sim = drive_pair_signalled('Right', gap, hold)
+        self.assertEqual([sim.ex.tracks[1].phase, sim.ex.tracks[2].phase], ['done', 'done'])
+        chimes = chimes_for(sim, "Signal right: Road 2")
+        self.assertGreaterEqual(len(chimes), 1)
+        self.assertEqual(states_for(sim, 'Road 2'), ['on', 'wanted', 'late'])
+        # 'wanted' from the tick the stalk is off, hold_s after the done (to the tick), and the first chime once it has
+        # stayed off SIGNAL_OFF_S (to the tick)
+        off = next(t for t, _, g in sim.log if t >= sim.done1 and g.signal is not None and g.signal.state == 'wanted')
+        self.assertTrue(hold <= off - sim.done1 <= hold + 3 * DT, off - sim.done1)
+        self.assertTrue(SIGNAL_OFF_S - 1e-6 <= chimes[0] - off <= SIGNAL_OFF_S + DT + 1e-6, chimes[0] - off)
+        self.assertEqual([e['idx'] for e in sim.events if e['event'] == 'unsignalled'], [2])
+
+  def test_signal_names_the_prompted_turn(self):
+    # status next.signal follows the turn the car prompts: on the tick the right is done, the car still shows the right
+    # (until 10 m past its vertex) while "Signal left: Road 2" already plays, and signal names the left
+    sim = drive_pair('Left', 20.)
+    done1 = next(e['t'] for e in sim.events if e['event'] == 'done' and e['idx'] == 1)
+    k = next(k for k, (t, _, _) in enumerate(sim.log) if t == done1)
+    g, before = sim.log[k][2], sim.log[k - 1][2]
+    self.assertEqual((g.maneuver_idx, g.phase), (1, 'done'))
+    self.assertIn("Signal left: Road 2", [a.text1 for a in g.alerts])
+    self.assertEqual((g.signal.side, g.signal.road, g.signal.text, g.signal.state), ('left', 'Road 2', "Signal left: Road 2", 'wanted'))
+    # the tick before, it was the right's, late: the driver never signalled
+    self.assertEqual((before.maneuver_idx, before.signal.side, before.signal.state), (1, 'right', 'late'))
 
 
 class TestSameSideAfterATurn(unittest.TestCase):

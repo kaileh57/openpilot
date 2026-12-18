@@ -142,7 +142,9 @@ class TestParamRace(LinkNavdCase):
   def test_next_leg_written_just_before_parking(self):
     for gap in (0.05, 0.25, 0.45):
       with self.subTest(gap=gap):
+        # each a fresh manager session, which clears both keys: the last one's arrived route A stays refused within its own
         Params().remove(ROUTE_KEY)
+        Params().remove(STATUS_KEY)
         h, made = self.driving()
         h.send(route_doc('A'))
         h.tick(5)

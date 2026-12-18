@@ -15,30 +15,43 @@ Commands:
   cancel [--id ID]    send the cancel document for the current route
   status [--json]     print the car's status
   watch               print status changes; answer every reroute or route request with a Valhalla route
-  route --from fixture PATH | --from valhalla --region R --origin LAT,LON[,HEADING] --to LAT,LON[,NAME]
-                      build a document (gz-wrapped when over 60,000 bytes), then print it, write it (--out) or send it (--send)
+  route --from fixture PATH | --from valhalla --origin LAT,LON[,HEADING] --to LAT,LON[,NAME]
+                      build a document (a Valhalla one pruned of the intersections the car never reads, gz-wrapped when over
+                      60,000 bytes), then print it, write it (--out) or send it (--send)
   setup               write the hello and NavigationEnabled, wait for navd's status, and check the routing environment
 
-It never calls Google: the only router is valhalla_route.py on local tiles. Every failure is loud: a cause on stderr and a
-non-zero exit.
+It never calls Google. It routes with Valhalla, one router per run and never a fallback: valhalla_route.py on local tiles
+(--region R), or, for bench use, a hosted Valhalla server (--valhalla-url URL), which is the only network request phone.py
+makes. Every failure is loud: a cause on stderr and a non-zero exit.
 """
 import argparse
 import base64
 import contextlib
+import dataclasses
 import gzip
+import http.client
 import json
 import shlex
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
+import numpy as np
+
+from openpilot.selfdrive.navigation.route import cumulative_distance, local_meters
+from openpilot.turnpilot.nav import adapters
+from openpilot.turnpilot.nav.adapters import OPENING_WINDOW, checked_points, line_points, osrm_steps
 from openpilot.turnpilot.nav.link import DESTINATION_KEY, PHONE_KEY, ROUTE_KEY, STATUS_KEY
-from openpilot.turnpilot.nav.route_doc import HEADING_SPEED_MIN, MAX_DOC_BYTES, Control, Reject, RouteDoc, doc_size, parse
+from openpilot.turnpilot.nav.route_doc import (DEFAULT_PRECISION, HEADING_SPEED_MIN, MAX_DOC_BYTES, PRECISIONS, Control, Reject, RouteDoc,
+                                               doc_size, parse)
 from openpilot.tools.turnpilot import valhalla_route
 
 APP = 'phone.py'
@@ -49,6 +62,14 @@ WATCH_PERIOD_S = 1.  # status is polled at 1 Hz while a trip is active (plan 3.1
 VH_PYTHON = valhalla_route.TP_DATA / 'vh-venv' / 'bin' / 'python'
 VH_SCRIPT = Path(valhalla_route.__file__).resolve()
 ROUTER_TIMEOUT_S = 120.
+USER_AGENT = f'TurnPilot-phone.py/{VERSION}'  # a hosted server asks for one naming the app (FOSSGIS usage policy)
+HOSTED_TIMEOUT_S = 15.  # the car hands back with "No new route" after 15 s without an answer
+HOSTED_SPACING_S = 1.  # at most one request a second to a hosted server, one at a time (FOSSGIS usage policy)
+ERROR_MAX = 200  # characters of a server's error text quoted in a PhoneError
+# Pruning (CONTRACT.md, Shape 3): the car reads a step's first intersection and, for side roads, those within OPENING_WINDOW
+# (60 m) of the step's end. The margin keeps a phone whose distance arithmetic differs slightly from the car's lossless.
+PRUNE_MARGIN_M = 20.
+PRUNE_KEEP_M = OPENING_WINDOW + PRUNE_MARGIN_M  # 80 m, the number CONTRACT.md states
 REMOTE_ROOT = '/data/openpilot'
 REMOTE_PYTHON = '/usr/local/venv/bin/python'  # AGNOS's venv (unverified on Kellen's device: --remote-python overrides it)
 GZ_MODES = ('auto', 'always', 'never')
@@ -234,9 +255,14 @@ def wall_ms() -> int:
 
 
 def gz_wrap(doc: dict) -> dict:
-  """Shape 4: base64 of the gzip of the compact JSON (CONTRACT.md)."""
+  """Shape 4: base64 of the gzip of the compact JSON (CONTRACT.md), with the inner document's id at the top level, so status
+  names a wrapper the car refuses (route_doc.top_id)."""
   data = json.dumps(doc, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
-  return {'v': 1, 'gz': base64.b64encode(gzip.compress(data, mtime=0)).decode('ascii')}
+  wrapper: dict = {'v': 1}
+  if isinstance(doc.get('id'), str):
+    wrapper['id'] = doc['id']
+  wrapper['gz'] = base64.b64encode(gzip.compress(data, mtime=0)).decode('ascii')
+  return wrapper
 
 
 def wrap(doc: dict, mode: str = 'auto') -> dict:
@@ -255,19 +281,97 @@ def doc_id(doc: dict, result: RouteDoc | Control | Reject) -> str | None:
   return doc.get('id') if isinstance(doc.get('id'), str) else None
 
 
+def prune(doc: dict) -> dict:
+  """An osrm document (shape 3) without the intersections the car reads nothing from (CONTRACT.md, Shape 3). Any other
+  document comes back as it is.
+
+  The car reads a step's first intersection (its lanes and branch count) and, for the side roads before the next maneuver
+  (adapters.openings_before), the step's intersections within OPENING_WINDOW of the step's end, measured along the step's
+  line from the line vertex nearest the intersection's location. Every other intersection only counts toward the car's
+  5,000-intersection cap. prune() keeps each step's first intersection and every intersection within PRUNE_KEEP_M of the
+  step's end, measured the same way (of equally near vertices, the one nearest the end), and drops the rest. A step it
+  cannot measure (a line or a location the car would refuse) stays whole, so the car refuses the document as the router
+  made it."""
+  osrm = doc.get('osrm')
+  precision = doc.get('precision', DEFAULT_PRECISION['osrm'])
+  if not isinstance(osrm, dict) or not isinstance(osrm.get('steps'), list) or isinstance(precision, bool) or precision not in PRECISIONS:
+    return doc
+  return {**doc, 'osrm': {**osrm, 'steps': [_pruned_step(step, precision) for step in osrm['steps']]}}
+
+
+def _pruned_step(step: object, precision: int) -> object:
+  intersections = step.get('intersections') if isinstance(step, dict) else None
+  if not isinstance(intersections, list) or len(intersections) < 2:
+    return step
+  try:
+    points = line_points(step.get('geometry'), precision)
+    local = local_meters(points, points[0])
+    along = cumulative_distance(points)
+    kept = [intersections[0]]
+    for item in intersections[1:]:
+      if not isinstance(item, dict) or not isinstance(item.get('location'), list):
+        return step
+      location = checked_points([item['location']] * 2)[0]
+      off = np.linalg.norm(local - local_meters(location, points[0]), axis=1)
+      nearest = len(off) - 1 - int(np.argmin(off[::-1]))  # of equally near vertices the one nearest the end, as CONTRACT.md says
+      if along[-1] - along[nearest] <= PRUNE_KEEP_M:
+        kept.append(item)
+  except (ValueError, TypeError, KeyError, IndexError, ArithmeticError):  # FormatError, PolylineError and TooLarge too
+    return step
+  return {**step, 'intersections': kept}
+
+
+def _steps_model(doc: dict) -> list:
+  """Every field of every step the car builds from an osrm document (adapters.osrm_steps, the only reader of intersections),
+  so two documents can be compared for what the car takes from them."""
+  steps = osrm_steps(doc['osrm']['steps'], doc.get('precision', DEFAULT_PRECISION['osrm']))
+  return [[(value.shape, value.tobytes()) if isinstance(value, np.ndarray) else value
+           for value in (getattr(step, f.name) for f in dataclasses.fields(step))] for step in steps]
+
+
+@contextlib.contextmanager
+def _intersection_count_lifted():
+  """The car's reader without its 5,000-intersection count, for the lossless comparison only. The count binds the document
+  as sent, which osrm_doc parses with the real cap first; the router's steps may list more, since pruned intersections do
+  not count (CONTRACT.md, Shape 3). Every other check, the points budget included, still runs. adapters._Budget reads
+  INTERSECTIONS_MAX when made, and phone.py runs on one thread."""
+  cap = adapters.INTERSECTIONS_MAX
+  adapters.INTERSECTIONS_MAX = sys.maxsize
+  try:
+    yield
+  finally:
+    adapters.INTERSECTIONS_MAX = cap
+
+
 def osrm_doc(response: dict, origin: dict, destination: dict, *, route_id: str | None = None, answers: int | None = None,
              parent: str | None = None, seq: int | None = None) -> dict:
-  """Shape 3 from Valhalla's format=osrm response: routes[0].legs[0].steps unchanged, without voiceInstructions."""
+  """Shape 3 from Valhalla's format=osrm response: routes[0].legs[0].steps without voiceInstructions, pruned (prune()).
+
+  The document is checked as it will be sent, gz-wrapped when over 60,000 bytes (wrap), and refused loudly when the car
+  would refuse it, or when the car would read the pruned steps differently from the router's (never expected: a bug). The
+  router's steps may list more than the car's 5,000 intersections when the pruned document does not: that comparison runs
+  with the count lifted (_intersection_count_lifted)."""
   routes = response.get('routes') or []
   if response.get('code', 'Ok') != 'Ok' or not routes or len(routes[0].get('legs') or []) != 1:
     raise PhoneError(f'Valhalla gave no single-leg route (code {response.get("code")!r})')
   steps = [{k: v for k, v in step.items() if k != 'voiceInstructions'} for step in routes[0]['legs'][0]['steps']]
-  doc = {'v': 1, 'id': route_id or str(uuid.uuid4()), 'provider': 'valhalla_osrm', 'created_ms': wall_ms(), 'origin': origin,
-         'destination': destination, 'osrm': {'steps': steps}}
-  doc.update({k: v for k, v in (('seq', seq), ('answers', answers), ('parent', parent)) if v is not None})
-  result = parse(doc)
+  full = {'v': 1, 'id': route_id or str(uuid.uuid4()), 'provider': 'valhalla_osrm', 'created_ms': wall_ms(), 'origin': origin,
+          'destination': destination, 'osrm': {'steps': steps}}
+  full.update({k: v for k, v in (('seq', seq), ('answers', answers), ('parent', parent)) if v is not None})
+  doc = prune(full)
+  sent = wrap(doc)
+  result = parse(sent)
   if not isinstance(result, RouteDoc):
-    raise PhoneError(f'the Valhalla route does not parse: {result}')
+    shape = f'{doc_size(sent):,} bytes' + (f' gz-wrapped, {doc_size(doc):,} unwrapped' if 'gz' in sent else '')
+    cause = f'{result.cause}: {result.detail}' if isinstance(result, Reject) else f'not a route ({result})'
+    raise PhoneError(f'the car would refuse this Valhalla route as sent ({shape}): {cause}')
+  try:
+    with _intersection_count_lifted():
+      same = _steps_model(doc) == _steps_model(full)
+  except (ValueError, TypeError, KeyError, IndexError, ArithmeticError) as e:
+    raise PhoneError(f'the Valhalla route does not parse before pruning: {e}') from e
+  if not same:
+    raise PhoneError('pruning changed what the car reads from the Valhalla route: a phone.py bug, send the route unpruned')
   return doc
 
 
@@ -320,6 +424,79 @@ class ValhallaRouter:
         tail = result.stderr.decode(errors='replace').strip().splitlines()[-2:]
         raise PhoneError(f'Valhalla ({self.region}): exit {result.returncode}: {" | ".join(tail)}')
       return json.loads(out.read_text())
+
+
+Opener = Callable[..., object]  # urllib.request.urlopen's signature: (request, timeout=) -> a response with read()
+
+
+class HostedValhallaRouter:
+  """A hosted Valhalla server, named by URL, for bench use (CONTRACT.md, Hosted Valhalla). It POSTs the body
+  valhalla_route.request() builds, the one the car's documents are made from, with an identifying User-Agent, one request at
+  a time and at most one a second. Stadia Maps takes `units` at the top level. Every failure is a PhoneError naming the host
+  only, never the URL, whose query can hold an API key, and nothing falls back to another router."""
+
+  def __init__(self, url: str, user_agent: str = USER_AGENT, opener: Opener = urllib.request.urlopen,
+               clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
+               timeout: float = HOSTED_TIMEOUT_S) -> None:
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ('http', 'https') or not parts.hostname:
+      raise PhoneError(f'--valhalla-url must be an http or https URL, got one with scheme {parts.scheme!r}')
+    if not user_agent.strip():
+      raise PhoneError('a hosted Valhalla server needs a User-Agent naming the app')
+    self.url, self.host, self.user_agent, self.opener = url, parts.hostname, user_agent, opener
+    self.clock, self.sleep, self.timeout = clock, sleep, timeout
+    self.stadia = self.host == 'stadiamaps.com' or self.host.endswith('.stadiamaps.com')
+    self.last: float | None = None  # when the last request went out
+
+  def check(self) -> None:
+    """Nothing to check without a request, and setup sends none: the URL was checked when this router was made."""
+
+  def body(self, origin, heading, destination, exclude=()) -> dict:
+    body = valhalla_route.request(origin, destination, heading, tuple(exclude))
+    if self.stadia:  # Stadia's API takes the directions options at the top level (unverified live)
+      body = {k: v for k, v in body.items() if k != 'directions_options'} | body['directions_options']
+    return body
+
+  def __call__(self, origin, heading, destination, exclude=()) -> dict:
+    data = json.dumps(self.body(origin, heading, destination, exclude), separators=(',', ':')).encode()
+    request = urllib.request.Request(self.url, data=data, method='POST',
+                                     headers={'Content-Type': 'application/json', 'User-Agent': self.user_agent})
+    if self.last is not None and (wait := self.last + HOSTED_SPACING_S - self.clock()) > 0:
+      self.sleep(wait)
+    self.last = self.clock()
+    try:
+      with self.opener(request, timeout=self.timeout) as reply:
+        text = reply.read()
+    except urllib.error.HTTPError as e:
+      raise PhoneError(f'Valhalla at {self.host}: HTTP {e.code}{_server_error(e)}') from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:  # none of these carries the URL
+      raise PhoneError(f'Valhalla at {self.host} unreachable: {getattr(e, "reason", e)}') from None
+    except ValueError:  # urllib's own complaints about a URL quote it, and its query can hold a key
+      raise PhoneError(f'Valhalla at {self.host}: urllib cannot use the URL') from None
+    try:
+      answer = json.loads(text)
+    except ValueError:
+      raise PhoneError(f'Valhalla at {self.host} answered with something that is not JSON ({len(text)} bytes)') from None
+    if not isinstance(answer, dict):
+      raise PhoneError(f'Valhalla at {self.host} answered with JSON that is not an object')
+    if answer.get('code', 'Ok') != 'Ok' or 'error' in answer:
+      raise PhoneError(f'Valhalla at {self.host}: {_quote(answer.get("error") or answer.get("message") or answer.get("code"))}')
+    return answer
+
+
+def _quote(value: object) -> str:
+  text = str(value)
+  return text if len(text) <= ERROR_MAX else text[:ERROR_MAX - 1] + '…'
+
+
+def _server_error(e: urllib.error.HTTPError) -> str:
+  """': <Valhalla's error text>' from an HTTP error's body, when it holds Valhalla's error JSON."""
+  try:
+    answer = json.loads(e.read())
+  except (ValueError, OSError, AttributeError):
+    return ''
+  return f': {_quote(answer.get("error") or answer.get("message"))}' if isinstance(answer, dict) and \
+    (answer.get('error') or answer.get('message')) else ''
 
 
 def valhalla_doc(router: Router, origin: tuple[float, float], heading: float | None, destination: tuple[float, float],
@@ -502,7 +679,7 @@ class Phone:
     self.answered.add(key)
     pose, kind = request.get('pose'), request.get('kind')
     if self.router is None:
-      raise PhoneError(f'the car asked for a {kind} (request {key[0]}) and this phone has no router: pass --region')
+      raise PhoneError(f'the car asked for a {kind} (request {key[0]}) and this phone has no router: pass --region or --valhalla-url')
     if not isinstance(pose, dict):
       raise PhoneError(f'the car asked for a {kind} (request {key[0]}) without a pose (no GPS fix): cannot route')
     destination = self.destination(to, kind == 'reroute')
@@ -577,6 +754,13 @@ def make_link(args) -> Link:
   return BleInprocLink()
 
 
+def make_router(args) -> ValhallaRouter | HostedValhallaRouter | None:
+  """The one router this run uses: local tiles (--region) or a hosted server (--valhalla-url), never both, never a fallback."""
+  if args.valhalla_url:
+    return HostedValhallaRouter(args.valhalla_url, args.user_agent)
+  return ValhallaRouter(args.region) if args.region else None
+
+
 def parser() -> argparse.ArgumentParser:
   p = argparse.ArgumentParser(prog='phone.py', description=__doc__.split('\n\n')[0])
   p.add_argument('--link', choices=('local', 'ssh', 'ble-inproc'), default='local')
@@ -584,7 +768,10 @@ def parser() -> argparse.ArgumentParser:
   p.add_argument('--remote-root', default=REMOTE_ROOT)
   p.add_argument('--remote-python', default=REMOTE_PYTHON)
   p.add_argument('--wait', type=float, default=TAKE_WAIT_S, help='s to wait for status to confirm (0: do not wait)')
-  p.add_argument('--region', help='Valhalla tiles under $TP_DATA/valhalla/<region>/')
+  routers = p.add_mutually_exclusive_group()
+  routers.add_argument('--region', help='route on the Valhalla tiles under $TP_DATA/valhalla/<region>/')
+  routers.add_argument('--valhalla-url', metavar='URL', help='route on a hosted Valhalla server (bench use; never printed)')
+  p.add_argument('--user-agent', default=USER_AGENT, help=f'User-Agent for --valhalla-url (default {USER_AGENT})')
   sub = p.add_subparsers(dest='command', required=True)
   send = sub.add_parser('send', help='send a route document file ("-" for stdin)')
   send.add_argument('doc')
@@ -610,18 +797,18 @@ def parser() -> argparse.ArgumentParser:
   return p
 
 
-def build_route(args, wrapped: bool = True) -> dict:
+def build_route(args, router: Router | None = None, wrapped: bool = True) -> dict:
   if args.source == 'fixture':
     if not args.path:
       raise PhoneError('route --from fixture needs a file')
     doc = dict(load_fixture(Path(args.path)))
     doc.update({k: v for k, v in (('id', args.id), ('parent', args.parent), ('answers', args.answers)) if v is not None})
   else:
-    if not (args.region and args.origin and args.to):
-      raise PhoneError('route --from valhalla needs --region, --origin and --to')
+    if not (router and args.origin and args.to):
+      raise PhoneError('route --from valhalla needs --region or --valhalla-url, --origin and --to')
     lat, lon, heading = args.origin
-    doc = valhalla_doc(ValhallaRouter(args.region), (lat, lon), heading, args.to[:2], args.to[2], route_id=args.id,
-                       parent=args.parent, answers=args.answers)
+    doc = valhalla_doc(router, (lat, lon), heading, args.to[:2], args.to[2], route_id=args.id, parent=args.parent,
+                       answers=args.answers)
   return wrap(doc, args.gz) if wrapped else doc
 
 
@@ -630,8 +817,9 @@ def report(phone: Phone, status: dict | None) -> None:
 
 
 def run(args) -> int:
+  router = make_router(args)
   if args.command == 'route' and not args.send:
-    doc = build_route(args)
+    doc = build_route(args, router)
     text = json.dumps(doc, separators=(',', ':'), ensure_ascii=False)
     if args.out:
       Path(args.out).write_text(text)
@@ -640,13 +828,12 @@ def run(args) -> int:
     return 0
   link = make_link(args)
   try:
-    router = ValhallaRouter(args.region) if args.region else None
     phone = Phone(link, router)
     if args.command == 'send':
       doc = json.loads(sys.stdin.read() if args.doc == '-' else Path(args.doc).read_text())
       report(phone, phone.send(doc, args.wait, args.gz))
     elif args.command == 'route':
-      report(phone, phone.send(build_route(args, wrapped=False), args.wait, args.gz))  # send() names the parent, then wraps
+      report(phone, phone.send(build_route(args, router, wrapped=False), args.wait, args.gz))  # send() names the parent, then wraps
     elif args.command == 'cancel':
       report(phone, phone.cancel(args.id, args.wait))
     elif args.command == 'status':

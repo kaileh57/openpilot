@@ -337,6 +337,54 @@ class TestRejects(unittest.TestCase):
     late = parse(doc, Pose(ORIGIN[0] + 300 / METERS_PER_DEGREE, ORIGIN[1] + 50 / 93_600, 90., 8.))
     self.assertAlmostEqual(late.start_s, 350, delta=2, msg='a late reroute loads with progress at the car')
 
+  def test_out_and_back_joins_the_leg_along_the_heading(self):
+    """review3 L2: a route back over the car's own road (north 300 m, back 299 m, then east). Where the two legs overlap, the
+    car's spot lies on both, and float noise picked one: the return leg, against the car's heading, refused startsBehind
+    22% of the time. The car joins the leg its heading runs along, from either side of the turnaround."""
+    doc = app_doc([(0., 300.), (180., 299.), (90., 200.)], turns=['Ahead', 'Left', 'Left'], precision=6)
+    wrong = []
+    for s in range(1, 300):
+      at = ORIGIN[0] + s / METERS_PER_DEGREE, ORIGIN[1]
+      north, south = parse(doc, Pose(*at, 0., 8.)), parse(doc, Pose(*at, 180., 8.))
+      if not isinstance(north, RouteDoc) or abs(north.start_s - s) > 1.:
+        wrong.append(('north', s, getattr(north, 'start_s', north)))
+      if not isinstance(south, RouteDoc) or abs(south.start_s - (600. - s)) > 1.:
+        wrong.append(('south', s, getattr(south, 'start_s', south)))
+    self.assertEqual(wrong, [])
+
+  def test_same_road_twice_starts_on_the_first_pass(self):
+    """A route that drives the car's road twice the same way (a block circled, then the same street north again): the car
+    joins the first pass, not whichever float noise makes nearer."""
+    doc = app_doc([(0., 300.), (90., 100.), (180., 300.), (270., 100.), (0., 300.)], precision=6)
+    late = []
+    for s in range(1, 290):
+      route = parse(doc, Pose(ORIGIN[0] + s / METERS_PER_DEGREE, ORIGIN[1], 0., 8.))
+      if not isinstance(route, RouteDoc) or abs(route.start_s - s) > 1.:
+        late.append((s, getattr(route, 'start_s', route)))
+    self.assertEqual(late, [])
+
+  def test_loop_back_through_the_crossing_joins_the_pass_along_the_heading(self):
+    """review4 F5: a route east through the car's spot P (s 50), around the block, and south back through P (s 350). The
+    first pass within START_TIE_DEG of the heading wins, else the first along it at all: at 160 deg the east pass (70 deg
+    off) took the car, not the south one (20 deg off)."""
+    doc = app_doc([(90., 100.), (0., 100.), (270., 50.), (180., 200.)], precision=6)
+    at = ORIGIN[0], ORIGIN[1] + 50. / 93_600
+    for bearing, s in ((90., 50.), (120., 50.), (135., 50.), (160., 350.), (180., 350.), (200., 350.)):
+      with self.subTest(bearing=bearing):
+        route = parse(doc, Pose(*at, bearing, 8.))
+        self.assertIsInstance(route, RouteDoc)
+        self.assertAlmostEqual(route.start_s, s, delta=1.5)
+
+  def test_start_is_unchanged_on_a_single_pass(self):
+    """Where the route passes the car once, the car's projection is the nearest point, as before, at any heading the start
+    check takes: at a corner too, on either side of it."""
+    doc = app_doc([(0, 300), (90, 200)])
+    for dlat, dlon, bearing, s in ((150, 0, 0., 150.), (150, 3, 10., 150.), (299, 0, 0., 299.), (300, 5, 90., 305.),
+                                   (305, 120, 85., 420.)):
+      with self.subTest(at=(dlat, dlon)):
+        route = parse(doc, Pose(ORIGIN[0] + dlat / METERS_PER_DEGREE, ORIGIN[1] + dlon / 93_600, bearing, 8.))
+        self.assertAlmostEqual(route.start_s, s, delta=1.5)
+
   def test_state_causes_are_shared(self):
     # navd and link.py issue these with their own state; parse() has none of it.
     self.assertEqual(Reject(route_doc.PROVIDER).text, 'Route source not allowed for driving: send an OSM route')

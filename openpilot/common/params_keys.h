@@ -222,7 +222,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ModelManager_ModelsCache_Chestnut", {PERSISTENT | BACKUP, JSON}},
 
     // Neural Network Lateral Control
-    {"NeuralNetworkLateralControl", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"NeuralNetworkLateralControl", {PERSISTENT | BACKUP, BOOL, "1"}},
 
     // sunnylink params
     {"EnableSunnylinkUploader", {PERSISTENT | BACKUP, BOOL}},
@@ -316,6 +316,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"TurnPilotModelStatus", {CLEAR_ON_MANAGER_START, JSON}},
     {"TurnPilotNavMigrated", {PERSISTENT, BOOL}},
     {"TurnPilotNavStatus", {CLEAR_ON_MANAGER_START | DONT_LOG, JSON}},
+    {"TurnPilotNnlcMigrated", {PERSISTENT, BOOL}},
     {"TurnPilotPhone", {CLEAR_ON_MANAGER_START | DONT_LOG, JSON}},
     {"TurnPilotRoute", {CLEAR_ON_MANAGER_START | DONT_LOG, JSON}},
 };

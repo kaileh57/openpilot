@@ -1,0 +1,51 @@
+{
+  "v": 1,
+  "proto": {
+    "min": 0,
+    "max": 1
+  },
+  "caps": [
+    "v0",
+    "gz",
+    "osrm",
+    "cancel",
+    "bare_destination",
+    "lanes",
+    "keep"
+  ],
+  "exec_providers": [
+    "valhalla_osrm",
+    "fixture_osm",
+    "sim"
+  ],
+  "boot": "00000000000000000000000000000001",
+  "seq": 1,
+  "ts_ms": 1765899990500,
+  "onroad": false,
+  "route": {
+    "id": null,
+    "state": "idle",
+    "reason": null,
+    "running": null,
+    "waiting": null,
+    "turns": "driver"
+  },
+  "progress": null,
+  "next": null,
+  "lane": {
+    "need": "none",
+    "why": null,
+    "stage": "Off",
+    "by": null
+  },
+  "car": null,
+  "vehicle": null,
+  "request": null,
+  "phone": {
+    "state": "ok",
+    "link": "ble"
+  },
+  "alert": null,
+  "abandoned": [],
+  "request_seq": 0
+}

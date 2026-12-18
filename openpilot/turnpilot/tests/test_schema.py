@@ -75,7 +75,9 @@ KEYS = {
   'TurnPilotModelStatus': {'layout': 'stock', 'q': 132, 'big': False, 'clear_seq_applied': 0, 'clear_ok': True, 'local_finish': False,
                            'clear_seq_baseline': 0},
   'TurnPilotNavMigrated': True,
+  'TurnPilotNnlcMigrated': True,
 }
+FLAGS = ('TurnPilotNavMigrated', 'TurnPilotNnlcMigrated')  # navd's one-time migration flags: persistent bools
 
 
 def enum_names(enum) -> list[str]:
@@ -157,17 +159,27 @@ class TestParams(OpenpilotTestCase):
       params.check_key(key)  # UnknownKeyName here means libparams_c was not rebuilt after params_keys.h changed
     self.assertIs(params.get_default_value('NavigationEnabled'), True)
 
+  def test_nnlc_on_by_default(self):
+    """The comma four has no NNLC toggle, and the Prius's NNLC model matches TOYOTA_PRIUS exactly: NNLC defaults on, kept
+    across backups like sunnypilot's own setting. navd turns it on where the UI removed it, and once per install
+    (TurnPilotNnlcMigrated) where it was stored off (test_navd.TestNnlc)."""
+    params = Params()
+    self.assertIs(params.get_default_value('NeuralNetworkLateralControl'), True)
+    self.assertEqual(params.get_type('NeuralNetworkLateralControl'), ParamKeyType.BOOL)
+    for flag in (ParamKeyFlag.PERSISTENT, ParamKeyFlag.BACKUP):
+      self.assertIn(b'NeuralNetworkLateralControl', params.all_keys(flag), flag)
+
   def test_types_and_flags(self):
     params = Params()
     for key in KEYS:
-      self.assertEqual(params.get_type(key), ParamKeyType.BOOL if key == 'TurnPilotNavMigrated' else ParamKeyType.JSON, key)
+      self.assertEqual(params.get_type(key), ParamKeyType.BOOL if key in FLAGS else ParamKeyType.JSON, key)
 
     def keys(flag) -> set[str]:
       return {k.decode() for k in params.all_keys(flag)} & set(KEYS)
 
     self.assertEqual(keys(DONT_LOG), {'TurnPilotRoute', 'TurnPilotNavStatus', 'TurnPilotPhone'})
-    self.assertEqual(keys(ParamKeyFlag.CLEAR_ON_MANAGER_START), set(KEYS) - {'TurnPilotNavMigrated'})
-    self.assertEqual(keys(ParamKeyFlag.PERSISTENT), {'TurnPilotNavMigrated'})
+    self.assertEqual(keys(ParamKeyFlag.CLEAR_ON_MANAGER_START), set(KEYS) - set(FLAGS))
+    self.assertEqual(keys(ParamKeyFlag.PERSISTENT), set(FLAGS))
     # a chestnut retry cycles onroad, and the route must survive it
     self.assertEqual(keys(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION | ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION |
                           ParamKeyFlag.CLEAR_ON_IGNITION_ON), set())
@@ -181,8 +193,9 @@ class TestParams(OpenpilotTestCase):
 
   def test_ble_reachable(self):
     for key in KEYS:
-      # navd is TurnPilotNavStatus's only writer: remote writes are blocked, reads stay allowed (test_ble_params_set)
-      self.assertEqual(key in BLOCKED_PARAMS, key == 'TurnPilotNavStatus', key)
+      # the keys only the car writes (navd's status and migration flags, modeld's model status) refuse remote writes, and
+      # reads stay allowed (test_ble_params_set, test_params_guard)
+      self.assertEqual(key in BLOCKED_PARAMS, key in ('TurnPilotNavStatus', 'TurnPilotModelStatus', *FLAGS), key)
       self.assertFalse(is_local_param(key))
 
   def test_ble_params_set(self):
