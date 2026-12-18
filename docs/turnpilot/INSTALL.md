@@ -182,6 +182,10 @@ To pair the phone on the comma four, follow these steps:
 
 After pairing, the app reconnects by itself while it is open or a drive is running. The Bluetooth icon on the comma's home screen is bright while a phone is connected and dim while it waits. The comma keeps up to 8 phones.
 
+To plan a trip, the app needs to know where the car is. While the car runs and the comma has GPS, the app uses the comma's position. With the car off, or before the comma's first fix, it uses the phone's location, so allow **Precise** location when Android asks. If the trip planner shows "Precise location off · waiting for the car" or "Location off · waiting for the car", turn on precise location or the phone's location, or start the car and wait for the comma's GPS.
+
+A destination set in comma connect instead of the app gets its route from the app only while the app is open on the phone. Until then, the comma keeps saying "Route needed from phone".
+
 Once the comma has saved the car (step 1 of [Set up the Prius](#set-up-the-prius)), the app's car list shows it as "Toyota Prius 2016", and its page in the app lists the car as `TOYOTA_PRIUS`. That confirms from the phone that the comma recognized the Prius. A drive where the comma shows "Car Unrecognized" doesn't change the name, and TurnPilot doesn't turn NNLC on for it. If the comma restarts after such a drive, the app shows no car name until the comma sees the Prius again. (Unverified on a phone, as is the app's side of the pairing steps above: the labels come from the app's source and its emulator runs on 2026-12-17.)
 
 To remove a phone, do both of these:
