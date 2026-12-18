@@ -15,15 +15,15 @@ The comma reads the Prius's blinkers (CAN message `0x614`) but has no way to tur
 
 ## Install
 
-Both paths put the build in `/data/openpilot`. Path B needs no other change first. Path A works only after one fix on GitHub.
+Both paths put the build in `/data/openpilot`. Path A needs only the comma's setup screen, so use it unless it fails. Path B needs SSH on a comma that already runs software.
 
 Do the whole install on Wi-Fi, not on the Fi eSIM. The first install downloads about 950 MB of large files (LFS objects), possibly an operating system (AGNOS) image of up to about 2.2 GB, and later one or two driving models.
 
 ### Path A: installer URL
 
-The comma's setup screen turns `USER/BRANCH` into `https://installer.comma.ai/USER/BRANCH`. That installer clones `github.com/USER/openpilot.git` at `BRANCH` (unverified: inferred from comma's installer source and from other forks that rely on it). As of 2026-12-17, `github.com/kaileh57/openpilot` is an old-name redirect to `kaileh57/turnpilot-v1`, so typing `kaileh57/master` would install the old v1 code, not this build.
+The comma's setup screen turns `USER/BRANCH` into `https://installer.comma.ai/USER/BRANCH` (`openpilot/system/ui/mici_setup.py:465`). That installer clones `github.com/USER/openpilot.git` at `BRANCH` (unverified: inferred from comma's installer source and from other forks that rely on it).
 
-This path works only after `github.com/kaileh57/openpilot` serves this repository's `master`. Other forks do this with a repository named `openpilot` that mirrors the real one, which means every push must also go to the mirror. Before you touch the device, run these on a laptop:
+`github.com/kaileh57/openpilot` is an install mirror of `kaileh57/turnpilot`, made on 2026-12-17. It carries `master` only. Every push of `master` from the development Mac goes to both repositories, and a hook there refuses any other branch on the mirror. On 2026-12-17, a laptop clone of the mirror with the installer's own commands got this build's `master` and all seven submodules; nobody has run it on a comma yet. To check that the mirror is current before you touch the device, run these on a laptop:
 
 ```
 git ls-remote https://github.com/kaileh57/openpilot.git refs/heads/master
@@ -39,7 +39,7 @@ To install with the URL, follow these steps:
 3. Use **slide to install custom software** and type `kaileh57/master` as the URL.
 4. Wait. The installer clones the repository, fetches its submodules and LFS files, and restarts into the first boot.
 
-Every later update then comes through the `kaileh57/openpilot` alias. If anything named `openpilot` under that account is renamed, deleted, or recreated later, updates break or point somewhere else.
+Every later update then comes through the mirror. If `kaileh57/openpilot` is renamed, deleted, or recreated, updates break or point somewhere else.
 
 ### Path B: SSH install
 
@@ -319,7 +319,7 @@ To update, follow these steps on Wi-Fi with the car off:
 2. When the button reads **download update**, tap it and wait.
 3. Tap **install now**, or restart the comma.
 
-The next boot compiles again behind the spinner. Leave **target branch** at `master`. An SSH install (Path B) updates from `github.com/kaileh57/turnpilot`; a Path A install updates through the `kaileh57/openpilot` alias. On the Fi eSIM, the comma checks for updates by itself only every 3 days, but a check you start runs at once.
+The next boot compiles again behind the spinner. Leave **target branch** at `master`. An SSH install (Path B) updates from `github.com/kaileh57/turnpilot`; a Path A install updates through the `kaileh57/openpilot` mirror. On the Fi eSIM, the comma checks for updates by itself only every 3 days, but a check you start runs at once.
 
 ## Go back to stock sunnypilot
 
