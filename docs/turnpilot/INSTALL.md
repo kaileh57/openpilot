@@ -159,7 +159,15 @@ cd /data/openpilot && python3 -c "from openpilot.common.params import Params; fr
 
 ## Pair the phone
 
-The companion app is the Android app named **comma** on the phone's home screen. The iOS app shows trips but doesn't send routes. To install the Android app, build it from its repository with `./gradlew :android:assembleDebug`, then run `adb install -r android/build/outputs/apk/debug/android-debug.apk`, as the app's README describes.
+The companion app is the Android app named **comma** on the phone's home screen. The iOS app shows trips but doesn't send routes.
+
+To install the Android app, open this link on the phone and install the file it downloads. When Android asks, allow your browser to install apps:
+
+```
+https://github.com/kaileh57/commacompanion/releases/download/latest/commacompanion.apk
+```
+
+The app's CI builds this APK on every change, with no Google Maps key inside, and signs every build with the same key. Later versions from the same link install over the old one and keep the pairing, and so does a copy built on your Mac, which has the same signature. It is a debug build, so it runs slower than a store app would. To build the app yourself instead, follow its README (`./gradlew :android:assembleDebug`, then `adb install -r`).
 
 The app talks to the comma over Bluetooth Low Energy, with sunnypilot's own pairing. Don't pair the comma in Android's Bluetooth settings; only the app connects to it. To plan a route the phone needs its own internet: places come from Photon and routes from the FOSSGIS Valhalla server, both built on OpenStreetMap.
 
@@ -167,14 +175,14 @@ To pair the phone on the comma four, follow these steps:
 
 1. On the comma, open **Settings > bluetooth**. Check that **bluetooth** is on (the default).
 2. Tap **connect phone**. The comma shows "starting bluetooth", then a QR code, "type in app", an 8-digit code such as `1234 5678`, and "expires in 1:59". The window lasts 120 s from when the code appears. If it says "bluetooth did not start", restart the comma and try again.
-3. In the app, open the car list at the top of the home screen and tap **Pair comma**. Type the 8-digit code in the **Pair comma** sheet and tap **Pair**. The app doesn't scan the QR code, so ignore it.
+3. In the app, open the car list at the top of the home screen and tap **Pair comma**. The sheet reads "Code from Connect phone on the comma". Type the code in the **8-digit code** field and tap **Pair**. The app doesn't scan the QR code, so ignore it. If pairing fails, the app shows **Try again**.
 4. When Android asks, allow **Nearby devices**. Android 11 and older ask for location instead.
 5. The app shows 6 digits and "Tap Allow on the comma if it shows these". The comma shows 6 digits and "same code on your phone?". If they match, tap **allow this phone** on the comma within 30 s. If they differ, tap **deny**.
 6. The comma shows "phone connected", and the app adds it to its car list.
 
 After pairing, the app reconnects by itself while it is open or a drive is running. The Bluetooth icon on the comma's home screen is bright while a phone is connected and dim while it waits. The comma keeps up to 8 phones.
 
-Once the comma has saved the car (step 1 of [Set up the Prius](#set-up-the-prius)), the app's car list shows it as "Toyota Prius 2016", and its page in the app lists the car as `TOYOTA_PRIUS`. That confirms from the phone that the comma recognized the Prius. A drive where the comma shows "Car Unrecognized" doesn't change the name, and TurnPilot doesn't turn NNLC on for it. If the comma restarts after such a drive, the app shows no car name until the comma sees the Prius again. (Unverified on a phone, as is the app's side of the pairing steps above: both come from the app's source on 2026-12-17.)
+Once the comma has saved the car (step 1 of [Set up the Prius](#set-up-the-prius)), the app's car list shows it as "Toyota Prius 2016", and its page in the app lists the car as `TOYOTA_PRIUS`. That confirms from the phone that the comma recognized the Prius. A drive where the comma shows "Car Unrecognized" doesn't change the name, and TurnPilot doesn't turn NNLC on for it. If the comma restarts after such a drive, the app shows no car name until the comma sees the Prius again. (Unverified on a phone, as is the app's side of the pairing steps above: the labels come from the app's source and its emulator runs on 2026-12-17.)
 
 To remove a phone, do both of these:
 
@@ -182,6 +190,12 @@ To remove a phone, do both of these:
 - On the comma, open **Settings > bluetooth > phones**, tap the phone (its button reads **remove**), and slide the **slide to remove** control.
 
 On a comma 3X the same flow is under **Settings > Bluetooth > Connect phone**. The screen reads "Open the companion app and tap Pair comma", "Type 1234 5678 in the app" and "Check that both screens show the same code, then tap Allow", and shows the QR code, the code, and the time left. Type the code in the app's **Pair comma** sheet; the QR code isn't used. Then the comma asks "Is the same code on your phone?" with **Allow** and **Deny**. Remove a phone with **REMOVE** next to it.
+
+### Optional: add your Google Maps key
+
+The app works without a Google key: it searches places with Photon and plans routes with Valhalla. To add your own key, open **Location & Nav > Google Maps key** in the app and use **Paste key**. The row then reads **Set**, or **Key refused** or **Not a Google key** if Google rejects it. **Remove key** deletes it. The key stays on the phone, sealed by Android's Keystore, and never goes to the comma.
+
+What the key does today: the app uses it for place search and Google routes only while no comma is paired. With the comma paired, the app plans on OpenStreetMap, because the car refuses Google routes while driving. Until the app's build gets a map-only key (the `MAPS_TILES_KEY` secret in the app's repository, not set yet), the street map under a route is blank. The route line, the turn banner and the car's status still show.
 
 ## Optional: add a Google Fi eSIM
 
